@@ -32,7 +32,12 @@ the strategy, the backtest and the reports, until the owner says otherwise.
 7. **A win rate over 60%, consistently** — in the whole test and year by year, not only on
    average. When trades lose, go back to the losing trades, find out why they lost, and fix
    that; then test again. (27 November 2026: the owner asked for 70% or more, week by week. The
-   stop moved within minutes of +0.4R — live since that day — gives 76% over five years.)
+   stop moved within minutes of +0.4R gave 76% over five years. Later that day the owner chose
+   bigger wins instead — the stop moved to +0.3R once +1R is reached (structure-scalp-v11): 67%
+   won over five years as a live backtest and 62% over the last year; used for all five years it
+   wins only 56–57% in the two quiet years to November 2023. 30 November 2026: the later stop is
+   given only while the rules made money over the last 14 days, the fast stop otherwise
+   (structure-scalp-v12): 69% won over five years as a live backtest, 64% or more in every year.)
 8. **Use each method the way it is meant to be used.** Before building on a strategy, look up
    how traders actually apply it (search the web, read several sources) and implement that —
    do not invent a variant and call it by the method's name.
@@ -56,4 +61,6 @@ the strategy, the backtest and the reports, until the owner says otherwise.
 13. **Nothing is deployed until the owner says so** (27 November 2026): "Don't deploy it
     without asking me, and don't deploy it until I tell you to deploy it." On 27 November the
     owner told it to deploy two changes to the gold scalp — one confirmation instead of five,
-    and the stop moved within minutes of +0.4R (structure-scalp-v10).
+    and the stop moved within minutes of +0.4R (structure-scalp-v10). On 30 November 2026, after
+    seeing its backtest ("Deploy it"), the later stop while the rules made money over the last 14
+    days, the fast stop otherwise (structure-scalp-v12).

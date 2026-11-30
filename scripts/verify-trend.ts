@@ -15,7 +15,11 @@ import {
   TREND_BREAKOUT_BARS,
   TREND_DAYS,
   TREND_LOCK_ACT_SECONDS,
+  TREND_LATE_LOCK_AT_R,
+  TREND_LATE_LOCK_TO_R,
   TREND_LOCK_AT_R,
+  TREND_METER_DAYS,
+  TREND_METER_MIN_TRADES,
   TREND_LOCK_DELAY_SECONDS,
   TREND_LOCK_TO_R,
   TREND_MAX_COST_SHARE,
@@ -54,7 +58,9 @@ import {
 } from "../lib/analysis/trend";
 import { tradeCost } from "../lib/analysis/instruments";
 import { entryTypeOf, runTrendBacktest, trendSetupWindows, TREND_ENTRY_TYPES } from "../lib/backtest/trend";
-import { followTrade, followTradeMinutes, LIVE_LOCK, settleSignal } from "../lib/engine/outcomes";
+import { followTrade, followTradeMinutes, LATE_LOCK, LIVE_LOCK, lockOf, lockSentence, settleSignal } from "../lib/engine/outcomes";
+import { chartFromFive, meterOf } from "../lib/analysis/meter";
+import { FAST_LOCK } from "../lib/analysis/lock";
 import { lastEntryOf, scanLogKey, sendBlock, type EarlierSignal } from "../lib/engine/scanner";
 import { isLiveSignal, strategyOf, TREND_STRATEGY, type Candle } from "../lib/types";
 
@@ -370,7 +376,7 @@ console.log("\nrules, on the generated market");
       basis("furthest").every((x) => near(x.s.setup!.risk, 2 * series.atr[x.i]))
   );
   check(
-    "the profit lock: the trigger is 0.4R beyond the entry and the moved stop 0.2R beyond it",
+    "the fast stop, which a setup carries until the meter is read: the trigger is 0.4R beyond the entry and the moved stop 0.2R beyond it",
     TREND_LOCK_AT_R === 0.4 && TREND_LOCK_TO_R === 0.2 && ok((x, d) => near(x.s.setup!.lockTrigger, x.s.setup!.entry + d * 0.4 * x.s.setup!.risk) && near(x.s.setup!.lockStop, x.s.setup!.entry + d * 0.2 * x.s.setup!.risk))
   );
   check("the stop is the risk away from the entry and the take-profit three times that", TREND_TARGET_R === 3 && ok((x, d) => near(x.s.setup!.stopLoss, x.s.setup!.entry - d * x.s.setup!.risk) && near(x.s.setup!.takeProfit, x.s.setup!.entry + d * 3 * x.s.setup!.risk)));
@@ -565,25 +571,25 @@ const trades = runTrendBacktest({ pair: "XAU_USD", m15, h1, daily });
   check("a trade stopped at its first stop loses 1R plus costs, or more on a gap", trades.some((t) => t.outcome === "stop") && trades.filter((t) => t.outcome === "stop").every((t) => t.rAchieved <= -1 - cost / Math.abs(t.entry - t.stopLoss) + 1e-9));
   const locked = trades.filter((t) => t.outcome === "lock");
   check(
-    "the profit lock: a trade stopped at the moved stop first reached +0.4R on an EARLIER candle, and makes 0.2R less costs (less on a gap)",
+    "the profit lock: a trade stopped at the moved stop first reached its trigger on an EARLIER candle, and makes the locked R less costs (less on a gap)",
     locked.length > 10 &&
       locked.every((t) => {
         const e = m15.findIndex((x) => x.time === t.entryTime);
         const d = t.direction === "long" ? 1 : -1;
         const risk = Math.abs(t.entry - t.stopLoss);
-        const trigger = t.entry + d * 0.4 * risk;
+        const trigger = t.entry + d * TREND_LOCK_AT_R * risk;
         const before = m15.slice(e, e + t.bars - 1);
         const reached = before.some((c) => (d === 1 ? c.high >= trigger : c.low <= trigger));
-        return reached && t.rAchieved <= 0.2 - cost / risk + 1e-9 && d * (t.exitPrice - (t.entry + d * 0.2 * risk)) <= 1e-9;
+        return reached && t.rAchieved <= TREND_LOCK_TO_R - cost / risk + 1e-9 && d * (t.exitPrice - (t.entry + d * TREND_LOCK_TO_R * risk)) <= 1e-9;
       }),
     `${locked.length} locked`
   );
   check(
-    "a trade that never reached +0.4R keeps its first stop",
+    "a trade that never reached the trigger keeps its first stop",
     trades.filter((t) => t.outcome === "stop").every((t) => {
       const e = m15.findIndex((x) => x.time === t.entryTime);
       const d = t.direction === "long" ? 1 : -1;
-      const trigger = t.entry + d * 0.4 * Math.abs(t.entry - t.stopLoss);
+      const trigger = t.entry + d * TREND_LOCK_AT_R * Math.abs(t.entry - t.stopLoss);
       return !m15.slice(e, e + t.bars - 1).some((c) => (d === 1 ? c.high >= trigger : c.low <= trigger));
     })
   );
@@ -639,15 +645,15 @@ console.log("\nsettlement");
   const late = settleSignal(buy, quiet);
   check("a trade that reaches neither level is closed at market at the close of its 20th candle", late?.outcome === "expired" && late.hitTime === quiet[TREND_MAX_HOLD_BARS - 1].time && near(late.r, 0.3));
   check("…and is still open one candle before that", settleSignal(buy, quiet.slice(0, TREND_MAX_HOLD_BARS - 1)) == null);
-  // the profit lock on the same buy: the trigger is 104 (+0.4R), the moved stop 102 (+0.2R)
-  const reach = followTrade(buy, [bar(0, 100, 105, 101, 104.5)], { lock: LIVE_LOCK });
-  check("a candle that reaches +0.4R moves the stop to +0.2R — for the candles after it, not for itself", reach.settlement == null && near(reach.stop, 102));
-  const lockedOut = followTrade(buy, [bar(0, 100, 105, 99, 104.5), bar(1, 104.5, 104.8, 101.5, 103)], { lock: LIVE_LOCK });
-  check("the next candle that comes back to the moved stop closes the trade there, in profit", lockedOut.settlement?.outcome === "win" && lockedOut.settlement.hitPrice === 102 && near(lockedOut.settlement.r, 0.2));
-  const gapped = followTrade(buy, [bar(0, 100, 105, 99, 100.5), bar(1, 99, 99.5, 98, 99)], { lock: LIVE_LOCK });
+  // the profit lock on the same buy: the trigger is 110 (+1R), the moved stop 103 (+0.3R)
+  const reach = followTrade(buy, [bar(0, 100, 111, 101, 110.5)], { lock: LATE_LOCK });
+  check("a candle that reaches +1R moves the stop to +0.3R — for the candles after it, not for itself", reach.settlement == null && near(reach.stop, 103));
+  const lockedOut = followTrade(buy, [bar(0, 100, 111, 99, 110.5), bar(1, 110.5, 110.8, 102.5, 104)], { lock: LATE_LOCK });
+  check("the next candle that comes back to the moved stop closes the trade there, in profit", lockedOut.settlement?.outcome === "win" && lockedOut.settlement.hitPrice === 103 && near(lockedOut.settlement.r, 0.3));
+  const gapped = followTrade(buy, [bar(0, 100, 111, 99, 100.5), bar(1, 99, 99.5, 98, 99)], { lock: LATE_LOCK });
   check("if price is already back beyond the moved stop, the trade closes at the open — here at a small loss", gapped.settlement?.outcome === "loss" && gapped.settlement.hitPrice === 99 && near(gapped.settlement.r, -0.1));
-  check("a trade that has not reached +0.4R keeps its first stop", near(followTrade(buy, [bar(0, 100, 103.9, 99, 103)], { lock: LIVE_LOCK }).stop, 90));
-  const run = followTrade(buy, [bar(0, 100, 105, 99, 104.5), bar(1, 104.5, 131, 104, 130)], { lock: LIVE_LOCK });
+  check("a trade that has not reached +1R keeps its first stop", near(followTrade(buy, [bar(0, 100, 109.9, 99, 103)], { lock: LATE_LOCK }).stop, 90));
+  const run = followTrade(buy, [bar(0, 100, 111, 99, 110.5), bar(1, 110.5, 131, 110, 130)], { lock: LATE_LOCK });
   check("a locked trade that keeps going still reaches the 1:3 target", run.settlement?.outcome === "win" && run.settlement.hitPrice === 130 && near(run.settlement.r, 3));
 }
 
@@ -657,30 +663,30 @@ console.log("\nthe stop moved within minutes");
   const t0 = WEEK_OPEN;
   const min = (k: number, open: number, high: number, low: number, close: number) => ({ time: t0 + k * 60, open, high, low, close });
   const flat = (k: number) => min(k, 103, 103.5, 102.5, 103);
-  // the same buy: entry 100, stop 90, target 130; the trigger is 104 (+0.4R) and the moved stop 102 (+0.2R)
+  // the same buy: entry 100, stop 90, target 130; the trigger is 110 (+1R) and the moved stop 103 (+0.3R)
   const buy = { direction: "long" as const, entry: 100, stop_loss: 90, take_profit: 130, firedAt: t0 * 1000 + 8000 };
-  const delay = { lock: LIVE_LOCK, delaySeconds: TREND_LOCK_DELAY_SECONDS };
+  const delay = { lock: LATE_LOCK, delaySeconds: TREND_LOCK_DELAY_SECONDS };
   check("the settings: one confirmation is enough, and the stop counts as moved three minutes after the touch", TREND_CONFIRMATIONS_MIN === 1 && TREND_LOCK_ACT_SECONDS === 120 && TREND_LOCK_DELAY_SECONDS === 180);
-  const touch = followTradeMinutes(buy, [min(0, 100, 101, 99.5, 101), min(1, 101, 104.2, 100.8, 103.8)], delay);
-  check("the minute price first touches +0.4R is reported, and the stop has not moved yet", touch.settlement == null && touch.touchedAt === t0 + 60 && near(touch.stop, 90));
+  const touch = followTradeMinutes(buy, [min(0, 100, 101, 99.5, 101), min(1, 101, 110.2, 100.8, 109.8)], delay);
+  check("the minute price first touches +1R is reported, and the stop has not moved yet", touch.settlement == null && touch.touchedAt === t0 + 60 && near(touch.stop, 90));
   // touched in minute 1; the moved stop is in force from minute 4 (180 seconds after the start of minute 1)
-  const fallBack = [min(0, 100, 101, 99.5, 101), min(1, 101, 104.2, 100.8, 103.8), min(2, 103.8, 104, 103, 103.2), min(3, 103.2, 103.4, 102.6, 103), min(4, 103, 103.1, 101.8, 101.9), min(5, 101.9, 102, 95, 95.5)];
+  const fallBack = [min(0, 100, 101, 99.5, 101), min(1, 101, 110.2, 100.8, 109.8), min(2, 109.8, 110, 109, 109.2), min(3, 109.2, 109.4, 104.6, 105), min(4, 105, 105.1, 102.8, 102.9), min(5, 102.9, 103, 95, 95.5)];
   const saved = followTradeMinutes(buy, fallBack, delay);
-  check("a trade that touches +0.4R and falls back closes at +0.2R once the stop has been moved — a win, not the loss it becomes on 15-minute candles", saved.settlement?.outcome === "win" && saved.settlement.hitPrice === 102 && near(saved.settlement.r, 0.2) && saved.how === "lock" && saved.settlement.hitTime === t0 + 240);
-  const quarter = followTrade(buy, [{ time: t0, open: 100, high: 104.2, low: 95, close: 95.5 }, { time: t0 + M15, open: 95.5, high: 96, low: 95, close: 95.5 }], { lock: LIVE_LOCK });
+  check("a trade that touches +1R and falls back closes at +0.3R once the stop has been moved — a win, not the loss it becomes on 15-minute candles", saved.settlement?.outcome === "win" && saved.settlement.hitPrice === 103 && near(saved.settlement.r, 0.3) && saved.how === "lock" && saved.settlement.hitTime === t0 + 240);
+  const quarter = followTrade(buy, [{ time: t0, open: 100, high: 110.2, low: 95, close: 95.5 }, { time: t0 + M15, open: 95.5, high: 96, low: 95, close: 95.5 }], { lock: LATE_LOCK });
   check("…the same price path on 15-minute candles: the stop is moved a candle late and the trade closes at a loss", quarter.settlement?.outcome === "loss" && near(quarter.settlement.r, -0.45));
-  const tooFast = followTradeMinutes(buy, [min(0, 100, 101, 99.5, 101), min(1, 101, 104.2, 100.8, 103.8), min(2, 103.8, 104, 89, 89.5)], delay);
+  const tooFast = followTradeMinutes(buy, [min(0, 100, 101, 99.5, 101), min(1, 101, 110.2, 100.8, 109.8), min(2, 109.8, 110, 89, 89.5)], delay);
   check("a fall that comes before the stop could be moved still ends at the first stop", tooFast.settlement?.outcome === "loss" && tooFast.settlement.hitPrice === 90 && tooFast.how === "stop");
-  const gapped = followTradeMinutes(buy, [min(0, 100, 104.2, 99.5, 103.8), min(1, 103.8, 104, 103, 103.2), min(2, 103.2, 103.4, 101, 101.2), min(3, 101.2, 101.5, 100.5, 101)], delay);
-  check("if price is already beyond the moved stop when it comes into force, the trade closes at the open of that minute", gapped.settlement?.hitPrice === 101.2 && near(gapped.settlement.r, 0.12) && gapped.how === "lock");
-  const ran = followTradeMinutes(buy, [min(0, 100, 104.2, 99.5, 104), ...[1, 2, 3, 4].map((k) => min(k, 104, 106, 103.5, 105)), min(5, 105, 131, 104.8, 130)], delay);
+  const gapped = followTradeMinutes(buy, [min(0, 100, 110.2, 99.5, 109.8), min(1, 109.8, 110, 106, 106.2), min(2, 106.2, 106.4, 102.2, 102.4), min(3, 102.4, 102.6, 101.8, 102)], delay);
+  check("if price is already beyond the moved stop when it comes into force, the trade closes at the open of that minute", gapped.settlement?.hitPrice === 102.4 && near(gapped.settlement.r, 0.24) && gapped.how === "lock");
+  const ran = followTradeMinutes(buy, [min(0, 100, 110.2, 99.5, 110), ...[1, 2, 3, 4].map((k) => min(k, 110, 112, 109.5, 111)), min(5, 111, 131, 110.8, 130)], delay);
   check("a locked trade that keeps going still reaches the 1:3 target", ran.settlement?.outcome === "win" && ran.settlement.hitPrice === 130 && ran.how === "target");
   check("a minute touching the stop and the target counts as the stop", followTradeMinutes(buy, [min(0, 100, 131, 89, 120)], delay).how === "stop");
   // live: the stop is only moved once the message has gone out
-  const untold = followTradeMinutes(buy, fallBack, { lock: LIVE_LOCK });
+  const untold = followTradeMinutes(buy, fallBack, { lock: LATE_LOCK });
   check("live, a trade whose message has not gone out keeps its first stop, whatever price has touched", untold.touchedAt === t0 + 60 && untold.settlement == null && near(untold.stop, 90));
-  const told = followTradeMinutes(buy, fallBack, { lock: LIVE_LOCK, movedAt: t0 + 60 + TREND_LOCK_ACT_SECONDS });
-  check("live, the moved stop counts from the message plus the time to act — the same minute the backtest uses", told.settlement?.hitPrice === 102 && told.settlement.hitTime === saved.settlement?.hitTime);
+  const told = followTradeMinutes(buy, fallBack, { lock: LATE_LOCK, movedAt: t0 + 60 + TREND_LOCK_ACT_SECONDS });
+  check("live, the moved stop counts from the message plus the time to act — the same minute the backtest uses", told.settlement?.hitPrice === 103 && told.settlement.hitTime === saved.settlement?.hitTime);
   // the clock: the close of the 20th 15-minute candle, counted on the candles that exist
   const hours = Array.from({ length: TREND_MAX_HOLD_BARS * 15 + 30 }, (_, k) => flat(k));
   const timed = followTradeMinutes(buy, hours, delay);
@@ -751,6 +757,25 @@ console.log("\nsend rules");
   check("late: nothing is sent once a newer signal has been", sendBlock([{ ...row("short", false, `trend:${L}`), outcome_at: new Date(L * 1000).toISOString() }], lateSell, true) === "a newer signal has already been sent");
   check("late: the re-entry rule looks at the trade before it", !!sendBlock([{ ...row("short", false, `trend:${L - 2700}`, 62), outcome_at: new Date((L - 2700) * 1000).toISOString() }], { ...lateSell, entry: 60 }, true)?.includes("no new sell within"));
 
+
+  // ── the two stops and the meter (structure-scalp-v12) ──
+  check("the two stops are the constants: fast +0.4R -> +0.2R, later +1R -> +0.3R", FAST_LOCK.at === TREND_LOCK_AT_R && FAST_LOCK.to === TREND_LOCK_TO_R && LIVE_LOCK === FAST_LOCK && LATE_LOCK.at === TREND_LATE_LOCK_AT_R && LATE_LOCK.to === TREND_LATE_LOCK_TO_R);
+  check("a stored trade's stop rule is read back from its text — fast, later, and fast when there is none", lockOf(`3 × the risk; ${lockSentence(LATE_LOCK)} (4012.50); closed`).at === 1 && lockOf(`3 × the risk; ${lockSentence(LATE_LOCK)} (4012.50)`).to === 0.3 && lockOf(`3 × the risk; ${lockSentence(FAST_LOCK)} (4005.00)`).at === 0.4 && lockOf(null) === FAST_LOCK && lockOf("3 × the risk") === FAST_LOCK);
+  check("a trade stored before the meter (the old sentence) keeps the fast stop", lockOf("3 × the risk; the stop moves to +0.2R as soon as price touches +0.4R (4000.00); closed at market after 5 hours if neither is hit").at === 0.4);
+  {
+    const five = (k: number, o: number, h: number, l: number, c: number): Candle => ({ time: 3600 + k * 300, open: o, high: h, low: l, close: c, volume: 1 });
+    const m5 = [five(0, 1, 2, 0.5, 1.5), five(1, 1.5, 3, 1, 2), five(2, 2, 2.5, 0.2, 1), five(3, 1, 4, 1, 3), five(4, 3, 3.5, 2, 2.5), five(5, 2.5, 5, 2.4, 4), five(6, 4, 4.5, 3.9, 4.2)];
+    const clock = chartFromFive(m5, 0);
+    const shifted = chartFromFive(m5, 300);
+    check("a 15-minute chart from 5-minute candles: open, high, low and close of each quarter hour, the forming one left out", clock.length === 2 && clock[0].time === 3600 && clock[0].open === 1 && clock[0].high === 3 && clock[0].low === 0.2 && clock[0].close === 1 && clock[1].time === 4500 && clock[1].high === 5 && clock[1].close === 4);
+    check("the chart that starts five minutes later groups the same candles differently", shifted[0].time === 3000 && shifted[1].time === 3900 && shifted[1].open === 1.5 && shifted[1].high === 4 && shifted[1].low === 0.2 && shifted[1].close === 3 && shifted[shifted.length - 1].time === 4800 && shifted[shifted.length - 1].close === 4.2);
+    const D = 86400;
+    const ledger = [-1, 0.5, 0.5, 0.5, 0.2].map((r, k) => ({ chart: 0, exitTime: 100 * D + k * D, r }));
+    const m = meterOf(ledger, 3);
+    check("the meter adds up the trades that closed in its window, the one closing at the entry included", near(m.at(104 * D).sum, 1.7) && m.at(104 * D).trades === 4 && near(m.at(103 * D).sum, 0.5) && m.at(103 * D).trades === 4);
+    check("later stop only with enough closed trades and a total above zero; a trade not yet closed does not count", m.at(104 * D).late && m.lock(104 * D) === LATE_LOCK && !m.at(102 * D).late && m.lock(102 * D) === FAST_LOCK && m.at(104 * D - 1).trades === 3 && !m.at(104 * D - 1).late && meterOf([], 3).lock(0) === FAST_LOCK);
+    check(`the meter looks back ${TREND_METER_DAYS} days and needs ${TREND_METER_MIN_TRADES} closed trades`, meterOf(ledger).at(104 * D).days === TREND_METER_DAYS && meterOf(ledger.slice(0, TREND_METER_MIN_TRADES - 1).map((x) => ({ ...x, r: 1 }))).at(104 * D).late === false);
+  }
   const c = (high: number, low: number, close: number): Candle => ({ time: 0, open: 100, high, low, close, volume: 1 });
   const base = { ...setups.find((x) => x.s.setup!.direction === "long")!.s.setup!, direction: "long" as const, entry: 100, stopLoss: 80, risk: 20, takeProfit: 160 };
   const le = lateEntry(base, [c(106, 98, 105)]);

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { EXECUTION_CANDLES, EXECUTION_TIMEFRAME, SCAN_HISTORY } from "@/lib/analysis/execution";
-import { buildTrendSeries, emaOf, structureMarks, trendStateAt, TREND_QUIET_HOURS_UTC, TREND_LOCK_AT_R, TREND_LOCK_TO_R, TREND_MAX_HOLD_BARS, TREND_MAX_OPEN, TREND_MAX_RISK_ATR, TREND_MIN_CANDLES, TREND_MIN_H1_CANDLES, TREND_MIN_RISK_ATR, TREND_REENTRY_MINUTES, TREND_REENTRY_R, TREND_SR_DAYS, TREND_SR_TOUCHES, TREND_TARGET_R, TREND_MAX_CANDLE_ATR, TREND_SD_AHEAD_R } from "@/lib/analysis/trend";
+import { buildTrendSeries, emaOf, structureMarks, trendStateAt, TREND_QUIET_HOURS_UTC, TREND_LOCK_AT_R, TREND_LOCK_TO_R, TREND_LATE_LOCK_AT_R, TREND_LATE_LOCK_TO_R, TREND_METER_DAYS, TREND_MAX_HOLD_BARS, TREND_MAX_OPEN, TREND_MAX_RISK_ATR, TREND_MIN_CANDLES, TREND_MIN_H1_CANDLES, TREND_MIN_RISK_ATR, TREND_REENTRY_MINUTES, TREND_REENTRY_R, TREND_SR_DAYS, TREND_SR_TOUCHES, TREND_TARGET_R, TREND_MAX_CANDLE_ATR, TREND_SD_AHEAD_R } from "@/lib/analysis/trend";
 import { fetchScanCandles } from "@/lib/engine/scanner";
 import { fetchCandles } from "@/lib/oanda";
 import type { Candle } from "@/lib/types";
@@ -76,6 +76,9 @@ export async function GET(req: NextRequest) {
         targetR: TREND_TARGET_R,
         lockAtR: TREND_LOCK_AT_R,
         lockToR: TREND_LOCK_TO_R,
+        lateLockAtR: TREND_LATE_LOCK_AT_R,
+        lateLockToR: TREND_LATE_LOCK_TO_R,
+        meterDays: TREND_METER_DAYS,
         maxOpen: TREND_MAX_OPEN,
         reentryMinutes: TREND_REENTRY_MINUTES,
         reentryR: TREND_REENTRY_R,

@@ -4,15 +4,20 @@ Signal-only gold (XAU/USD) trading system: a **market-structure scalp on the 15-
 ("the trend scalp"). One trade at a time, a **1:3** target with a **profit lock**, every trade
 closed within **five hours**, with **support and resistance zones** deciding where not to enter
 and where the stop goes, **supply and demand zones** it will not trade into, no duplicate
-entries, and at least **one of six trend confirmations** before any trade. The profit lock is
-moved **within minutes**: a one-minute check says when. About **three trades in four close in
-profit**, at about **one and a half trades a trading day** over the last year: 783 trades in five
-years, 76% won, +170.1R, worst drawdown 5.1R, three losses in a row seven times and never four
-([backtest](#backtesting)).
+entries, and at least **one of six trend confirmations** before any trade. Each trade has one of
+two profit locks, and its signal says which: the **fast stop** (to +0.2R once the trade is 0.4R
+up) or the **later stop** (to +0.3R once it is 1R up). The later stop is used only while the
+rules have been making money over the last 14 days — a **meter** read when the signal is sent —
+and a one-minute check says when to move the stop. About **seven trades in ten close in
+profit**, a win is worth about as much as a loss (0.9R each), at about **one and a third trades
+a trading day** over the last year. As a live backtest (the meter's length re-chosen every three
+months from the three years before): 723 trades in five years, 69% won, +217.8R (+26,989 pips),
+worst drawdown 5.9R, longest losing run four
+([why](#the-meter-which-stop-a-trade-gets-30-november-2026), [backtest](#backtesting)).
 
 The scanner reads the chart every 15 minutes; when a candle completes an entry, the trade —
 entry, stop loss and take profit — is sent to Telegram. While a trade is open, a one-minute
-check follows it and sends "move your stop now" as soon as price touches +0.4R. The user
+check follows it and sends "move your stop now" as soon as price touches the level its signal named. The user
 reviews each signal and executes manually — the system never places trades.
 
 A second, separate system for **Bitcoin** is shown on its own page and does not send signals
@@ -42,7 +47,7 @@ database needs the files in `supabase/migrations/` that it has not had yet).
 | Daily | the bias: last closed day above its 50-day average → buys only; below → sells only |
 | 1-hour | the trend: its market structure (bullish or bearish) has to agree with the daily bias |
 | 15-minute (`EXECUTION_TIMEFRAME`) | the chart, the entries and the stop |
-| 1-minute | the open trade is followed on it, so the stop is moved within minutes of +0.4R |
+| 1-minute | the open trade is followed on it, so the stop is moved within minutes of its trigger (+0.4R or +1R) |
 
 A higher-timeframe candle is only read once it has closed.
 
@@ -91,7 +96,7 @@ Conditions 3 to 6 and 9 come from the losing trades, 8 from the support and resi
 | Entry | at market, at the close of the 15-minute candle |
 | Stop loss | just beyond the support (buy) or resistance (sell) zone behind the entry, plus 0.2 ATR, when there is one and that puts the stop between 0.75 and 2 ATR away. Otherwise just beyond the high of the last two candles for a sell (their low for a buy) — the small pullback the trade is leaving behind — plus 0.2 ATR, never closer than 0.75 ATR or further than 2 ATR. The distance is 1R. A pullback entry's stop goes 0.2 ATR beyond the pullback's own low (buy) or high (sell), never closer than 0.75 ATR; a pullback whose stop would be more than 2 ATR away is not traded |
 | Take profit | 3 × the risk (1:3) |
-| Profit lock | once price has gone 0.4R the trade's way, the stop is moved to 0.2R in profit, straight away: a one-minute check sends the Telegram message as soon as price touches the level. The backtest counts the moved stop from three minutes after the minute of the touch — one minute for the message, two to move it ([why](#the-stop-moved-within-minutes-27-november-2026)) |
+| Profit lock | each trade has one of two, named in its signal. **Fast stop:** once price has gone 0.4R the trade's way the stop is moved to 0.2R in profit. **Later stop:** to 0.3R in profit once price has gone 1R. The later stop is given while the rules — run with the fast stop on three 15-minute charts of gold (starting on the quarter hour, 5 and 10 minutes after it) — made money over the last 14 days, with at least four trades closed; the fast stop otherwise. A one-minute check sends the Telegram message as soon as price touches the trigger, and the stop is moved by hand straight away |
 | Time limit | closed at market at the close of the 20th candle — five hours |
 | Positions | **one trade at a time**; no new signal until it has closed |
 | No duplicates | within 60 minutes of the last trade's entry, no new trade on the same side within 1R of that entry's price |
@@ -342,6 +347,126 @@ to the target is now closed at +0.2R: 14 fewer full targets in five years and ab
 moving the stop at the 15-minute check — for three trades in four won instead of seven in ten,
 and no run of four losses in five years. It only works if the stop is moved: ten minutes late,
 it is back where it was.
+
+### The stop moved later (27 November 2026)
+
+The owner saw a week whose winners were wiped out by its losers and asked for a fix. With the
+stop moved to +0.2R at +0.4R, 8 of that week's 12 trades closed at the moved stop for +0.1R to
++0.2R each while three full stops cost about 1R each. Over five years the average win was 0.57R
+and the average loss 0.88R — one loss cost about 1.6 wins — and the trades closed at the moved
+stop had gone a median +0.6R before they turned.
+
+Thirteen ideas from 39 sources (trading education sites, prop-firm guides, forums, a YouTube
+test of break-even stops) and from the trading skills were tested as live backtests: each chosen
+every three months from the three years before, and only among settings that won 60% or more of
+their trades there. Five years, against +169.2R for the rules then live:
+
+| Idea | Five years |
+| --- | --- |
+| Trail the stop behind 5- or 15-minute swings once it has moved | +166.3R |
+| Close a trade that has not reached +0.2R or +0.3R after 30–90 minutes | +166.8R |
+| Close when a 15-minute candle closes beyond the entry candle | never chosen |
+| At most 2 to 5 trades a day | +163.4R |
+| No trades on US and UK holidays and half days | +159.6R |
+| No entries in the US data hour or on Fed afternoons | +160.0R |
+| The dollar (EUR/USD) has to agree | +161.6R |
+| Stop for the day or the week after giving back part of its profit | +168.9R |
+| Half stake after a loss | +167.6R |
+| Skip a session, entry or side that lost 2R or more in the last two weeks | +160.0R |
+| Close a part of the trade early (tested 27 and again 29 November 2026) | +164.6R |
+| **Move the stop later** | **+182.8R** |
+
+Closing a part early — half, a third or two thirds at +0.5R to +2R, or in steps at +1R and +2R —
+made less on all nine schedules, with the old stop and with the new one (half at +1R: +139.6R
+against +169.2R, and +174.6R against +220.2R with the stop moved later). The profit comes from
+the trades that run: over five years the 140 that reached the target or the five-hour limit made
++255R, the 495 closed at the moved stop +69R, and the 150 full stops cost 155R. A trade that
+reached +1R ended at +1.23R on average, so selling part of it there gives profit away.
+
+The measured studies among the sources say the same: stop and exit rules move results between
+the win rate and the size of a win, and the average stays about where it was. Moving the stop
+later was picked as +1R → +0.3R for each of the last four quarters (before that +0.6R → +0.3R,
++0.6R → +0.2R or the old stop). As a live backtest, to 27 November 2026 02:15 New York (pips at
+$0.10, after costs):
+
+| | +0.2R once +0.4R (the fast stop) | **+0.3R once +1R (the later stop, for every trade)** |
+| --- | --- | --- |
+| 5 years | +21,990 pips (+169.2R) | **+25,170 pips (+182.8R)** |
+| 1 year | +15,379 pips (+95.5R) | **+18,185 pips (+102.5R)** |
+| 3 months | +2,310 pips (+16.8R) | **+4,478 pips (+31.1R)** |
+| 2 weeks | +1,079 pips (+9.2R) | **+3,068 pips (+24.6R)** |
+| 1 week | +84 pips (+0.8R) | **+773 pips (+4.2R)** |
+| Won, last year | 77% | 62% |
+| One loss costs | 1.5 wins | 0.9 wins |
+| Losing trades, last year | 90 | 128 |
+| Worst week, last year | −1.8R | −4.7R |
+| Worst drawdown / longest losing run, five years | 5.1R / 3 | 9.3R / 5 |
+
+**It trades win rate for the size of a win.** More trades lose, the bad weeks are deeper and the
+worst drawdown almost doubles: per R of worst drawdown the old stop earned more (33R against
+20R over five years). The owner chose the bigger wins. Used for all five years instead of chosen
+as it went, the new stop wins only 56–57% in the two quiet years to November 2023, three losses
+in a row come 29 times instead of 7, and the longest run is seven. It does not depend on moving
+the stop fast: moved 1, 3, 5, 10 or 15 minutes after the touch, five years make +220R to +228R
+with 60–62% won.
+
+### The entries (29 November 2026)
+
+The owner asked for better entries. Over five years 78% of the trades went +0.4R their way, half
+of those within 15 minutes, after going a median 0.22R against the entry first; of the 150 full
+stops, 61% never went +0.2R their way. Three other ways of entering were tested on 1-minute
+candles with the stop then live (+0.2R once +0.4R), against +21,990 pips (+169.2R):
+
+| Entry | Five years | As a live backtest |
+| --- | --- | --- |
+| A stop order 0.1R to 0.3R beyond the price: enter only if it goes the trade's way first | +56R to +114R | +157.4R, chosen with the next row |
+| A limit order 0.15R to 0.35R back toward the stop: a better price | +28R to +111R | |
+| The last 15 minutes read every 5 minutes instead of on the clock quarter hour | +15,878 pips (+124.6R), 1,226 trades | +143.7R |
+
+Waiting loses the trades that run at once, and those are the ones that pay. Reading every five
+minutes entered 225 of the same moves five or ten minutes sooner, and those did better (+56.7R
+against +41.0R) — but it also took 594 trades the clock chart never gives (63% won, −14.6R) and,
+being busy, missed 156 of the live trades (+43.6R). The entry stays at the open after a clock
+quarter hour closes.
+
+### The meter: which stop a trade gets (30 November 2026)
+
+The owner asked for better results. Eight families of ideas were searched on the live rules, each
+as a live backtest and each also on the two charts that start 5 and 10 minutes after the quarter
+hour: entry filters (about 1,900 of them), switching the system off by session, weekday or recent
+results, which setup is taken when several come together, the other charts as confirmation,
+stake size, the target and time limit, and the signal candle's shape. **None beat the live
+rules — except where the later stop was used for part of the trades.** Fair value gaps,
+liquidity sweeps, support/resistance and supply/demand zones, trend lines and a
+break-of-structure system on 15-minute to 4-hour charts were built from published descriptions
+and tested the same way: each lost money or made too little on its own (between −39R and +41R in
+five years on a chart, none positive on all three), and lowered the result when added.
+
+What held: the later stop is good when the market is paying the rules and costly when it is
+not, and the rules' own recent results say which. The **meter** runs the rules with the fast stop
+on the three charts, whether or not a signal was sent, and adds up the trades that closed in the
+last 5 to 14 days. Above zero, with at least four trades: the later stop. Otherwise the fast one.
+As a live backtest — the length re-chosen every three months among 5, 7, 10 and 14 days from the
+three years before, the three charts pooled; to 29 November 2026 (pips at $0.10, after costs):
+
+| | Fast stop for every trade (before) | **Later stop while the meter is above zero (now)** |
+| --- | --- | --- |
+| 5 years | +21,990 pips (+169.2R) | **+26,989 pips (+217.8R)** |
+| 1 year | +15,231 pips (+93.1R) | **+17,738 pips (+113.3R)** |
+| 3 months | +2,310 pips (+16.8R) | **+4,603 pips (+34.2R)** |
+| 2 weeks | +1,079 pips (+9.2R) | **+2,596 pips (+20.9R)** |
+| 1 week | +84 pips (+0.8R) | **+773 pips (+4.2R)** |
+| Won, five years | 76% | 69% |
+| Worst drawdown / longest losing run | 5.1R / 3 | 5.9R / 4 |
+| Three losses in a row, five years | 7 times | 13 times |
+| The other two charts, five years | +39.9R and +54.7R | +83.2R and +78.6R |
+
+The result was rebuilt independently three times and checked line by line for hindsight; a second
+build from the description alone gave the same numbers. What it costs: fewer trades win, and
+three losses in a row come about twice as often. What it is not: a later stop switched on in
+randomly chosen weeks makes about +197R, so about half of the gain is the later stop itself and
+half the meter. For the quarter from December 2026 the past picks 14 days
+(`TREND_METER_DAYS`); the choice is made again every three months.
 
 ## Four ways gold is usually traded, tested
 
@@ -632,7 +757,9 @@ used for it. Results are given on **five years, one year, three months, two week
   the 15-minute Fibonacci 50% scalp about broke even. Not deployed.
 - **The gold scalp:** two changes held and went live on 27 November 2026 — [one confirmation
   instead of five](#one-confirmation-instead-of-five-27-november-2026) and [the stop moved within
-  minutes](#the-stop-moved-within-minutes-27-november-2026).
+  minutes](#the-stop-moved-within-minutes-27-november-2026). The same day the owner chose a third:
+  [the stop moved later](#the-stop-moved-later-27-november-2026) (structure-scalp-v11), and on 30 November the later stop was made to depend on
+  [the meter](#the-meter-which-stop-a-trade-gets-30-november-2026) (structure-scalp-v12).
 
 ## Scanning
 
@@ -640,7 +767,7 @@ used for it. Results are given on **five years, one year, three months, two week
   `Authorization: Bearer $CRON_SECRET`. Each scan first settles the open trade, then reads the
   last closed 15-minute candle.
 - **The one-minute check.** While a trade is open, `/api/watch` follows it on 1-minute candles:
-  as soon as price touches +0.4R the "move your stop now" message goes to Telegram, and a trade
+  as soon as price touches the trade's trigger (+0.4R or +1R, as its signal said) the "move your stop now" message goes to Telegram, and a trade
   that reaches its stop, target or time limit is closed in the feed. The trade is scored with the
   moved stop from two minutes after that message, so the feed shows what moving it then gives.
   It needs a second scheduler job, **every minute**, with the same bearer secret; with no trade
@@ -692,41 +819,50 @@ so are the costs and the measures. The backtest uses the scanner's own detection
 closed 15-minute candle fills at the next candle's open, the full spread + slippage ($0.35 per
 ounce) is charged once, and the open trade is followed on 1-minute candles (fetched for every
 setup and cached) — stop first, then the target, then the profit lock, then the time limit —
-with the moved stop in force from three minutes after the minute price touched +0.4R. Candles are cached in `.cache/`. The `/backtests` page shows the
+with the moved stop in force from three minutes after the minute price touched the trade's trigger. Each trade's stop rule comes from the meter, which the backtest builds from 5-minute candles and the 1-minute candles of every setup on the three charts. Candles are cached in `.cache/`. The `/backtests` page shows the
 stored runs of the live rules and its **Quick run** button backtests the last six months on
 the server.
 
-XAU/USD, to 2026-11-27, in R (1R = the risk of one trade):
+XAU/USD, to 2026-11-29, in R (1R = the risk of one trade):
 
 | | Trades | A week | Win rate | Total | Costs doubled | Worst drawdown | Longest losing run |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **5 years** | **783** | **3.0** | **76%** | **+170.1R** | **+142.4R** | **5.1R** | **3** |
-| Last 3 years | 700 | 4.5 | 76% | +159.2R | +135.7R | 5.1R | 3 |
-| 1 year | 387 | 7.4 | 77% | +96.4R | +85.8R | 5.1R | 3 |
-| 3 months | 91 | 7.0 | 74% | +17.7R | +14.9R | 4.4R | 3 |
-| 2 weeks | 31 | 15.5 | 77% | +10.1R | +9.1R | 2.3R | 2 |
-| 1 week | 10 | 10.0 | 70% | +1.7R | +1.5R | 1.7R | 1 |
+| **5 years** | **717** | **2.8** | **68%** | **+223.5R** | **+197.9R** | **7.1R** | **4** |
+| Last 3 years | 637 | 4.1 | 68% | +206.5R | +185.0R | 7.1R | 4 |
+| 1 year | 347 | 6.7 | 69% | +113.3R | +103.7R | 5.4R | 4 |
+| 3 months | 82 | 6.3 | 72% | +34.2R | +31.6R | 5.4R | 3 |
+| 2 weeks | 25 | 12.5 | 80% | +20.9R | +20.1R | 2.3R | 2 |
+| 1 week | 8 | 8.0 | 75% | +4.2R | +4.0R | 1.0R | 1 |
+
+These rows use today's meter length (14 days) for all five years. Chosen as it went — the live
+backtest, the figure to compare — five years made +217.8R from 723 trades, 69% won, worst
+drawdown 5.9R, longest losing run four ([the meter](#the-meter-which-stop-a-trade-gets-30-november-2026)).
+In pips: five years +27,670, one year +17,738, three months +4,603, two weeks +2,596, one week
++773.
 
 | Year from | Trades | A week | Win rate | Total |
 | --- | --- | --- | --- | --- |
-| Nov 2021 | 47 | 0.9 | 79% | +8.1R |
-| Nov 2022 | 36 | 0.7 | 72% | +2.9R |
-| Nov 2023 | 78 | 1.5 | 74% | +23.3R |
-| Nov 2024 | 235 | 4.5 | 74% | +39.5R |
-| Nov 2025 | 387 | 7.4 | 77% | +96.4R |
+| Nov 2021 | 44 | 0.8 | 64% | +9.7R |
+| Nov 2022 | 36 | 0.7 | 64% | +7.3R |
+| Nov 2023 | 73 | 1.4 | 64% | +22.8R |
+| Nov 2024 | 217 | 4.2 | 68% | +70.4R |
+| Nov 2025 | 347 | 6.7 | 69% | +113.3R |
 
-- **How trades end:** 149 at the first stop (a full loss), 494 at the moved stop (a small gain,
-  or a little less when price was already through it), 55 at the 1:3 target, 85 at the five-hour
-  limit.
-- **What a win and a loss are worth:** the average win is 0.57R, the average loss 0.88R.
-- **How long they last:** half are over within 45 minutes. None is held longer than five hours.
-- **By entry:** momentum candles +62.3R (312 trades, 77% won), pullbacks +45.4R (132, 83%),
-  breaks of structure +33.4R (240, 70%), breakouts on a momentum candle +29.0R (99, 79%). Buys
-  +106.0R (541 trades, 76%), sells +64.1R (242, 76%).
-- **Weeks:** 178 of the 261 weeks had trades; in 119 of them 70% or more won, and 125 ended in
-  profit.
-- **Losing runs and bad days:** three losses in a row seven times in five years, never four. Five
-  days lost 2R or more; the worst lost 2.4R.
+- **How trades end:** 193 at the first stop (a full loss), 294 at the moved stop (a small gain,
+  or a little less when price was already through it), 76 at the 1:3 target, 154 at the
+  five-hour limit.
+- **The two stops:** 425 trades had the later stop (62% won, +153.1R) and 292 the fast stop (75%
+  won, +70.4R).
+- **What a win and a loss are worth:** the average win is 0.90R, the average loss 0.91R.
+- **How long they last:** half are over within about an hour and a quarter. None is held longer
+  than five hours.
+- **By entry:** momentum candles +89.3R (293 trades, 69% won), breaks of structure +55.7R (214,
+  61%), pullbacks +55.2R (121, 74%), breakouts on a momentum candle +23.2R (89, 71%). Buys
+  +141.0R (498 trades, 67%), sells +82.4R (219, 68%).
+- **Weeks:** 178 of the 261 weeks had trades; 120 of them ended in profit, and in 92 of them 70%
+  or more won. The worst week lost 3.0R.
+- **Losing runs and bad days:** three losses in a row 18 times in five years, four in a row 7
+  times, never five. 11 days lost 2R or more; the worst lost 2.8R.
 
 **Read this before trusting it.**
 
@@ -734,25 +870,35 @@ XAU/USD, to 2026-11-27, in R (1R = the risk of one trade):
   take-profit (a weekend gap), a real order fills at the better opening price; the backtest and
   the trade record book the target itself. It happened once on gold and twice on Bitcoin in the
   whole history, and understates the result by about 2R and 0.4R.
-- **A high win rate is not a high profit.** Most wins are the moved stop at +0.2R; the losses
-  are mostly a full 1R. It averages 0.22R a trade — 0.18R with costs doubled. Without the lock
-  the same entries make more, but only about half of them win.
-- **The lock needs you to act, within minutes.** The table counts the moved stop from three
-  minutes after price touched +0.4R. That needs the one-minute check running (a scheduler job
-  every minute) and the stop moved within two minutes of the message. Moved ten minutes late,
-  the win rate falls back to about 69%; not moved at all, the result is not the one in the table.
+- **The same rules on a chart five or ten minutes off the clock make far less.** A 15-minute
+  chart can start at :00, :05 or :10; the rules were built and corrected on the first. With the
+  stop used until 27 November 2026, five years made +169.2R on the clock chart and +39.9R and
+  +54.7R on the other two — setup for setup +0.16R against +0.10R and +0.09R — and in the three
+  years before the five none of the three made money (−7R, −7R, −16R). Part of that may be real
+  (the US data hour made +49.6R on the clock chart and +8.0R and +3.9R off it), but much of it
+  is the rules fitting this chart's past. Expect less live than the tables show.
+- **Fewer winners than the fast stop alone, and more losing runs.** About seven trades in ten
+  win instead of three in four; three losses in a row came 18 times in five years instead of 7,
+  and four in a row 7 times instead of never. That is the price of the larger wins.
+- **The meter is a recent finding.** It was found on 29–30 November 2026 among many ideas tried
+  on these same five years. It was chosen as a live backtest and holds on the two other charts,
+  but about half of its gain is what any part-time later stop would give.
+- **Move the stop when told.** The table counts the moved stop from three minutes after price
+  touched the trigger. Moved 1, 5, 10 or 15 minutes after the touch, five years make +222R to
+  +226R with 64–69% won: later hands win less often. Not moved at all, the result is not the one
+  in the table.
 - **It trades often only while gold is this active.** The cost limit keeps it out when
   15-minute candles are small: about one trade a week in the first two years, seven a week in
   the last. If gold goes quiet, it will too.
-- **Most of the evidence is two years old or less.** 622 of the 783 trades, and four-fifths of
+- **Most of the evidence is two years old or less.** 564 of the 717 trades, and four-fifths of
   the profit, are from the last two years. The filters and the lock were chosen by looking at
   these same five years, so expect less than the table.
 - **Check the spread you actually pay.** Everything above assumes $0.35 an ounce a trade. At
-  twice that the five-year result falls from +170R to +142R.
+  twice that the five-year result falls from +224R to +198R.
 - **Size.** In the last twelve months the stop was $6 to $74 an ounce, $14 in the middle. The
   usual minimum trade (0.01 lot = 1 oz) then risks about 3% of a $500 account per trade — six
-  times the 0.5% the system assumes. At 0.5% a trade, $500 became $1,158 over the five years;
-  at 1% it became $2,627. The Telegram message gives the size for both.
+  times the 0.5% the system assumes. At 0.5% a trade, $500 became $1,507 over the five years;
+  at 1% it became $4,413. The Telegram message gives the size for both.
 
 ## Verification
 

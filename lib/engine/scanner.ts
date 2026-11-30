@@ -1,13 +1,14 @@
 import type { Candle, Pair, SignalDirection, StrategyId } from "@/lib/types";
 import { STRATEGY_IDS, strategyOf, TREND_KEY_PREFIX, TREND_STRATEGY } from "@/lib/types";
 import { fetchCandles } from "@/lib/oanda";
+import { readMeter } from "@/lib/engine/meter";
+import { LATE_LOCK, LIVE_LOCK, lockSentence } from "@/lib/engine/outcomes";
+import type { MeterReading } from "@/lib/analysis/meter";
 import { EXECUTION_BAR_SECONDS, EXECUTION_TIMEFRAME, SCAN_HISTORY } from "@/lib/analysis/execution";
 import {
   buildTrendSeries,
   trendStateAt,
   TREND_DAYS,
-  TREND_LOCK_AT_R,
-  TREND_LOCK_TO_R,
   TREND_MAX_HOLD_BARS,
   TREND_MAX_OPEN,
   TREND_MAX_RISK_ATR,
@@ -274,6 +275,8 @@ export async function runScan(opts: {
       return sendBlock(rows, c.signal, c.late);
     };
     const candidates: Candidate[] = [];
+    /** the meter, read once a scan and only when there is a setup (undefined = not read yet, null = could not be read) */
+    let meter: MeterReading | null | undefined;
     try {
       if (data.m15.length <= TREND_MIN_CANDLES || data.h1.length <= TREND_MIN_H1_CANDLES) {
         push("error", "not enough candles returned");
@@ -294,6 +297,23 @@ export async function runScan(opts: {
       if (!setup) continue;
       const up = setup.direction === "long";
       const c = series.candles[i];
+      // which profit lock this trade gets: the later stop while the rules have been paid over the last days, the fast stop otherwise
+      if (meter === undefined) {
+        try {
+          meter = await readMeter(pair, data.daily, now);
+        } catch (e) {
+          meter = null;
+          push("error", `the meter could not be read (${(e as Error).message.slice(0, 80)}) — this trade gets the fast stop`);
+        }
+      }
+      const lock = meter?.late ? LATE_LOCK : LIVE_LOCK;
+      const dirSign = up ? 1 : -1;
+      const tradeRisk = Math.abs(setup.entry - setup.stopLoss);
+      const lockTrigger = setup.entry + dirSign * lock.at * tradeRisk;
+      const lockStop = setup.entry + dirSign * lock.to * tradeRisk;
+      const meterNote = meter
+        ? `${meter.late ? "Later stop" : "Fast stop"}: over the last ${meter.days} days the rules made ${meter.sum >= 0 ? "+" : ""}${meter.sum.toFixed(1)}R on ${meter.trades} closed trades (three 15-minute charts)${meter.late ? " — wins are let run" : " — wins are banked early"}.`
+        : "Fast stop: the meter could not be read.";
       const hoursOf = (bars: number) => (bars * EXECUTION_BAR_SECONDS) / 3600;
       const why =
         setup.trigger === "pullback to the broken level" && setup.level != null
@@ -329,7 +349,7 @@ export async function runScan(opts: {
           take_profit: setup.takeProfit,
           r_multiple: TREND_TARGET_R,
           sl_basis: stopWhy,
-          tp_basis: `${TREND_TARGET_R} × the risk; the stop moves to +${TREND_LOCK_TO_R}R as soon as price touches +${TREND_LOCK_AT_R}R (${setup.lockTrigger.toFixed(2)}); closed at market after ${holdHours} hours if neither is hit`,
+          tp_basis: `${TREND_TARGET_R} × the risk; ${lockSentence(lock)} (${lockTrigger.toFixed(2)}) — ${meterNote.replace(/\.$/, "")}; closed at market after ${holdHours} hours if neither is hit`,
           confidence: state.checks.filter((x) => x.met).length,
           confirmations: { ...Object.fromEntries(state.checks.map((x) => [x.label, x.met])), [`Entry: ${setup.trigger}`]: true },
         },
@@ -345,10 +365,11 @@ export async function runScan(opts: {
             why,
             stopWhy,
             targetR: TREND_TARGET_R,
-            lockTrigger: setup.lockTrigger,
-            lockStop: setup.lockStop,
-            lockAtR: TREND_LOCK_AT_R,
-            lockToR: TREND_LOCK_TO_R,
+            lockTrigger,
+            lockStop,
+            lockAtR: lock.at,
+            lockToR: lock.to,
+            meterNote,
             holdHours,
             trendDays: TREND_DAYS,
             confirmed: setup.confirmed,

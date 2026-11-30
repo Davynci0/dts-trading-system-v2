@@ -40,13 +40,17 @@ import { tradeCost } from "./instruments";
  *  - THE EXIT: the stop, a take-profit at 3 times the risk, or the clock — a
  *    trade that has reached neither after 20 candles (five hours) is closed
  *    at market.
- *  - THE PROFIT LOCK: once price has gone 0.4R the trade's way, the stop is
- *    moved to 0.2R in profit. Half of all trades end there with a small gain
- *    instead of coming back to the stop; the ones that keep going still have
- *    the 1:3 target. The move is asked for WITHIN A MINUTE of the touch (a
- *    one-minute check sends the message), not at the next 15-minute scan: a
- *    trade that touches +0.4R and falls straight back then ends as a small
- *    win instead of a loss (see TREND_LOCK_DELAY_SECONDS).
+ *  - THE PROFIT LOCK: once price has gone some way in the trade's favour the
+ *    stop is moved into profit, so a trade that comes back ends with a small
+ *    gain instead of a loss. There are two forms, and each trade is given one
+ *    when its signal is sent (lib/analysis/meter.ts):
+ *      the fast stop — to +0.2R once +0.4R is reached: many small wins;
+ *      the later stop — to +0.3R once +1R is reached: fewer, bigger wins.
+ *    The later stop is used only while the rules have been making money over
+ *    the last TREND_METER_DAYS days (counted on three 15-minute charts of the
+ *    same market), the fast stop otherwise. The move is asked for WITHIN A
+ *    MINUTE of the touch (a one-minute check sends the message), not at the
+ *    next 15-minute scan (see TREND_LOCK_DELAY_SECONDS).
  *  - NO TRADE when the spread and slippage would be more than 6% of the risk.
  *  - SUPPORT AND RESISTANCE: zones where at least three 1-hour swing highs or
  *    lows of the last 30 days sit within 0.15 of a day's average range. They
@@ -103,9 +107,38 @@ export const TREND_MAX_RISK_ATR = 2;
 export const TREND_TARGET_R = 3;
 /** A trade that has reached neither level by the close of this many 15-minute candles (five hours) is closed at market. */
 export const TREND_MAX_HOLD_BARS = 20;
-/** Profit lock: once price has gone this many R the trade's way, the stop is moved to this many R in profit. */
+/**
+ * The fast stop — the profit lock a trade gets unless the meter says otherwise: once price has gone
+ * TREND_LOCK_AT_R the trade's way, the stop is moved to TREND_LOCK_TO_R in profit. Three trades in four win
+ * with it, but most wins are about +0.2R, so one loss costs about 1.5 wins.
+ */
 export const TREND_LOCK_AT_R = 0.4;
 export const TREND_LOCK_TO_R = 0.2;
+/**
+ * The later stop — to +0.3R once +1R is reached: about six trades in ten win, a win is worth more than a loss.
+ * Used for every trade (27 November 2026 study) it made more over five years but with a worst drop of 9.3R and
+ * runs of five to seven losses, so it is switched by the meter below.
+ */
+export const TREND_LATE_LOCK_AT_R = 1;
+export const TREND_LATE_LOCK_TO_R = 0.3;
+/**
+ * The meter (structure-scalp-v12, 30 November 2026): a trade gets the later stop only while these rules, traded
+ * with the fast stop, made money over the last TREND_METER_DAYS days — the sum of the results of the trades
+ * that CLOSED in that time on three 15-minute charts of the same market (starting on the quarter hour, 5 and
+ * 10 minutes after it: TREND_METER_OFFSETS), with at least TREND_METER_MIN_TRADES of them. Otherwise the fast
+ * stop. When the market is paying the rules, wins are let run; when it is not, they are banked early.
+ *
+ * As a live backtest (the length re-chosen every three months among 5, 7, 10 and 14 days from the three years
+ * before, three charts pooled; to 29 November 2026): five years 723 trades, 69% won, +217.8R (+26,989 pips)
+ * against +169.2R for the fast stop alone; last year +113.3R against +93.1R; worst drop 5.9R (5.1R); longest
+ * losing run 4 (3); three losses in a row 13 times (7). The two other charts rose from +39.9R and +54.7R to
+ * +83.2R and +78.6R. A later stop switched on in random weeks makes about +197R, so about half of the gain is
+ * the later stop itself and half the meter. The past picks 14 days for the quarter from December 2026;
+ * scripts/backtest.ts prints the result for this length — re-choose it each quarter.
+ */
+export const TREND_METER_DAYS = 14;
+export const TREND_METER_MIN_TRADES = 4;
+export const TREND_METER_OFFSETS = [0, 300, 600] as const;
 /**
  * How fast the stop is moved. A one-minute check sends the "move your stop"
  * message as soon as the trigger has been touched, and the stop is then moved
@@ -113,7 +146,7 @@ export const TREND_LOCK_TO_R = 0.2;
  * (live), which the backtest takes as TREND_LOCK_DELAY_SECONDS after the start
  * of the minute in which price first touched the trigger — up to a minute for
  * the message, two more to act. Followed minute by minute over five years (27
- * November 2026), moving the stop within a minute of the touch instead of at
+ * November 2026, with the fast stop), moving the stop within a minute of the touch instead of at
  * the next 15-minute check turned 36 small losses and 5 full stops into small
  * wins (71% → 79% won, runs of three losses 8 → 2) and cost 14 of the 51 full
  * targets (+144R → +120R): a faster hand means more winners and fewer runners.

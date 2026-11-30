@@ -60,6 +60,21 @@ export async function loadPairData(pair: string, warmupDays: number = WARMUP_DAY
 }
 
 /**
+ * The 5-minute candles of the backtest window and its warm-up, cached like the
+ * others. The meter (lib/analysis/meter.ts) builds from them the 15-minute
+ * charts that start 5 and 10 minutes after the quarter hour.
+ */
+export async function loadFiveMinute(pair: string, warmupDays: number = WARMUP_DAYS): Promise<Candle[]> {
+  const end = windowEnd();
+  const file = `${CACHE_DIR}/${pair}-m5-${BACKTEST_YEARS}y-${new Date(end).toISOString().slice(0, 10)}.json`;
+  if (existsSync(file)) return (JSON.parse(readFileSync(file, "utf8")) as number[][]).map(([time, open, high, low, close]) => ({ time, open, high, low, close, volume: 0 }));
+  const m5 = await fetchRange(pair, "M5", end, BACKTEST_YEARS * 365 + warmupDays, 12);
+  mkdirSync(CACHE_DIR, { recursive: true });
+  writeFileSync(file, JSON.stringify(m5.map((c) => [c.time, c.open, c.high, c.low, c.close])));
+  return m5;
+}
+
+/**
  * The 1-minute candles of each setup's life, cached under .cache/candles by the
  * open of the entry candle. A window that had not ended two days before the
  * cache was last written may be incomplete in it, so recent ones are read again.

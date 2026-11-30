@@ -26,9 +26,13 @@ import {
   TREND_BREAKOUT_BARS,
   TREND_DAYS,
   TREND_CONFIRMATIONS_MIN,
+  TREND_LATE_LOCK_AT_R,
+  TREND_LATE_LOCK_TO_R,
   TREND_LOCK_AT_R,
   TREND_LOCK_DELAY_SECONDS,
   TREND_LOCK_TO_R,
+  TREND_METER_DAYS,
+  TREND_METER_OFFSETS,
   TREND_MAX_COST_SHARE,
   TREND_MAX_HOLD_BARS,
   TREND_MAX_OPEN,
@@ -42,7 +46,8 @@ import { EXECUTION_TIMEFRAME } from "@/lib/analysis/execution";
 import { ENGINE_VERSION } from "@/lib/engine/version";
 import { createAdminClient } from "@/lib/supabase/admin";
 import type { Candle } from "@/lib/types";
-import { BACKTEST_YEARS, loadMinuteCandles, loadPairData, RECENT_YEARS, windowEnd } from "./research-data";
+import { BACKTEST_YEARS, loadFiveMinute, loadMinuteCandles, loadPairData, RECENT_YEARS, windowEnd } from "./research-data";
+import { chartFromFive, meterOf, shadowLedger } from "@/lib/analysis/meter";
 
 const SAVE = process.argv.slice(2).some((a) => a.startsWith("--save"));
 const COARSE = process.argv.slice(2).includes("--15min");
@@ -110,7 +115,7 @@ async function save(trades: T[]): Promise<void> {
       range_end: new Date(END * 1000).toISOString(),
       pairs: [PAIR],
       timeframes: [EXECUTION_TIMEFRAME],
-      notes: `${BACKTEST_YEARS} years · market-structure scalp, 1:${TREND_TARGET_R} with a profit lock moved within ${TREND_LOCK_DELAY_SECONDS / 60} minutes, one trade at a time · XAU/USD`,
+      notes: `${BACKTEST_YEARS} years · market-structure scalp, 1:${TREND_TARGET_R} the stop moved within ${TREND_LOCK_DELAY_SECONDS / 60} minutes of +${TREND_LOCK_AT_R}R, or of +${TREND_LATE_LOCK_AT_R}R while the rules made money over the last ${TREND_METER_DAYS} days, one trade at a time · XAU/USD`,
       config: {
         engine: ENGINE_VERSION,
         years: BACKTEST_YEARS,
@@ -124,6 +129,8 @@ async function save(trades: T[]): Promise<void> {
           riskAtr: [TREND_MIN_RISK_ATR, TREND_MAX_RISK_ATR],
           targetR: TREND_TARGET_R,
           lock: [TREND_LOCK_AT_R, TREND_LOCK_TO_R],
+          lateLock: [TREND_LATE_LOCK_AT_R, TREND_LATE_LOCK_TO_R],
+          meterDays: TREND_METER_DAYS,
           lockDelaySeconds: TREND_LOCK_DELAY_SECONDS,
           confirmationsMin: TREND_CONFIRMATIONS_MIN,
           adxMax: TREND_ADX_MAX,
@@ -147,14 +154,21 @@ async function save(trades: T[]): Promise<void> {
 async function main() {
   const data = await loadPairData(PAIR);
   const candles = { pair: PAIR, m15: data.m15 as Candle[], h1: data.h1 as Candle[], daily: data.daily as Candle[], from: START };
-  // the minute candles of every setup's life: which setups become trades depends on how the trades before them ended
-  const minutes = COARSE ? null : await loadMinuteCandles(PAIR, trendSetupWindows(candles));
+  // the meter: the rules with the fast stop on the three 15-minute charts (the usual one, and 5 and 10 minutes later), from before the window
+  const m5 = await loadFiveMinute(PAIR);
+  const charts = Object.fromEntries(TREND_METER_OFFSETS.map((off) => [off, off === 0 ? candles.m15 : chartFromFive(m5, off)])) as Record<number, Candle[]>;
+  const shadowFrom = START - 2 * TREND_METER_DAYS * 86400;
+  // the minute candles of every setup's life, on each chart: which setups become trades depends on how the trades before them ended
+  const minutes = COARSE ? null : await loadMinuteCandles(PAIR, TREND_METER_OFFSETS.flatMap((off) => trendSetupWindows({ ...candles, m15: charts[off], from: off === 0 ? START : shadowFrom })).concat(trendSetupWindows({ ...candles, from: shadowFrom })));
   if (SAVE && COARSE) throw new Error("--save stores the run the site shows: it cannot be combined with --15min");
-  const run = (costMultiplier: number) => runTrendBacktest({ ...candles, costMultiplier, minutes: minutes ? (t) => minutes.get(t) : undefined });
+  const ledger = shadowLedger({ pair: PAIR, m5, h1: candles.h1, daily: candles.daily, from: shadowFrom, charts, minutes: minutes ? (t) => minutes.get(t) : undefined });
+  const meter = meterOf(ledger);
+  const run = (costMultiplier: number) => runTrendBacktest({ ...candles, costMultiplier, minutes: minutes ? (t) => minutes.get(t) : undefined, lock: meter.lock });
   const base = run(1);
   const stressed = run(2);
 
-  console.log(COARSE ? "\nTrades followed on 15-minute candles, the stop moved at the next candle (--15min)." : `\nTrades followed minute by minute (${minutes!.size} setups), the stop moved ${TREND_LOCK_DELAY_SECONDS / 60} minutes after price touches +${TREND_LOCK_AT_R}R.`);
+  console.log(COARSE ? "\nTrades followed on 15-minute candles, the stop moved at the next candle (--15min)." : `\nTrades followed minute by minute (${minutes!.size} setups), the stop moved ${TREND_LOCK_DELAY_SECONDS / 60} minutes after price touches its trigger.`);
+  console.log(`The meter: ${ledger.length} shadow trades on ${TREND_METER_OFFSETS.length} charts; a trade gets the later stop (+${TREND_LATE_LOCK_AT_R}R -> +${TREND_LATE_LOCK_TO_R}R) while the last ${TREND_METER_DAYS} days of them made money, the fast stop (+${TREND_LOCK_AT_R}R -> +${TREND_LOCK_TO_R}R) otherwise.`);
   console.log(`Market-structure scalp on ${EXECUTION_TIMEFRAME} candles, 1:${TREND_TARGET_R} target, one trade at a time, ${BACKTEST_YEARS} years to ${new Date(END * 1000).toISOString().slice(0, 10)}, R multiples after full spread + slippage`);
   console.log(line(`  ${BACKTEST_YEARS} YEARS`, base));
   console.log(line("  …costs doubled", stressed));
@@ -163,6 +177,8 @@ async function main() {
 
   const count = (o: T["outcome"]) => base.filter((t) => t.outcome === o).length;
   console.log(`\nexits: first stop ${count("stop")}, moved stop (profit locked) ${count("lock")}, take-profit ${count("target")}, five-hour limit ${count("time")}, still open ${count("open")}`);
+  const lateN = base.filter((t) => t.lockAt === TREND_LATE_LOCK_AT_R);
+  console.log(`trades with the later stop: ${lateN.length} of ${base.length} (${line("later stop", lateN).trim()}); with the fast stop: ${line("fast stop", base.filter((t) => t.lockAt !== TREND_LATE_LOCK_AT_R)).trim()}`);
   const wins = base.filter((t) => t.rAchieved > 0);
   const losses = base.filter((t) => t.rAchieved <= 0);
   const mean = (g: T[]) => (g.length ? g.reduce((sum, t) => sum + t.rAchieved, 0) / g.length : 0);

@@ -1,5 +1,6 @@
 "use client";
 
+import { lockOf } from "@/lib/analysis/lock";
 import { strategyOf, type Signal } from "@/lib/types";
 
 /** The system's read of the last closed 15-minute candle, as /api/analysis reports it. */
@@ -35,6 +36,10 @@ export interface TrendSummary {
   /** the profit lock, in R: at `lockAtR` in favour the stop moves to `lockToR` in profit */
   lockAtR: number;
   lockToR: number;
+  /** the later stop, used while the meter says the rules are being paid, and the days the meter looks back */
+  lateLockAtR: number;
+  lateLockToR: number;
+  meterDays: number;
   maxOpen: number;
   /** no same-side trade within this many minutes of the last entry and this many R of its price */
   reentryMinutes: number;
@@ -139,8 +144,8 @@ export default function TrendTracker({ trend, signals, price, digits = 2 }: { tr
                 <div className="mt-0.5 font-mono text-emerald-300">Stop moved from {px(open.stop_loss)} — profit locked</div>
               ) : (
                 <div className="mt-0.5 text-[10px] text-neutral-400">
-                  At {px(open.entry + (open.direction === "long" ? 1 : -1) * trend.lockAtR * Math.abs(open.entry - open.stop_loss))} the stop moves to{" "}
-                  {px(open.entry + (open.direction === "long" ? 1 : -1) * trend.lockToR * Math.abs(open.entry - open.stop_loss))}
+                  At {px(open.entry + (open.direction === "long" ? 1 : -1) * lockOf(open.tp_basis).at * Math.abs(open.entry - open.stop_loss))} the stop moves to{" "}
+                  {px(open.entry + (open.direction === "long" ? 1 : -1) * lockOf(open.tp_basis).to * Math.abs(open.entry - open.stop_loss))}
                 </div>
               )}
               <div className="mt-0.5 text-[10px] text-neutral-400">
@@ -229,7 +234,7 @@ export default function TrendTracker({ trend, signals, price, digits = 2 }: { tr
             <summary className="cursor-pointer text-neutral-400 hover:text-neutral-200">How the rules work</summary>
             <p className="mt-2 text-[11px] leading-relaxed text-neutral-500">
             Read on the 15-minute candle that closed at {clock(trend.readAt * 1000)}. Support/resistance zones are where {trend.srTouches} or more 1-hour swing highs or lows of the last {trend.srDays} days sit together; a candle that has just closed through one is not traded. Nor is a candle {trend.maxCandleAtr} ATR long or longer, or a {up ? "buy with a fresh 1-hour supply" : "sell with a fresh 1-hour demand"} zone less than {trend.sdAheadR}R ahead (a zone is a small base that price left with a strong candle, fresh until price comes back to it). The stop goes just beyond the {up ? "support" : "resistance"} zone behind the entry, or else beyond the {up ? "low" : "high"} of the last two candles
-            {stopSwing != null ? ` (${px(stopSwing)})` : ""}, never closer than {trend.minRiskAtr} ATR or further than {trend.maxRiskAtr} ATR. Take-profit 1:{trend.targetR}; as soon as price touches +{trend.lockAtR}R the stop moves to +{trend.lockToR}R (a message comes within a minute); closed at market after {trend.holdHours} hours. One trade at a time, and no new trade on the same side within {trend.reentryR}R of the last entry for {trend.reentryMinutes} minutes; about three in four close in profit when the stop is moved within minutes.
+            {stopSwing != null ? ` (${px(stopSwing)})` : ""}, never closer than {trend.minRiskAtr} ATR or further than {trend.maxRiskAtr} ATR. Take-profit 1:{trend.targetR}; the stop is moved into profit once price has gone the trade&apos;s way — to +{trend.lockToR}R at +{trend.lockAtR}R (the fast stop), or to +{trend.lateLockToR}R at +{trend.lateLockAtR}R (the later stop) while the rules have made money over the last {trend.meterDays} days; each signal says which, and a message comes within a minute of the touch; closed at market after {trend.holdHours} hours. One trade at a time, and no new trade on the same side within {trend.reentryR}R of the last entry for {trend.reentryMinutes} minutes; about three in four close in profit when the stop is moved within minutes.
             </p>
           </details>
         </>

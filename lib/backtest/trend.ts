@@ -13,7 +13,7 @@ import {
   type LastEntry,
   type TrendTrigger,
 } from "@/lib/analysis/trend";
-import { followTradeMinutes } from "@/lib/engine/outcomes";
+import { followTradeMinutes, type ProfitLock } from "@/lib/engine/outcomes";
 import type { MinuteWindow } from "@/lib/backtest/minutes";
 
 /**
@@ -50,6 +50,8 @@ export interface TrendTrade {
   trigger: TrendTrigger;
   /** how many of the six trend confirmations it had */
   confirmed: number;
+  /** the profit lock the trade had: the R at which its stop is moved (0.4 the fast stop, 1 the later one) */
+  lockAt: number;
 }
 
 /** The entries, as the results are grouped. */
@@ -71,6 +73,8 @@ export function runTrendBacktest(opts: {
   minutes?: (entryTime: number) => Candle[] | undefined;
   /** seconds from the minute of the touch to the moved stop; TREND_LOCK_DELAY_SECONDS unless a test says otherwise */
   lockDelaySeconds?: number;
+  /** the profit lock of the trade entered at this time; the fast stop when not given (see lib/analysis/meter.ts) */
+  lock?: (entryTime: number) => ProfitLock;
 }): TrendTrade[] {
   const { pair, m15, from = 0, costMultiplier = 1, lockDelaySeconds = TREND_LOCK_DELAY_SECONDS } = opts;
   const s = buildTrendSeries(opts);
@@ -96,6 +100,9 @@ export function runTrendBacktest(opts: {
     if (reentryBlock(last, { direction: setup.direction, time: m15[i + 1].time, entry: setup.entry })) continue;
 
     const e = i + 1;
+    const lock = opts.lock?.(m15[e].time) ?? { at: TREND_LOCK_AT_R, to: TREND_LOCK_TO_R };
+    const lockTrigger = setup.entry + dir * lock.at * setup.risk;
+    const lockStop = setup.entry + dir * lock.to * setup.risk;
     let stop = setup.stopLoss;
     let exitPrice = NaN;
     let outcome: TrendTrade["outcome"] = "open";
@@ -107,7 +114,7 @@ export function runTrendBacktest(opts: {
       const followed = followTradeMinutes(
         { direction: setup.direction, entry: setup.entry, stop_loss: setup.stopLoss, take_profit: setup.takeProfit, firedAt: m15[e].time * 1000 + 1 },
         minute,
-        { lock: { at: TREND_LOCK_AT_R, to: TREND_LOCK_TO_R }, delaySeconds: lockDelaySeconds, now: m15[s.n - 1].time + 900 }
+        { lock, delaySeconds: lockDelaySeconds, now: m15[s.n - 1].time + 900, gridOffset: ((m15[e].time % 900) + 900) % 900 }
       );
       const res = followed.settlement;
       if (res && followed.how) {
@@ -132,7 +139,7 @@ export function runTrendBacktest(opts: {
         break;
       }
       // the profit lock: a candle that reaches the trigger moves the stop for the candles after it
-      if (dir === 1 ? c.high >= setup.lockTrigger : c.low <= setup.lockTrigger) stop = setup.lockStop;
+      if (dir === 1 ? c.high >= lockTrigger : c.low <= lockTrigger) stop = lockStop;
       // the close of the last candle the trade may be held for
       if (k - e + 1 >= TREND_MAX_HOLD_BARS) {
         exitPrice = c.close;
@@ -157,6 +164,7 @@ export function runTrendBacktest(opts: {
       outcome,
       trigger: setup.trigger,
       confirmed: setup.confirmed,
+      lockAt: lock.at,
     });
     open.push({ exitIndex: outcome === "open" ? Infinity : k, dir });
     last = { direction: setup.direction, time: m15[e].time, entry: setup.entry, risk: setup.risk };

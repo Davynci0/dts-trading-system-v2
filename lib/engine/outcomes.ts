@@ -1,6 +1,7 @@
 import type { createAdminClient } from "@/lib/supabase/admin";
 import { fetchCandles } from "@/lib/oanda";
-import { TREND_LOCK_ACT_SECONDS, TREND_LOCK_AT_R, TREND_LOCK_TO_R, TREND_MAX_HOLD_BARS } from "@/lib/analysis/trend";
+import { TREND_LOCK_ACT_SECONDS, TREND_MAX_HOLD_BARS } from "@/lib/analysis/trend";
+import { FAST_LOCK, lockOf, type ProfitLock } from "@/lib/analysis/lock";
 import { sendStopMoved } from "@/lib/telegram";
 import { strategyOf } from "@/lib/types";
 
@@ -27,13 +28,9 @@ const CANDLE_MS = 15 * 60 * 1000;
 /** A trade of a removed strategy that has a fixed stop and target is closed at market after this many 15-minute candles (five trading days). */
 const LEGACY_MAX_HOLD_BARS = 480;
 
-/** The profit lock, in R: once price has gone `at` the trade's way, the stop is moved to `to` in profit. */
-export interface ProfitLock {
-  at: number;
-  to: number;
-}
-/** The lock the live rules use. */
-export const LIVE_LOCK: ProfitLock = { at: TREND_LOCK_AT_R, to: TREND_LOCK_TO_R };
+export { lockOf, lockSentence, LATE_LOCK, type ProfitLock } from "@/lib/analysis/lock";
+/** The fast stop: the lock a trade has unless its signal says otherwise. */
+export const LIVE_LOCK: ProfitLock = FAST_LOCK;
 
 /**
  * Follow a trade through the 15-minute candles since it was sent, exactly as
@@ -119,7 +116,7 @@ export type MinuteExit = "stop" | "lock" | "target" | "time";
 export function followTradeMinutes(
   s: SettleInput,
   minutes: { time: number; open: number; high: number; low: number; close: number }[],
-  opts: { lock: ProfitLock; maxHoldBars?: number; delaySeconds?: number; movedAt?: number | null; now?: number }
+  opts: { lock: ProfitLock; maxHoldBars?: number; delaySeconds?: number; movedAt?: number | null; now?: number; /** seconds after the quarter hour at which the trade's 15-minute candles start (0 on the usual chart) */ gridOffset?: number }
 ): { settlement: Settlement | null; stop: number; how: MinuteExit | null; touchedAt: number | null } {
   const maxHoldBars = opts.maxHoldBars ?? TREND_MAX_HOLD_BARS;
   const long = s.direction === "long";
@@ -134,13 +131,14 @@ export function followTradeMinutes(
   let bucket = NaN;
   let bars = 0;
   let prev: (typeof minutes)[number] | null = null;
+  const off = opts.gridOffset ?? 0;
   for (const c of minutes) {
     if (c.time * 1000 + 60_000 <= s.firedAt) continue;
-    const b = Math.floor(c.time / (CANDLE_MS / 1000));
+    const b = Math.floor((c.time - off) / (CANDLE_MS / 1000));
     if (b !== bucket) {
       // a minute of the 15-minute candle after the last one the trade may be held for: it closed at that candle's close
       if (bars >= maxHoldBars && prev) {
-        return { settlement: { outcome: "expired", r: r(prev.close), hitTime: bucket * (CANDLE_MS / 1000), hitPrice: prev.close }, stop, how: "time", touchedAt };
+        return { settlement: { outcome: "expired", r: r(prev.close), hitTime: bucket * (CANDLE_MS / 1000) + off, hitPrice: prev.close }, stop, how: "time", touchedAt };
       }
       bucket = b;
       bars++;
@@ -160,8 +158,8 @@ export function followTradeMinutes(
     prev = c;
   }
   // the last 15-minute candle the trade may be held for has closed and nothing has arrived since
-  if (prev && bars >= maxHoldBars && (opts.now ?? prev.time + 60) >= (bucket + 1) * (CANDLE_MS / 1000)) {
-    return { settlement: { outcome: "expired", r: r(prev.close), hitTime: bucket * (CANDLE_MS / 1000), hitPrice: prev.close }, stop, how: "time", touchedAt };
+  if (prev && bars >= maxHoldBars && (opts.now ?? prev.time + 60) >= (bucket + 1) * (CANDLE_MS / 1000) + off) {
+    return { settlement: { outcome: "expired", r: r(prev.close), hitTime: bucket * (CANDLE_MS / 1000) + off, hitPrice: prev.close }, stop, how: "time", touchedAt };
   }
   return { settlement: null, stop, how: null, touchedAt };
 }
@@ -223,6 +221,8 @@ interface Row extends Omit<SettleInput, "firedAt"> {
   trail_distance: number | null;
   trail_stop: number | null;
   trail_checked_at: string | null;
+  /** holds the sentence that says which stop rule the trade was sent with (lockOf) */
+  tp_basis: string | null;
 }
 
 let lastRun = 0;
@@ -248,7 +248,7 @@ export async function scoreOpenSignals(
 
   const { data, error } = await supabase
     .from("signals")
-    .select("id, pair, strategy, variant, created_at, direction, entry, stop_loss, take_profit, trail_distance, trail_stop, trail_checked_at")
+    .select("id, pair, strategy, variant, created_at, direction, entry, stop_loss, take_profit, trail_distance, trail_stop, trail_checked_at, tp_basis")
     .is("outcome", null)
     .gt("stop_loss", 0)
     .order("created_at", { ascending: true })
@@ -299,8 +299,9 @@ export async function scoreOpenSignals(
       if (byMinute(r)) {
         // the moved stop counts from the minute the message went out, plus the time to act on it
         const sentAt = r.trail_stop != null && r.trail_checked_at ? Date.parse(r.trail_checked_at) / 1000 : null;
+        const lock = lockOf(r.tp_basis);
         const followed = followTradeMinutes({ ...r, firedAt }, minutes!, {
-          lock: LIVE_LOCK,
+          lock,
           movedAt: sentAt != null ? Math.floor(sentAt / 60) * 60 + TREND_LOCK_ACT_SECONDS : null,
           now: Date.now() / 1000,
         });
@@ -308,10 +309,10 @@ export async function scoreOpenSignals(
         // price has touched the lock trigger of a trade that is still open: record it once, and say so at once
         if (!res && followed.touchedAt != null && r.trail_stop == null) {
           const dir = r.direction === "long" ? 1 : -1;
-          const lockStop = r.entry + dir * TREND_LOCK_TO_R * Math.abs(r.entry - r.stop_loss);
+          const lockStop = r.entry + dir * lock.to * Math.abs(r.entry - r.stop_loss);
           const { data: marked } = await supabase.from("signals").update({ trail_stop: lockStop, trail_checked_at: new Date().toISOString() }).eq("id", r.id).is("trail_stop", null).select("id");
           if (marked?.length && opts.notify !== false) {
-            await sendStopMoved({ pair: r.pair, direction: r.direction, entry: r.entry, stop: lockStop, takeProfit: r.take_profit, lockedR: TREND_LOCK_TO_R }).catch(() => undefined);
+            await sendStopMoved({ pair: r.pair, direction: r.direction, entry: r.entry, stop: lockStop, takeProfit: r.take_profit, lockedR: lock.to }).catch(() => undefined);
           }
         }
         // stored as the open of the 15-minute candle that closed the trade, as the send rules read it
@@ -329,13 +330,14 @@ export async function scoreOpenSignals(
           .update({ trail_stop: followed.trailStop, ...(res ? {} : { trail_checked_at: new Date(followed.checkedAt).toISOString() }) })
           .eq("id", r.id);
       } else if (strategyOf(r) === "trend") {
-        const followed = followTrade({ ...r, firedAt }, candles, { maxHoldBars: TREND_MAX_HOLD_BARS, lock: LIVE_LOCK });
+        const lock = lockOf(r.tp_basis);
+        const followed = followTrade({ ...r, firedAt }, candles, { maxHoldBars: TREND_MAX_HOLD_BARS, lock });
         res = followed.settlement;
         // the profit lock has moved the stop of a trade that is still open: record it once, and say so once
         if (!res && followed.stop !== r.stop_loss && r.trail_stop == null) {
           const { data: marked } = await supabase.from("signals").update({ trail_stop: followed.stop }).eq("id", r.id).is("trail_stop", null).select("id");
           if (marked?.length && opts.notify !== false) {
-            await sendStopMoved({ pair: r.pair, direction: r.direction, entry: r.entry, stop: followed.stop, takeProfit: r.take_profit, lockedR: TREND_LOCK_TO_R }).catch(() => undefined);
+            await sendStopMoved({ pair: r.pair, direction: r.direction, entry: r.entry, stop: followed.stop, takeProfit: r.take_profit, lockedR: lock.to }).catch(() => undefined);
           }
         }
       } else {
