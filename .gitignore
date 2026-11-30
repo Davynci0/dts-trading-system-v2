@@ -54,3 +54,6 @@ supabase/.temp/
 
 # local preview launcher
 /.claude/launch.json
+
+# the installed app's icons are part of the site
+!public/*.png

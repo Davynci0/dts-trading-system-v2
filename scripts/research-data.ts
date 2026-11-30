@@ -15,7 +15,7 @@ const CACHE_DIR = ".cache/candles";
 export const BACKTEST_YEARS = 5;
 export const RECENT_YEARS = 3;
 /** Days of candles loaded before the window so the first traded day already has its indicators. */
-const WARMUP_DAYS = 60;
+export const WARMUP_DAYS = 60;
 
 export interface PairData {
   m15: Candle[];
@@ -66,7 +66,7 @@ export async function loadPairData(pair: string, warmupDays: number = WARMUP_DAY
  */
 export async function loadFiveMinute(pair: string, warmupDays: number = WARMUP_DAYS): Promise<Candle[]> {
   const end = windowEnd();
-  const file = `${CACHE_DIR}/${pair}-m5-${BACKTEST_YEARS}y-${new Date(end).toISOString().slice(0, 10)}.json`;
+  const file = `${CACHE_DIR}/${pair}-m5-${BACKTEST_YEARS}y${warmupDays === WARMUP_DAYS ? "" : `-w${warmupDays}`}-${new Date(end).toISOString().slice(0, 10)}.json`;
   if (existsSync(file)) return (JSON.parse(readFileSync(file, "utf8")) as number[][]).map(([time, open, high, low, close]) => ({ time, open, high, low, close, volume: 0 }));
   const m5 = await fetchRange(pair, "M5", end, BACKTEST_YEARS * 365 + warmupDays, 12);
   mkdirSync(CACHE_DIR, { recursive: true });

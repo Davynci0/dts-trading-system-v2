@@ -7,6 +7,9 @@
  * Usage: npx tsx --tsconfig tsconfig.json scripts/verify-trend.ts
  */
 import { readFileSync } from "node:fs";
+import crypto from "node:crypto";
+import { ALARM_REPEATS, encryptPayload, generateVapidKeys, tradeAlarm, vapidHeader } from "../lib/push";
+import { FEED_START } from "../lib/fresh";
 import {
   buildTrendSeries,
   readStructure,
@@ -775,6 +778,37 @@ console.log("\nsend rules");
     check("the meter adds up the trades that closed in its window, the one closing at the entry included", near(m.at(104 * D).sum, 1.7) && m.at(104 * D).trades === 4 && near(m.at(103 * D).sum, 0.5) && m.at(103 * D).trades === 4);
     check("later stop only with enough closed trades and a total above zero; a trade not yet closed does not count", m.at(104 * D).late && m.lock(104 * D) === LATE_LOCK && !m.at(102 * D).late && m.lock(102 * D) === FAST_LOCK && m.at(104 * D - 1).trades === 3 && !m.at(104 * D - 1).late && meterOf([], 3).lock(0) === FAST_LOCK);
     check(`the meter looks back ${TREND_METER_DAYS} days and needs ${TREND_METER_MIN_TRADES} closed trades`, meterOf(ledger).at(104 * D).days === TREND_METER_DAYS && meterOf(ledger.slice(0, TREND_METER_MIN_TRADES - 1).map((x) => ({ ...x, r: 1 }))).at(104 * D).late === false);
+  }
+
+  // ── the phone alarm (lib/push.ts) ──
+  {
+    const device = crypto.createECDH("prime256v1");
+    device.generateKeys();
+    const auth = crypto.randomBytes(16);
+    const sub = { endpoint: "https://push.example.com/send/abc", p256dh: device.getPublicKey().toString("base64url"), auth: auth.toString("base64url") };
+    const trade = { id: "00000000-0000-4000-8000-000000000001", direction: "short" as const, entry: 4000, stop_loss: 4010, take_profit: 3970, tp_basis: `3 × the risk; ${lockSentence(LATE_LOCK)} (3990.00)` };
+    const message = Buffer.from(JSON.stringify(tradeAlarm(trade, 2)));
+    const body = encryptPayload(sub, message);
+    // read it back the way the phone does (RFC 8291)
+    const salt = body.subarray(0, 16);
+    const server = body.subarray(21, 21 + body[20]);
+    const sealed = body.subarray(21 + body[20]);
+    const ikm = Buffer.from(crypto.hkdfSync("sha256", device.computeSecret(server), auth, Buffer.concat([Buffer.from("WebPush: info\0"), device.getPublicKey(), server]), 32));
+    const opener = crypto.createDecipheriv("aes-128-gcm", Buffer.from(crypto.hkdfSync("sha256", ikm, salt, Buffer.from("Content-Encoding: aes128gcm\0"), 16)), Buffer.from(crypto.hkdfSync("sha256", ikm, salt, Buffer.from("Content-Encoding: nonce\0"), 12)));
+    opener.setAuthTag(sealed.subarray(sealed.length - 16));
+    const plain = Buffer.concat([opener.update(sealed.subarray(0, sealed.length - 16)), opener.final()]);
+    check("an alarm encrypted for a phone is read back on it unchanged, and a second one is sealed differently", body.readUInt32BE(16) === 4096 && body[20] === 65 && plain[plain.length - 1] === 2 && plain.subarray(0, plain.length - 1).equals(message) && !encryptPayload(sub, message).equals(body));
+    const keys = generateVapidKeys();
+    const m = /^vapid t=([^,]+), k=(.+)$/.exec(vapidHeader(sub.endpoint, keys, 1_800_000_000_000))!;
+    const [h, c, sig] = m[1].split(".");
+    const pub = Buffer.from(m[2], "base64url");
+    const claims = JSON.parse(Buffer.from(c, "base64url").toString()) as { aud: string; exp: number; sub: string };
+    const publicKey = crypto.createPublicKey({ key: { kty: "EC", crv: "P-256", x: pub.subarray(1, 33).toString("base64url"), y: pub.subarray(33).toString("base64url") }, format: "jwk" });
+    check("the push service can check who sent the alarm: signed for that service, for twelve hours", m[2] === keys.publicKey && pub.length === 65 && Buffer.from(keys.privateKey, "base64url").length === 32 && claims.aud === "https://push.example.com" && claims.exp === 1_800_000_000 + 12 * 3600 && /^https:/.test(claims.sub) && crypto.verify("sha256", Buffer.from(`${h}.${c}`), { key: publicKey, dsaEncoding: "ieee-p1363" }, Buffer.from(sig, "base64url")));
+    const first = tradeAlarm(trade, 1);
+    const second = tradeAlarm({ ...trade, direction: "long", tp_basis: `3 × the risk; ${lockSentence(FAST_LOCK)} (4004.00)` }, 2);
+    check("the alarm says the side, the three prices and which stop; a repeat is numbered and replaces the one before", first.title.includes("SELL") && !first.title.includes("/") && first.body.includes("4000.00") && first.body.includes("4010.00") && first.body.includes("3970.00") && first.body.includes("+1R") && second.title.includes(`(2/${ALARM_REPEATS})`) && second.title.includes("BUY") && second.body.includes("+0.4R") && first.tag === second.tag && first.signalId === trade.id);
+    check("the fresh start is a moment after the last trade before it and before any trade of the new record", Date.parse(FEED_START) > Date.parse("2026-11-27T01:45:22Z") && Date.parse(FEED_START) <= Date.parse("2026-11-30T12:00:00Z"));
   }
   const c = (high: number, low: number, close: number): Candle => ({ time: 0, open: 100, high, low, close, volume: 1 });
   const base = { ...setups.find((x) => x.s.setup!.direction === "long")!.s.setup!, direction: "long" as const, entry: 100, stopLoss: 80, risk: 20, takeProfit: 160 };

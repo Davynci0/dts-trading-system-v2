@@ -761,6 +761,33 @@ used for it. Results are given on **five years, one year, three months, two week
   [the stop moved later](#the-stop-moved-later-27-november-2026) (structure-scalp-v11), and on 30 November the later stop was made to depend on
   [the meter](#the-meter-which-stop-a-trade-gets-30-november-2026) (structure-scalp-v12).
 
+## The phone app and the trade alarm (30 November 2026)
+
+The site can be installed on a phone's home screen and opens there as an app (`app/manifest.ts`,
+`public/sw.js`): on an iPhone, Safari → Share → **Add to Home Screen**; on Android, Chrome's menu
+→ **Add to Home screen**. In the app, **Turn the trade alarm on** asks for notifications and
+registers that phone.
+
+- **When a trade is sent** every registered phone gets a notification at once, and again every
+  minute for five minutes — five in all — until the notification is tapped on that phone
+  (`lib/push.ts`; the scan sends the first, the one-minute check the rest). A "move your stop
+  now" notification follows when price reaches the trade's trigger.
+- **While the app is open** it also sounds its own alarm with the trade on screen: a tone that
+  starts quiet and gets louder and faster each minute for five minutes, until **I'm on it** is
+  pressed (`components/AlarmCenter.tsx`). **Test** plays it.
+- **What a web app cannot do.** It cannot override Do Not Disturb or the silent switch, and it
+  cannot set the phone's volume: phones only give that to apps from their stores, with special
+  permission. The notification sounds as the phone lets that app sound — in a Focus or Do Not
+  Disturb mode only if the app is on its list of allowed apps. The rising tone is played as
+  media by the open app, so it is heard with the app open and the media volume up.
+- **Set-up on the server:** two tables (`supabase/migrations/20261130000000_push_alarm.sql`).
+  The key pair that signs the notifications is made on first use and kept there; nothing is
+  added to the environment. Until the tables exist the app says the alarm is not set up.
+
+**The fresh start.** On 30 November 2026 the owner asked for the record to begin again. Trades
+sent before 11:00 UTC that day are no longer shown in the feed (`lib/fresh.ts`). They were not
+deleted; the scanner's own rules still read them.
+
 ## Scanning
 
 - A scheduler (cron-job.org) calls `/api/scan` every 15 minutes with
@@ -809,8 +836,9 @@ used for it. Results are given on **five years, one year, three months, two week
 ## Backtesting
 
 ```bash
-npx tsx --env-file=.env.local scripts/backtest.ts            # five years, with the last three next to them
+npx tsx --env-file=.env.local scripts/backtest.ts            # the live backtest: five years, every choice made from the three years before it
 npx tsx --env-file=.env.local scripts/backtest.ts --save     # …and stored for the Backtests page
+npx tsx --env-file=.env.local scripts/backtest.ts --fixed    # today's meter length for all five years — knows the future, for checking the code only
 npx tsx --env-file=.env.local scripts/backtest.ts --15min    # trades followed on 15-minute candles, the stop moved at the next candle (as before 27 November 2026)
 ```
 
@@ -820,49 +848,53 @@ closed 15-minute candle fills at the next candle's open, the full spread + slipp
 ounce) is charged once, and the open trade is followed on 1-minute candles (fetched for every
 setup and cached) — stop first, then the target, then the profit lock, then the time limit —
 with the moved stop in force from three minutes after the minute price touched the trade's trigger. Each trade's stop rule comes from the meter, which the backtest builds from 5-minute candles and the 1-minute candles of every setup on the three charts. Candles are cached in `.cache/`. The `/backtests` page shows the
-stored runs of the live rules and its **Quick run** button backtests the last six months on
-the server.
+stored live backtests of the rules that are live, and nothing else: a run whose settings were
+chosen with the whole period in view is not listed.
 
-XAU/USD, to 2026-11-29, in R (1R = the risk of one trade):
+XAU/USD, to 2026-11-30, as a **live backtest** — the only kind this script stores and the site
+shows. At the start of every three months the stop rule is chosen from the three years before
+that day only (the fast stop for every trade, or the later stop while the meter of the last 5,
+7, 10 or 14 days is above zero: the one that made the most at doubled costs on the three charts
+together, among those that won 60% or more there), and traded for the three months that follow.
+Nothing after the day of a choice is used for it. In R (1R = the risk of one trade):
 
 | | Trades | A week | Win rate | Total | Costs doubled | Worst drawdown | Longest losing run |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **5 years** | **717** | **2.8** | **68%** | **+223.5R** | **+197.9R** | **7.1R** | **4** |
-| Last 3 years | 637 | 4.1 | 68% | +206.5R | +185.0R | 7.1R | 4 |
+| **5 years** | **723** | **2.8** | **69%** | **+217.8R** | **+191.9R** | **5.9R** | **4** |
+| Last 3 years | 640 | 4.1 | 69% | +202.3R | +180.7R | 5.9R | 4 |
 | 1 year | 347 | 6.7 | 69% | +113.3R | +103.7R | 5.4R | 4 |
 | 3 months | 82 | 6.3 | 72% | +34.2R | +31.6R | 5.4R | 3 |
 | 2 weeks | 25 | 12.5 | 80% | +20.9R | +20.1R | 2.3R | 2 |
 | 1 week | 8 | 8.0 | 75% | +4.2R | +4.0R | 1.0R | 1 |
 
-These rows use today's meter length (14 days) for all five years. Chosen as it went — the live
-backtest, the figure to compare — five years made +217.8R from 723 trades, 69% won, worst
-drawdown 5.9R, longest losing run four ([the meter](#the-meter-which-stop-a-trade-gets-30-november-2026)).
-In pips: five years +27,670, one year +17,738, three months +4,603, two weeks +2,596, one week
-+773.
+In pips: five years +26,989, one year +17,738, three months +4,603, two weeks +2,596, one week
++773. The past chose the fast stop alone in 5 of the 20 quarters, the 7-day meter in 8 and the
+14-day meter in 7 (the last ones). `--fixed` runs today's length for all five years instead
+(717 trades, +223.5R): that number knows the future and is only for checking the code.
 
 | Year from | Trades | A week | Win rate | Total |
 | --- | --- | --- | --- | --- |
-| Nov 2021 | 44 | 0.8 | 64% | +9.7R |
-| Nov 2022 | 36 | 0.7 | 64% | +7.3R |
-| Nov 2023 | 73 | 1.4 | 64% | +22.8R |
-| Nov 2024 | 217 | 4.2 | 68% | +70.4R |
+| Dec 2021 | 47 | 0.9 | 79% | +8.1R |
+| Dec 2022 | 36 | 0.7 | 67% | +7.4R |
+| Dec 2023 | 74 | 1.4 | 70% | +24.5R |
+| Nov 2024 | 219 | 4.2 | 68% | +64.5R |
 | Nov 2025 | 347 | 6.7 | 69% | +113.3R |
 
-- **How trades end:** 193 at the first stop (a full loss), 294 at the moved stop (a small gain,
-  or a little less when price was already through it), 76 at the 1:3 target, 154 at the
+- **How trades end:** 187 at the first stop (a full loss), 321 at the moved stop (a small gain,
+  or a little less when price was already through it), 73 at the 1:3 target, 142 at the
   five-hour limit.
-- **The two stops:** 425 trades had the later stop (62% won, +153.1R) and 292 the fast stop (75%
-  won, +70.4R).
-- **What a win and a loss are worth:** the average win is 0.90R, the average loss 0.91R.
+- **The two stops:** 380 trades had the later stop (65% won, +150.4R) and 343 the fast stop
+  (+67.4R).
+- **What a win and a loss are worth:** the average win is 0.84R, the average loss 0.92R.
 - **How long they last:** half are over within about an hour and a quarter. None is held longer
   than five hours.
-- **By entry:** momentum candles +89.3R (293 trades, 69% won), breaks of structure +55.7R (214,
-  61%), pullbacks +55.2R (121, 74%), breakouts on a momentum candle +23.2R (89, 71%). Buys
-  +141.0R (498 trades, 67%), sells +82.4R (219, 68%).
-- **Weeks:** 178 of the 261 weeks had trades; 120 of them ended in profit, and in 92 of them 70%
-  or more won. The worst week lost 3.0R.
-- **Losing runs and bad days:** three losses in a row 18 times in five years, four in a row 7
-  times, never five. 11 days lost 2R or more; the worst lost 2.8R.
+- **By entry:** momentum candles +89.9R (296 trades, 71% won), breaks of structure +54.4R (216,
+  63%), pullbacks +50.9R (121, 74%), breakouts on a momentum candle +22.6R (90, 71%). Buys
+  +133.8R (505 trades, 69%), sells +84.0R (218, 70%).
+- **Weeks:** 178 of the 261 weeks had trades; 124 of them ended in profit, and in 100 of them
+  70% or more won. The worst week lost 3.0R.
+- **Losing runs and bad days:** three losses in a row 13 times in five years, four in a row 4
+  times, never five. 10 days lost 2R or more; the worst lost 2.8R.
 
 **Read this before trusting it.**
 
@@ -878,27 +910,27 @@ In pips: five years +27,670, one year +17,738, three months +4,603, two weeks +2
   (the US data hour made +49.6R on the clock chart and +8.0R and +3.9R off it), but much of it
   is the rules fitting this chart's past. Expect less live than the tables show.
 - **Fewer winners than the fast stop alone, and more losing runs.** About seven trades in ten
-  win instead of three in four; three losses in a row came 18 times in five years instead of 7,
-  and four in a row 7 times instead of never. That is the price of the larger wins.
+  win instead of three in four; three losses in a row came 13 times in five years instead of 7,
+  and four in a row 4 times instead of never. That is the price of the larger wins.
 - **The meter is a recent finding.** It was found on 29–30 November 2026 among many ideas tried
   on these same five years. It was chosen as a live backtest and holds on the two other charts,
   but about half of its gain is what any part-time later stop would give.
 - **Move the stop when told.** The table counts the moved stop from three minutes after price
-  touched the trigger. Moved 1, 5, 10 or 15 minutes after the touch, five years make +222R to
-  +226R with 64–69% won: later hands win less often. Not moved at all, the result is not the one
+  touched the trigger. With the 14-day meter for all five years, moved 1, 5, 10 or 15 minutes
+  after the touch they make +222R to +226R with 64–69% won: later hands win less often. Not moved at all, the result is not the one
   in the table.
 - **It trades often only while gold is this active.** The cost limit keeps it out when
   15-minute candles are small: about one trade a week in the first two years, seven a week in
   the last. If gold goes quiet, it will too.
-- **Most of the evidence is two years old or less.** 564 of the 717 trades, and four-fifths of
+- **Most of the evidence is two years old or less.** 566 of the 723 trades, and four-fifths of
   the profit, are from the last two years. The filters and the lock were chosen by looking at
   these same five years, so expect less than the table.
 - **Check the spread you actually pay.** Everything above assumes $0.35 an ounce a trade. At
-  twice that the five-year result falls from +224R to +198R.
+  twice that the five-year result falls from +218R to +192R.
 - **Size.** In the last twelve months the stop was $6 to $74 an ounce, $14 in the middle. The
   usual minimum trade (0.01 lot = 1 oz) then risks about 3% of a $500 account per trade — six
-  times the 0.5% the system assumes. At 0.5% a trade, $500 became $1,507 over the five years;
-  at 1% it became $4,413. The Telegram message gives the size for both.
+  times the 0.5% the system assumes. At 0.5% a trade, $500 became $1,465 over the five years;
+  at 1% it became $4,178. The Telegram message gives the size for both.
 
 ## Verification
 

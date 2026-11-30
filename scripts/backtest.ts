@@ -46,11 +46,25 @@ import { EXECUTION_TIMEFRAME } from "@/lib/analysis/execution";
 import { ENGINE_VERSION } from "@/lib/engine/version";
 import { createAdminClient } from "@/lib/supabase/admin";
 import type { Candle } from "@/lib/types";
-import { BACKTEST_YEARS, loadFiveMinute, loadMinuteCandles, loadPairData, RECENT_YEARS, windowEnd } from "./research-data";
+import { BACKTEST_YEARS, loadFiveMinute, loadMinuteCandles, loadPairData, RECENT_YEARS, WARMUP_DAYS, windowEnd } from "./research-data";
+import { tradeCost } from "@/lib/analysis/instruments";
+import { FAST_LOCK, type ProfitLock } from "@/lib/analysis/lock";
 import { chartFromFive, meterOf, shadowLedger } from "@/lib/analysis/meter";
 
 const SAVE = process.argv.slice(2).some((a) => a.startsWith("--save"));
 const COARSE = process.argv.slice(2).includes("--15min");
+/** --fixed: today's meter length (TREND_METER_DAYS) for all five years. That number knows the future — it is for checking the code, never for the site. */
+const FIXED = process.argv.slice(2).includes("--fixed");
+/**
+ * THE LIVE BACKTEST (the default, and the only run that may be saved): at the start of every three months the
+ * stop rule is chosen from the MEMORY_YEARS years before that day only — the fast stop for every trade, or the
+ * later stop while the meter of the last 5, 7, 10 or 14 days is above zero — as the one that made the most R at
+ * doubled costs on the three charts together, among those that won MIN_WON or more of their trades there. It is
+ * then traded for the three months that follow. Nothing after the day of a choice is used for it.
+ */
+const MEMORY_YEARS = 3;
+const METER_LENGTHS = [5, 7, 10, 14];
+const MIN_WON = 0.6;
 const PAIR = "XAU_USD";
 
 const END = windowEnd() / 1000;
@@ -115,7 +129,7 @@ async function save(trades: T[]): Promise<void> {
       range_end: new Date(END * 1000).toISOString(),
       pairs: [PAIR],
       timeframes: [EXECUTION_TIMEFRAME],
-      notes: `${BACKTEST_YEARS} years · market-structure scalp, 1:${TREND_TARGET_R} the stop moved within ${TREND_LOCK_DELAY_SECONDS / 60} minutes of +${TREND_LOCK_AT_R}R, or of +${TREND_LATE_LOCK_AT_R}R while the rules made money over the last ${TREND_METER_DAYS} days, one trade at a time · XAU/USD`,
+      notes: `${BACKTEST_YEARS} years · market-structure scalp, 1:${TREND_TARGET_R} the stop moved within ${TREND_LOCK_DELAY_SECONDS / 60} minutes of +${TREND_LOCK_AT_R}R, or of +${TREND_LATE_LOCK_AT_R}R while the rules had been making money · every choice made from the ${MEMORY_YEARS} years before it only (live backtest) · one trade at a time · XAU/USD`,
       config: {
         engine: ENGINE_VERSION,
         years: BACKTEST_YEARS,
@@ -131,6 +145,8 @@ async function save(trades: T[]): Promise<void> {
           lock: [TREND_LOCK_AT_R, TREND_LOCK_TO_R],
           lateLock: [TREND_LATE_LOCK_AT_R, TREND_LATE_LOCK_TO_R],
           meterDays: TREND_METER_DAYS,
+          meterLengths: METER_LENGTHS,
+          memoryYears: MEMORY_YEARS,
           lockDelaySeconds: TREND_LOCK_DELAY_SECONDS,
           confirmationsMin: TREND_CONFIRMATIONS_MIN,
           adxMax: TREND_ADX_MAX,
@@ -139,6 +155,8 @@ async function save(trades: T[]): Promise<void> {
           maxCostShare: TREND_MAX_COST_SHARE,
         },
         costs: "full spread + slippage per trade",
+        // every choice in this run was made from the years before it only — the page shows no other kind of run
+        liveBacktest: true,
       },
     })
     .select("id")
@@ -152,23 +170,54 @@ async function save(trades: T[]): Promise<void> {
 }
 
 async function main() {
-  const data = await loadPairData(PAIR);
+  const STEP = YEAR_S / 4;
+  const MEMORY_START = START - MEMORY_YEARS * YEAR_S;
+  const warmup = WARMUP_DAYS + (FIXED ? 0 : MEMORY_YEARS * 365);
+  const data = await loadPairData(PAIR, warmup);
   const candles = { pair: PAIR, m15: data.m15 as Candle[], h1: data.h1 as Candle[], daily: data.daily as Candle[], from: START };
   // the meter: the rules with the fast stop on the three 15-minute charts (the usual one, and 5 and 10 minutes later), from before the window
-  const m5 = await loadFiveMinute(PAIR);
+  const m5 = await loadFiveMinute(PAIR, warmup);
   const charts = Object.fromEntries(TREND_METER_OFFSETS.map((off) => [off, off === 0 ? candles.m15 : chartFromFive(m5, off)])) as Record<number, Candle[]>;
-  const shadowFrom = START - 2 * TREND_METER_DAYS * 86400;
+  const shadowFrom = (FIXED ? START : MEMORY_START) - 2 * TREND_METER_DAYS * 86400;
   // the minute candles of every setup's life, on each chart: which setups become trades depends on how the trades before them ended
-  const minutes = COARSE ? null : await loadMinuteCandles(PAIR, TREND_METER_OFFSETS.flatMap((off) => trendSetupWindows({ ...candles, m15: charts[off], from: off === 0 ? START : shadowFrom })).concat(trendSetupWindows({ ...candles, from: shadowFrom })));
-  if (SAVE && COARSE) throw new Error("--save stores the run the site shows: it cannot be combined with --15min");
-  const ledger = shadowLedger({ pair: PAIR, m5, h1: candles.h1, daily: candles.daily, from: shadowFrom, charts, minutes: minutes ? (t) => minutes.get(t) : undefined });
+  const minutes = COARSE ? null : await loadMinuteCandles(PAIR, TREND_METER_OFFSETS.flatMap((off) => trendSetupWindows({ ...candles, m15: charts[off], from: shadowFrom })));
+  if (SAVE && (COARSE || FIXED)) throw new Error("--save stores the run the site shows — the live backtest: it cannot be combined with --15min or --fixed");
+  const minuteOf = minutes ? (t: number) => minutes.get(t) : undefined;
+  const ledger = shadowLedger({ pair: PAIR, m5, h1: candles.h1, daily: candles.daily, from: shadowFrom, charts, minutes: minuteOf });
   const meter = meterOf(ledger);
-  const run = (costMultiplier: number) => runTrendBacktest({ ...candles, costMultiplier, minutes: minutes ? (t) => minutes.get(t) : undefined, lock: meter.lock });
+
+  // the choice, quarter by quarter, from the past only
+  const options: { name: string; lock?: (t: number) => ProfitLock }[] = [{ name: "the fast stop for every trade" }, ...METER_LENGTHS.map((d) => ({ name: `the later stop while the last ${d} days paid`, lock: meterOf(ledger, d).lock }))];
+  const picks: number[] = [];
+  if (!FIXED) {
+    const cost = tradeCost(PAIR);
+    // every option on every chart, from the start of the memory
+    const past = options.map((o) => TREND_METER_OFFSETS.flatMap((off) => runTrendBacktest({ pair: PAIR, m15: charts[off], h1: candles.h1, daily: candles.daily, from: MEMORY_START, minutes: minuteOf, lock: o.lock })));
+    for (let k = 0; START + k * STEP < END; k++) {
+      const cut = START + k * STEP;
+      let best = 0;
+      let bestScore = -Infinity;
+      past.forEach((trades, j) => {
+        const seen = trades.filter((t) => t.entryTime >= cut - MEMORY_YEARS * YEAR_S && t.exitTime <= cut && t.outcome !== "open");
+        if (!seen.length || seen.filter((t) => t.rAchieved > 0).length / seen.length < MIN_WON) return;
+        const score = seen.reduce((sum, t) => sum + t.rAchieved - cost / Math.abs(t.entry - t.stopLoss), 0);
+        if (score > bestScore) {
+          best = j;
+          bestScore = score;
+        }
+      });
+      picks.push(best);
+    }
+  }
+  const chosen = (t: number): ProfitLock => options[picks[Math.min(picks.length - 1, Math.max(0, Math.floor((t - START) / STEP)))]].lock?.(t) ?? FAST_LOCK;
+  const run = (costMultiplier: number) => runTrendBacktest({ ...candles, costMultiplier, minutes: minuteOf, lock: FIXED ? meter.lock : chosen });
   const base = run(1);
   const stressed = run(2);
 
   console.log(COARSE ? "\nTrades followed on 15-minute candles, the stop moved at the next candle (--15min)." : `\nTrades followed minute by minute (${minutes!.size} setups), the stop moved ${TREND_LOCK_DELAY_SECONDS / 60} minutes after price touches its trigger.`);
-  console.log(`The meter: ${ledger.length} shadow trades on ${TREND_METER_OFFSETS.length} charts; a trade gets the later stop (+${TREND_LATE_LOCK_AT_R}R -> +${TREND_LATE_LOCK_TO_R}R) while the last ${TREND_METER_DAYS} days of them made money, the fast stop (+${TREND_LOCK_AT_R}R -> +${TREND_LOCK_TO_R}R) otherwise.`);
+  if (FIXED) console.log("\n--fixed: today's meter length for all five years. This knows the future; the live backtest is the run without --fixed.");
+  else console.log(`\nLIVE BACKTEST — the stop rule chosen every three months from the ${MEMORY_YEARS} years before: ` + options.map((o, j) => `${o.name} (${picks.filter((p) => p === j).length} quarters)`).filter((x) => !x.includes("(0 quarters)")).join("; ") + `. Latest choice: ${options[picks[picks.length - 1]].name}.`);
+  console.log(`The meter: ${ledger.length} shadow trades on ${TREND_METER_OFFSETS.length} charts; a trade gets the later stop (+${TREND_LATE_LOCK_AT_R}R -> +${TREND_LATE_LOCK_TO_R}R) while the last days of them made money, the fast stop (+${TREND_LOCK_AT_R}R -> +${TREND_LOCK_TO_R}R) otherwise.`);
   console.log(`Market-structure scalp on ${EXECUTION_TIMEFRAME} candles, 1:${TREND_TARGET_R} target, one trade at a time, ${BACKTEST_YEARS} years to ${new Date(END * 1000).toISOString().slice(0, 10)}, R multiples after full spread + slippage`);
   console.log(line(`  ${BACKTEST_YEARS} YEARS`, base));
   console.log(line("  …costs doubled", stressed));

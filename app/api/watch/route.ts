@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { scoreOpenSignals } from "@/lib/engine/outcomes";
+import { repeatTradeAlarms } from "@/lib/push";
 import { createAdminClient } from "@/lib/supabase/admin";
 
 export const maxDuration = 30;
@@ -27,7 +28,9 @@ export async function GET(req: NextRequest) {
   if (!supabase) return NextResponse.json({ ok: false, error: "the database is not configured" }, { status: 503 });
   try {
     const settled = await scoreOpenSignals(supabase, { force: true, fast: true });
-    return NextResponse.json({ ok: true, settled, at: new Date().toISOString() });
+    // the phone alarm of a trade sent in the last five minutes rings again on the devices that have not tapped it
+    const alarms = await repeatTradeAlarms(supabase);
+    return NextResponse.json({ ok: true, settled, alarms, at: new Date().toISOString() });
   } catch (e) {
     return NextResponse.json({ ok: false, error: (e as Error).message.slice(0, 160) }, { status: 500 });
   }

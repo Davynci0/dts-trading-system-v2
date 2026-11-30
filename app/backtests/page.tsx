@@ -84,8 +84,6 @@ export default function BacktestsPage() {
   const [run, setRun] = useState<RunRow | null>(null);
   const [runs, setRuns] = useState<RunRow[]>([]);
   const [results, setResults] = useState<ResultRow[]>([]);
-  const [running, setRunning] = useState(false);
-  const [status, setStatus] = useState<string | null>(null);
 
   const load = useCallback((id?: string) => {
     return fetch(`/api/backtests/latest${id ? `?run=${id}` : ""}`)
@@ -101,26 +99,6 @@ export default function BacktestsPage() {
   useEffect(() => {
     void load();
   }, [load]);
-
-  async function runBacktest() {
-    setRunning(true);
-    setStatus("running the quick backtest on the last six months (up to a minute)…");
-    try {
-      const res = await fetch("/api/backtest/run", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({}),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error ?? `HTTP ${res.status}`);
-      setStatus(json.runId ? "quick run complete" : "quick run complete — not saved (database unavailable)");
-      await load(json.runId ?? undefined);
-    } catch (e) {
-      setStatus(`backtest failed: ${(e as Error).message}`);
-    } finally {
-      setRunning(false);
-    }
-  }
 
   const rowsOf = (prefix: string) => results.filter((r) => r.scope.startsWith(prefix)).sort((a, b) => a.scope.localeCompare(b.scope));
   const sections: [string, ResultRow[], boolean][] = [
@@ -149,17 +127,14 @@ export default function BacktestsPage() {
             fills at the next candle&apos;s open, the full spread + slippage is charged once, and a candle that touches
             both the stop and the target counts as a loss.
           </p>
+          <p className="mt-1 max-w-3xl text-xs text-neutral-400">
+            Every result here is a <span className="text-neutral-200">live backtest</span>: the system is run as if it were live, without knowing
+            what came next. Every three months its stop rule is chosen from the three years before that day only, then traded for
+            the next three months. Runs whose settings were chosen with the whole period in view are not shown.
+          </p>
         </div>
-        <button
-          onClick={runBacktest}
-          disabled={running}
-          className="rounded bg-indigo-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
-        >
-          {running ? "Running…" : "Quick run (last 6 months)"}
-        </button>
       </div>
 
-      {status && <p className="font-mono text-xs text-neutral-400">{status}</p>}
 
       {runs.length > 0 && run && (
         <div className="flex flex-wrap items-center gap-3 text-xs text-neutral-400">
@@ -185,7 +160,7 @@ export default function BacktestsPage() {
 
       {results.length === 0 ? (
         <p className="rounded-lg border border-neutral-800 bg-neutral-900 px-4 py-10 text-center text-sm text-neutral-600">
-          No stored runs. Use “Quick run”, or store a multi-year run with{" "}
+          No live backtest is stored yet. Store one with{" "}
           <code className="text-neutral-400">npx tsx --env-file=.env.local scripts/backtest.ts --save</code>.
         </p>
       ) : (

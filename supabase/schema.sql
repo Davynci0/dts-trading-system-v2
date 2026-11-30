@@ -86,3 +86,20 @@ create policy "authenticated read/write backtest_results"
   on public.backtest_results for all to authenticated using (true) with check (true);
 create policy "authenticated read/write market_state"
   on public.market_state for all to authenticated using (true) with check (true);
+
+-- The trade alarm on the phone (lib/push.ts): server only, no policies.
+create table if not exists public.push_config (
+  id int primary key check (id = 1),
+  public_key text not null,
+  private_key text not null,
+  created_at timestamptz not null default now()
+);
+create table if not exists public.push_subscriptions (
+  endpoint text primary key,
+  p256dh text not null,
+  auth text not null,
+  created_at timestamptz not null default now(),
+  acked_signal uuid
+);
+alter table public.push_config enable row level security;
+alter table public.push_subscriptions enable row level security;

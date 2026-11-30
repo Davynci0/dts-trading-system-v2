@@ -1,10 +1,11 @@
 import { NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { scoreOpenSignals } from "@/lib/engine/outcomes";
+import { FEED_START } from "@/lib/fresh";
 
 export const maxDuration = 30;
 
-/** GET /api/signals — latest 50 signal rows (service role; browser never sees the key). */
+/** GET /api/signals — the latest 50 signal rows since the fresh start (service role; browser never sees the key). */
 export async function GET() {
   try {
     const supabase = createAdminClient();
@@ -16,6 +17,8 @@ export async function GET() {
     const { data, error } = await supabase
       .from("signals")
       .select("*")
+      // the fresh start: trades sent before it stay in the database but are not shown
+      .gte("created_at", FEED_START)
       .order("created_at", { ascending: false })
       .limit(50);
     if (error) return NextResponse.json({ error: error.message }, { status: 500 });

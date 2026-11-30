@@ -2,6 +2,7 @@ import type { Candle, Pair, SignalDirection, StrategyId } from "@/lib/types";
 import { STRATEGY_IDS, strategyOf, TREND_KEY_PREFIX, TREND_STRATEGY } from "@/lib/types";
 import { fetchCandles } from "@/lib/oanda";
 import { readMeter } from "@/lib/engine/meter";
+import { pushAll, tradeAlarm } from "@/lib/push";
 import { LATE_LOCK, LIVE_LOCK, lockSentence } from "@/lib/engine/outcomes";
 import type { MeterReading } from "@/lib/analysis/meter";
 import { EXECUTION_BAR_SECONDS, EXECUTION_TIMEFRAME, SCAN_HISTORY } from "@/lib/analysis/execution";
@@ -405,13 +406,18 @@ export async function runScan(opts: {
             (known as StoredSignal[] | null)?.unshift({ strategy: c.strategy, variant: c.signal.key, direction: c.signal.direction, status: "active", outcome: null, outcome_at: null, entry: c.row.entry, stop_loss: c.row.stop_loss });
             continue;
           }
-          const { error: insertError } = await supabase!.from("signals").insert({ pair, direction: c.signal.direction, strategy: c.strategy, variant: c.signal.key, status: "active", ...c.row });
+          const { data: stored, error: insertError } = await supabase!.from("signals").insert({ pair, direction: c.signal.direction, strategy: c.strategy, variant: c.signal.key, status: "active", ...c.row }).select("id").single();
           if (insertError) {
             push("skipped", `the trade could not be recorded (${insertError.message}) — not sent`, c.strategy);
             continue;
           }
           (known as StoredSignal[] | null)?.unshift({ strategy: c.strategy, variant: c.signal.key, direction: c.signal.direction, status: "active", outcome: null, outcome_at: null, entry: c.row.entry, stop_loss: c.row.stop_loss });
           if (sendTelegrams) await c.announce().catch((e) => push("error", `the trade was recorded but Telegram failed: ${(e as Error).message.slice(0, 120)}`, c.strategy));
+          // the phone alarm: the first of its pushes; the one-minute check repeats it for five minutes
+          if (sendTelegrams && stored?.id) {
+            const rung = await pushAll(supabase!, tradeAlarm({ id: stored.id as string, direction: c.signal.direction, entry: c.row.entry, stop_loss: c.row.stop_loss, take_profit: c.row.take_profit, tp_basis: c.row.tp_basis as string | null }, 1));
+            if (rung.devices) push("watching", `phone alarm sent to ${rung.sent} of ${rung.devices} device${rung.devices === 1 ? "" : "s"}`, c.strategy);
+          }
           push("signal", c.describe, c.strategy);
         }
       }

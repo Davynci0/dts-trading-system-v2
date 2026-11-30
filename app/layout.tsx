@@ -1,7 +1,8 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import Link from "next/link";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
+import AlarmCenter from "@/components/AlarmCenter";
 import Clock from "@/components/Clock";
 import { EXECUTION_BAR_SECONDS, EXECUTION_TIMEFRAME } from "@/lib/analysis/execution";
 
@@ -18,7 +19,12 @@ const geistMono = Geist_Mono({
 export const metadata: Metadata = {
   title: "DTS — Gold Signals",
   description: "Signal-only gold trading system: a market-structure scalp on the 15-minute chart — one trade at a time, 1:3 target, closed within five hours",
+  // installed on a phone's home screen it opens as an app (app/manifest.ts)
+  appleWebApp: { capable: true, title: "DTS", statusBarStyle: "black-translucent" },
+  icons: { apple: "/apple-touch-icon.png", icon: "/icon-192.png" },
 };
+
+export const viewport: Viewport = { themeColor: "#0a0a0a", width: "device-width", initialScale: 1, viewportFit: "cover" };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
@@ -38,6 +44,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
             <Link href="/login" className="hover:text-neutral-100">Login</Link>
           </nav>
           <Clock barSeconds={EXECUTION_BAR_SECONDS} timeframe={EXECUTION_TIMEFRAME} />
+          <AlarmCenter />
         </header>
         <main className="flex min-h-0 flex-1 flex-col">{children}</main>
       </body>

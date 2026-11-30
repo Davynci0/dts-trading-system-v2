@@ -48,6 +48,9 @@ the strategy, the backtest and the reports, until the owner says otherwise.
    system chooses — a strategy, a setting, a filter — it chooses only from the candles before
    the day it trades, and chooses again as time moves on; nothing from later is ever used.
    Older candles may serve as the past a choice is learned from, but are not reported.
+   (30 November 2026: "make sure the backtesting answers are like how it could perform if it
+   didn't know the results of the future." The backtest script and the Backtests page store and
+   show only that; a run with settings chosen in hindsight is for checking the code.)
 10. **The windows: 5 years, 1 year, 3 months, 2 weeks and 1 week** (27 November 2026) — nothing
     longer, not 10, 15, 20 or 25 years. (The Backtests page also shows the last 3 years next
     to the five.) From 26 to 27 November the owner had asked for 15 and 10 years as well; that
@@ -63,4 +66,6 @@ the strategy, the backtest and the reports, until the owner says otherwise.
     owner told it to deploy two changes to the gold scalp — one confirmation instead of five,
     and the stop moved within minutes of +0.4R (structure-scalp-v10). On 30 November 2026, after
     seeing its backtest ("Deploy it"), the later stop while the rules made money over the last 14
-    days, the fast stop otherwise (structure-scalp-v12).
+    days, the fast stop otherwise (structure-scalp-v12). The same day ("Deploy it"): the phone app
+    and its trade alarm, the fresh start of the record, and the Backtests page showing live
+    backtests only.
