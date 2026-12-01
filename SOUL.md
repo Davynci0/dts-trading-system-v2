@@ -68,4 +68,5 @@ the strategy, the backtest and the reports, until the owner says otherwise.
     seeing its backtest ("Deploy it"), the later stop while the rules made money over the last 14
     days, the fast stop otherwise (structure-scalp-v12). The same day ("Deploy it"): the phone app
     and its trade alarm, the fresh start of the record, and the Backtests page showing live
-    backtests only.
+    backtests only. On 1 December 2026 ("Deploy it off"): auto-execution on TradeLocker, switched
+    off — only the owner switches it on, with their own login, in the hosting settings.

@@ -18,7 +18,8 @@ worst drawdown 5.9R, longest losing run four
 The scanner reads the chart every 15 minutes; when a candle completes an entry, the trade —
 entry, stop loss and take profit — is sent to Telegram. While a trade is open, a one-minute
 check follows it and sends "move your stop now" as soon as price touches the level its signal named. The user
-reviews each signal and executes manually — the system never places trades.
+reviews each signal and executes manually. The system places no trades unless the owner
+switches [auto-execution](#auto-execution-on-tradelocker--off-unless-switched-on-1-december-2026) on.
 
 A second, separate system for **Bitcoin** is shown on its own page and does not send signals
 ([Bitcoin](#bitcoin-btcusd-a-separate-system-shown-on-its-own-page)).
@@ -787,6 +788,34 @@ registers that phone.
 **The fresh start.** On 30 November 2026 the owner asked for the record to begin again. Trades
 sent before 11:00 UTC that day are no longer shown in the feed (`lib/fresh.ts`). They were not
 deleted; the scanner's own rules still read them.
+
+## Auto-execution on TradeLocker — off unless switched on (1 December 2026)
+
+By default the system only sends signals and the owner places the trades. `lib/autotrade.ts` can
+place them on a TradeLocker account instead: the order goes out with the signal (market, with
+its stop loss and take profit), the stop is moved on the account at the "move your stop now"
+moment, and the position is closed at the five-hour limit. Each step is reported to Telegram.
+
+It does nothing until the owner sets all of these in the hosting environment — never in the
+code or a chat: `AUTOTRADE=on`, `TRADELOCKER_EMAIL`, `TRADELOCKER_PASSWORD`,
+`TRADELOCKER_SERVER`, `TRADELOCKER_ACCOUNT`, `AUTOTRADE_RISK_USD` (dollars lost at the first
+stop). Optional: `TRADELOCKER_ENV` (`demo`, the default, or `live`), `TRADELOCKER_SYMBOL`
+(default `XAUUSD`), `AUTOTRADE_DAILY_LOSS_USD`, `AUTOTRADE_DRY_RUN=on`.
+
+- **Limits built in:** no order while the account already holds a gold position; the size is
+  rounded down so the loss at the stop is never more than `AUTOTRADE_RISK_USD`, and a stop too
+  wide for the smallest lot is skipped; no order once today's closed trades have lost
+  `AUTOTRADE_DAILY_LOSS_USD` (the day starts at midnight in New York); a failure is reported and
+  the signal still goes out.
+- **To stop it:** set `AUTOTRADE` to anything but `on`.
+- **Not yet run against a real account.** It was written from TradeLocker's public API
+  reference. Run it with `AUTOTRADE_DRY_RUN=on` first — it logs in, sizes the order and says in
+  Telegram what it would send — then on a demo account, before any account that matters.
+- **Prop firms.** Whether a firm allows orders sent this way is for the owner to confirm with
+  the firm, in writing, before switching it on for a funded or challenge account.
+- **What it cannot do yet:** if price reaches the stop or target on the signal's data but not
+  on the broker's, the position stays open under its own stop and target; a leftover position
+  blocks the next order (one trade at a time) and is reported.
 
 ## Scanning
 

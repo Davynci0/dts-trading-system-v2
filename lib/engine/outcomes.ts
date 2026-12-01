@@ -4,6 +4,7 @@ import { TREND_LOCK_ACT_SECONDS, TREND_MAX_HOLD_BARS } from "@/lib/analysis/tren
 import { FAST_LOCK, lockOf, type ProfitLock } from "@/lib/analysis/lock";
 import { sendStopMoved } from "@/lib/telegram";
 import { pushAll } from "@/lib/push";
+import { autoClose, autoMoveStop } from "@/lib/autotrade";
 import { strategyOf } from "@/lib/types";
 
 export interface SettleInput {
@@ -315,6 +316,8 @@ export async function scoreOpenSignals(
           if (marked?.length && opts.notify !== false) {
             await sendStopMoved({ pair: r.pair, direction: r.direction, entry: r.entry, stop: lockStop, takeProfit: r.take_profit, lockedR: lock.to }).catch(() => undefined);
             await pushAll(supabase, { kind: "stop", title: "⚠️ MOVE YOUR STOP NOW", body: `New stop ${lockStop.toFixed(2)} (+${lock.to}R) on the ${r.direction === "long" ? "buy" : "sell"} from ${r.entry.toFixed(2)}`, tag: `stop-${r.id}`, url: "/" });
+            // auto-execution, when the owner has switched it on: the stop is moved on the account at this same moment
+            await autoMoveStop(r, lock.to);
           }
         }
         // stored as the open of the 15-minute candle that closed the trade, as the send rules read it
@@ -340,6 +343,7 @@ export async function scoreOpenSignals(
           const { data: marked } = await supabase.from("signals").update({ trail_stop: followed.stop }).eq("id", r.id).is("trail_stop", null).select("id");
           if (marked?.length && opts.notify !== false) {
             await sendStopMoved({ pair: r.pair, direction: r.direction, entry: r.entry, stop: followed.stop, takeProfit: r.take_profit, lockedR: lock.to }).catch(() => undefined);
+            await autoMoveStop(r, lock.to);
           }
         }
       } else {
@@ -356,6 +360,8 @@ export async function scoreOpenSignals(
         })
         .eq("id", r.id);
       if (!upErr) settled++;
+      // auto-execution: a trade that ran out of time is closed on the account; one that hit its stop or target was closed there by its own orders
+      if (!upErr && res.outcome === "expired" && isLive(r)) await autoClose(r, "the five-hour limit");
     }
   }
   return settled;

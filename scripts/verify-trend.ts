@@ -10,6 +10,7 @@ import { readFileSync } from "node:fs";
 import crypto from "node:crypto";
 import { ALARM_REPEATS, encryptPayload, generateVapidKeys, tradeAlarm, vapidHeader } from "../lib/push";
 import { FEED_START } from "../lib/fresh";
+import { autoConfig, levelsFrom, lostToday, lotsFor, newYorkDayStart, readPosition, strategyIdOf } from "../lib/autotrade";
 import {
   buildTrendSeries,
   readStructure,
@@ -809,6 +810,24 @@ console.log("\nsend rules");
     const second = tradeAlarm({ ...trade, direction: "long", tp_basis: `3 × the risk; ${lockSentence(FAST_LOCK)} (4004.00)` }, 2);
     check("the alarm says the side, the three prices and which stop; a repeat is numbered and replaces the one before", first.title.includes("SELL") && !first.title.includes("/") && first.body.includes("4000.00") && first.body.includes("4010.00") && first.body.includes("3970.00") && first.body.includes("+1R") && second.title.includes(`(2/${ALARM_REPEATS})`) && second.title.includes("BUY") && second.body.includes("+0.4R") && first.tag === second.tag && first.signalId === trade.id);
     check("the fresh start is a moment after the last trade before it and before any trade of the new record", Date.parse(FEED_START) > Date.parse("2026-11-27T01:45:22Z") && Date.parse(FEED_START) <= Date.parse("2026-11-30T12:00:00Z"));
+  }
+
+  // ── auto-execution (lib/autotrade.ts): off unless every setting is there ──
+  {
+    const env = { AUTOTRADE: "on", TRADELOCKER_EMAIL: "a@b.c", TRADELOCKER_PASSWORD: "x", TRADELOCKER_SERVER: "S", TRADELOCKER_ACCOUNT: "123", AUTOTRADE_RISK_USD: "50" };
+    const on = autoConfig(env);
+    check("auto-execution is off by default, off when a setting is missing, and off with a bad risk", "off" in autoConfig({}) && "off" in autoConfig({ ...env, AUTOTRADE: "yes" }) && "off" in autoConfig({ ...env, TRADELOCKER_PASSWORD: undefined }) && "off" in autoConfig({ ...env, AUTOTRADE_RISK_USD: "0" }) && "off" in autoConfig({ ...env, AUTOTRADE_RISK_USD: "abc" }));
+    check("switched on it reads the demo host unless told live, the gold symbol, the risk and no daily limit unless given", !("off" in on) && on.base === "https://demo.tradelocker.com/backend-api" && on.symbol === "XAUUSD" && on.riskUsd === 50 && on.dailyLossUsd === null && !on.dryRun && (autoConfig({ ...env, TRADELOCKER_ENV: "live", AUTOTRADE_DAILY_LOSS_USD: "150", AUTOTRADE_DRY_RUN: "on" }) as typeof on & { base: string }).base === "https://live.tradelocker.com/backend-api");
+    const gold = { lotSize: 100, lotStep: 0.01, minLot: 0.01 };
+    check("the size never risks more than allowed: rounded DOWN to the lot step, and no trade when the smallest lot is too much", lotsFor(50, 10, gold) === 0.05 && lotsFor(50, 12, gold) === 0.04 && lotsFor(50, 12, gold)! * 12 * 100 <= 50 && lotsFor(5, 10, gold) === null && lotsFor(50, 0, gold) === null && lotsFor(100000, 10, { ...gold, maxLot: 5 }) === 5);
+    const sell = { direction: "short" as const, entry: 4000, stop_loss: 4010, take_profit: 3970 };
+    const lv = levelsFrom(3999.4, sell, 0.3);
+    check("stop, target and moved stop keep the signal's distances from the price really filled", near(lv.stopLoss, 4009.4) && near(lv.takeProfit, 3969.4) && near(lv.lockStop, 3996.4) && near(levelsFrom(100.5, { direction: "long", entry: 100, stop_loss: 90, take_profit: 130 }, 0.2).lockStop, 102.5));
+    const cols = ["id", "tradableInstrumentId", "routeId", "side", "qty", "avgPrice", "stopLossId", "takeProfitId", "openDate", "unrealizedPl", "strategyId"];
+    const pos = readPosition(cols, ["77", "206", "1152263", "sell", "0.05", "3999.40", null, null, "1767952099156", "-4.10", strategyIdOf("00000000-0000-4000-8000-000000000001")]);
+    check("a position is read by its column names and found again by the trade's tag (31 characters at most)", pos.id === "77" && pos.side === "sell" && pos.qty === 0.05 && pos.avgPrice === 3999.4 && pos.strategyId === "dts-00000000000040008000000000" && strategyIdOf("00000000-0000-4000-8000-000000000001").length <= 31);
+    const noon = Date.parse("2026-12-01T17:00:00Z"); // 12:00 in New York (winter)
+    check("the daily loss counts from midnight in New York, winter and summer, and a winning day is no loss", newYorkDayStart(noon) === Date.parse("2026-12-01T05:00:00Z") && newYorkDayStart(Date.parse("2026-07-01T03:30:00Z")) === Date.parse("2026-06-30T04:00:00Z") && near(lostToday([{ outcome_r: -1 }, { outcome_r: -1 }, { outcome_r: 0.3 }], 50), 85) && lostToday([{ outcome_r: 3 }, { outcome_r: -1 }], 50) < 0);
   }
   const c = (high: number, low: number, close: number): Candle => ({ time: 0, open: 100, high, low, close, volume: 1 });
   const base = { ...setups.find((x) => x.s.setup!.direction === "long")!.s.setup!, direction: "long" as const, entry: 100, stopLoss: 80, risk: 20, takeProfit: 160 };

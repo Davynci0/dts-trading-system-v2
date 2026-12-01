@@ -3,6 +3,8 @@ import { STRATEGY_IDS, strategyOf, TREND_KEY_PREFIX, TREND_STRATEGY } from "@/li
 import { fetchCandles } from "@/lib/oanda";
 import { readMeter } from "@/lib/engine/meter";
 import { pushAll, tradeAlarm } from "@/lib/push";
+import { autoOpen } from "@/lib/autotrade";
+import { lockOf } from "@/lib/analysis/lock";
 import { LATE_LOCK, LIVE_LOCK, lockSentence } from "@/lib/engine/outcomes";
 import type { MeterReading } from "@/lib/analysis/meter";
 import { EXECUTION_BAR_SECONDS, EXECUTION_TIMEFRAME, SCAN_HISTORY } from "@/lib/analysis/execution";
@@ -417,6 +419,9 @@ export async function runScan(opts: {
           if (sendTelegrams && stored?.id) {
             const rung = await pushAll(supabase!, tradeAlarm({ id: stored.id as string, direction: c.signal.direction, entry: c.row.entry, stop_loss: c.row.stop_loss, take_profit: c.row.take_profit, tp_basis: c.row.tp_basis as string | null }, 1));
             if (rung.devices) push("watching", `phone alarm sent to ${rung.sent} of ${rung.devices} device${rung.devices === 1 ? "" : "s"}`, c.strategy);
+            // auto-execution on TradeLocker — does nothing unless the owner has switched it on (lib/autotrade.ts)
+            const placed = await autoOpen(supabase!, { id: stored.id as string, direction: c.signal.direction, entry: c.row.entry, stop_loss: c.row.stop_loss, take_profit: c.row.take_profit }, lockOf(c.row.tp_basis as string | null).to);
+            if (placed) push("watching", placed, c.strategy);
           }
           push("signal", c.describe, c.strategy);
         }
