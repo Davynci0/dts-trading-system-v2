@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { isLiveSignal } from "@/lib/types";
 
 /**
  * The trade alarm on the phone: Web Push to every device that installed the
@@ -181,13 +182,15 @@ export async function repeatTradeAlarms(supabase: SupabaseClient, nowMs: number 
   try {
     const { data } = await supabase
       .from("signals")
-      .select("id, direction, entry, stop_loss, take_profit, tp_basis, created_at")
+      .select("id, direction, entry, stop_loss, take_profit, tp_basis, created_at, strategy, variant")
       .eq("status", "active")
       .is("outcome", null)
       .gte("created_at", new Date(nowMs - ALARM_MINUTES * 60_000).toISOString())
       .limit(5);
     let sent = 0;
     for (const s of data ?? []) {
+      // only the live rules' own trades ring: an older copy of the site that shares the database must not set the alarm off
+      if (!isLiveSignal(s as { strategy: string; variant: string | null })) continue;
       const n = Math.floor((nowMs - Date.parse(s.created_at as string)) / 60_000) + 1;
       if (n < 2 || n > ALARM_REPEATS) continue;
       sent += (await pushAll(supabase, tradeAlarm(s as Parameters<typeof tradeAlarm>[0], n))).sent;

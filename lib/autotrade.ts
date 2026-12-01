@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { sendTelegramMessage } from "@/lib/telegram";
+import { isLiveSignal } from "@/lib/types";
 
 /**
  * AUTO-EXECUTION ON TRADELOCKER — OFF unless the owner turns it on.
@@ -178,8 +179,9 @@ export async function autoOpen(supabase: SupabaseClient, sig: AutoSignal, lockTo
     // the daily loss limit, from the trades the system has closed today (New York day)
     if (cfg.dailyLossUsd != null) {
       const since = new Date(newYorkDayStart(Date.now())).toISOString();
-      const { data } = await supabase.from("signals").select("outcome_r").not("outcome", "is", null).gte("outcome_at", since).neq("id", sig.id);
-      const lost = lostToday((data ?? []) as { outcome_r: number | null }[], cfg.riskUsd);
+      const { data } = await supabase.from("signals").select("outcome_r, strategy, variant").not("outcome", "is", null).gte("outcome_at", since).neq("id", sig.id);
+      // only this system's own trades count — never a row another copy of the site wrote
+      const lost = lostToday(((data ?? []) as { outcome_r: number | null; strategy: string; variant: string | null }[]).filter(isLiveSignal), cfg.riskUsd);
       if (lost >= cfg.dailyLossUsd) {
         await tell(`no order — today's closed trades have lost about $${lost.toFixed(0)}, at or over the daily limit of $${cfg.dailyLossUsd}.`);
         return "auto-trade: daily loss limit reached, no order";
