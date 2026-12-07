@@ -9,6 +9,7 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { isAuthorizedMutation } from "@/lib/apiGuard";
 import { EXECUTION_TIMEFRAME } from "@/lib/analysis/execution";
 import { ENGINE_VERSION } from "@/lib/engine/version";
+import { targetLabel, targetNow } from "@/lib/analysis/target";
 import type { Candle } from "@/lib/types";
 
 export const maxDuration = 300;
@@ -89,7 +90,7 @@ export async function POST(req: NextRequest) {
         pairs: [pair],
         timeframes: [EXECUTION_TIMEFRAME],
         config: { engine: ENGINE_VERSION, system: "market-structure scalp", days: TRADED_DAYS },
-        notes: `Quick run · last ${TRADED_DAYS} days · market-structure scalp, 1:3, one trade at a time`,
+        notes: `Quick run · last ${TRADED_DAYS} days · market-structure scalp, the target picked each quarter (now ${targetLabel(targetNow(to / 1000).r)}), one trade at a time`,
       })
       .select("id")
       .single();

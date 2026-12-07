@@ -9,10 +9,14 @@ import { WebSocket } from "ws";
  * usual 15-minute chart and on the two that start 5 and 10 minutes later. For
  * each setup it writes what the note says about it (lib/telegram.ts) and two
  * results:
- *   - the silent record, as the feed stores it: reached 1:3 / closed at the
- *     moved stop / hit the first level / ran out of time;
+ *   - the silent record, as the feed stores it: reached the target level /
+ *     closed at the moved stop / hit the first level / ran out of time;
  *   - the bare path, with no stop moved: whether price reached +1R, +2R and
- *     the 1:3 level before the first level, inside the five hours.
+ *     the setup's own target level before the first level, inside the five
+ *     hours. The target is the ratio picked for the setup's quarter
+ *     (lib/analysis/target.ts), so it is not the same ratio for every setup.
+ *     The same is measured at every ratio a pick is made among (`bareAt`), so
+ *     the note can quote the rate of the ratio it shows (lib/analysis/grade.ts).
  *
  * Nothing is stored or sent, and no rule is changed. The rows go to
  * .cache/quality/setups.json; scripts/setup-quality.py reads them.
@@ -21,7 +25,8 @@ import { WebSocket } from "ws";
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { runTrendBacktest, trendSetupWindows, type TrendTrade } from "@/lib/backtest/trend";
-import { buildTrendSeries, trendStateAt, TREND_METER_DAYS, TREND_METER_OFFSETS, TREND_TARGET_R } from "@/lib/analysis/trend";
+import { buildTrendSeries, trendStateAt, TREND_METER_DAYS, TREND_METER_OFFSETS } from "@/lib/analysis/trend";
+import { TARGET_OPTIONS, TARGET_PICKS } from "@/lib/analysis/target";
 import { followTradeMinutes } from "@/lib/engine/outcomes";
 import { setupNoteOf } from "@/lib/engine/scanner";
 import { tradeCost } from "@/lib/analysis/instruments";
@@ -122,7 +127,10 @@ async function main() {
         // the bare path
         bare1: bare(1),
         bare2: bare(2),
-        bare3: bare(TREND_TARGET_R),
+        targetR: setup.targetR,
+        bareTarget: bare(setup.targetR),
+        // the same at every ratio a pick is made among: how it ended, by ratio
+        bareAt: Object.fromEntries(TARGET_OPTIONS.map((r) => [String(r), bare(r).how])),
         // what the note says
         trigger: setup.trigger,
         confirmed: note.confirmations.filter((c) => c.met).length,
@@ -143,7 +151,7 @@ async function main() {
     }
   }
   mkdirSync(".cache/quality", { recursive: true });
-  writeFileSync(".cache/quality/setups.json", JSON.stringify({ end: END, start: START, memoryStart: MEMORY_START, targetR: TREND_TARGET_R, picks: picks.map((p) => options[p].name), rows }));
+  writeFileSync(".cache/quality/setups.json", JSON.stringify({ end: END, start: START, memoryStart: MEMORY_START, targetPicks: TARGET_PICKS, targetOptions: TARGET_OPTIONS, picks: picks.map((p) => options[p].name), rows }));
   const inWin = rows.filter((r) => r.inWindow && r.chart === 0);
   console.log(`${rows.length} setups written (${inWin.length} on the usual chart inside the five years to ${new Date(END * 1000).toISOString().slice(0, 10)})`);
 }

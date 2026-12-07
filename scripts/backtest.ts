@@ -14,11 +14,22 @@ import { WebSocket } from "ws";
  * after price touches the profit-lock trigger (TREND_LOCK_DELAY_SECONDS) — the
  * way the one-minute check and a hand on the order do it.
  *
+ * THE TARGET of each trade is the ratio picked for its quarter
+ * (lib/analysis/target.ts) — in the trades, in the meter's shadow trades and
+ * in the quarterly choice of the stop rule alike, as live.
+ *
  * Usage: npx tsx --env-file=.env.local scripts/backtest.ts [--save] [--15min]
  *   --save     store the run in Supabase so it appears on the Backtests page
  *   --15min    follow trades on 15-minute candles, the stop moved at the next candle (how it was before 27 November 2026)
+ * For the quarterly pick of the target (scripts/target-pick/README.md) — never with --save:
+ *   --target=<R>          one fixed ratio for every trade instead of the picks, e.g. --target=2.5: the whole system
+ *                         at that ratio, the meter's shadow trades and the choice of the stop rule included
+ *   --dump=<file>         write the trades, and every setup as a candidate (whether or not a trade was open), as JSON
+ *   --mem-from=<ISO date> with --dump: also the candidates entered from that day up to the window — the picker's memory
  * The first run of a day downloads the candles; later runs read the cache.
  */
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { computeMetrics, type ScopedMetrics } from "@/lib/backtest/metrics";
 import { entryTypeOf, runTrendBacktest, trendSetupWindows, TREND_ENTRY_TYPES, type TrendTrade } from "@/lib/backtest/trend";
 import {
@@ -40,8 +51,8 @@ import {
   TREND_MIN_RISK_ATR,
   TREND_MOMENTUM_ATR,
   TREND_SWING,
-  TREND_TARGET_R,
 } from "@/lib/analysis/trend";
+import { TARGET_MEMORY_YEARS, TARGET_OPTIONS, TARGET_PICKS, targetLabel, targetNow } from "@/lib/analysis/target";
 import { EXECUTION_TIMEFRAME } from "@/lib/analysis/execution";
 import { ENGINE_VERSION } from "@/lib/engine/version";
 import { createAdminClient } from "@/lib/supabase/admin";
@@ -66,6 +77,27 @@ const MEMORY_YEARS = 3;
 const METER_LENGTHS = [5, 7, 10, 14];
 const MIN_WON = 0.6;
 const PAIR = "XAU_USD";
+
+/** The value of a `--name=value` flag, or null when it was not given. */
+const flag = (name: string): string | null => {
+  const hit = process.argv.slice(2).find((a) => a.startsWith(`--${name}=`));
+  return hit ? hit.slice(name.length + 3) : null;
+};
+/** --target=<R>: this ratio for every trade of the run — the trades, the meter's shadow trades and the choice of the stop rule. Null = the picks, as live. */
+const TARGET_FIXED = flag("target") == null ? null : Number(flag("target"));
+if (TARGET_FIXED != null && !(TARGET_FIXED > 0 && Number.isFinite(TARGET_FIXED))) throw new Error("--target needs a ratio above 0, e.g. --target=2.5");
+/** the override every run of the rules below is given: undefined leaves each trade the target of its quarter */
+const targetOf = TARGET_FIXED == null ? undefined : () => TARGET_FIXED;
+/** --dump=<file>: where the trades and the candidates are written */
+const DUMP = flag("dump");
+if (DUMP === "") throw new Error("--dump needs a file, e.g. --dump=.cache/target-pick/engine_R3.json");
+/** --mem-from=<ISO date>: the dump also holds the candidates entered from this day up to the window (epoch seconds; null = not asked for) */
+const MEM_FROM_FLAG = flag("mem-from") == null ? null : Date.parse(flag("mem-from")!) / 1000;
+if (MEM_FROM_FLAG != null && !Number.isFinite(MEM_FROM_FLAG)) throw new Error("--mem-from needs an ISO date, e.g. --mem-from=2019-07-01");
+if (MEM_FROM_FLAG != null && !DUMP) throw new Error("--mem-from only adds to the dump: give --dump=<file> too");
+if (MEM_FROM_FLAG != null && FIXED) throw new Error("--mem-from cannot be combined with --fixed: that run loads no candles before the window");
+// refused before anything is loaded: only the live backtest, with the picked targets, may be stored
+if (SAVE && (COARSE || FIXED || TARGET_FIXED != null)) throw new Error("--save stores the run the site shows — the live backtest: it cannot be combined with --15min, --fixed or --target");
 
 const END = windowEnd() / 1000;
 const YEAR_S = 365 * 86400;
@@ -129,7 +161,7 @@ async function save(trades: T[]): Promise<void> {
       range_end: new Date(END * 1000).toISOString(),
       pairs: [PAIR],
       timeframes: [EXECUTION_TIMEFRAME],
-      notes: `${BACKTEST_YEARS} years · market-structure scalp, 1:${TREND_TARGET_R} the stop moved within ${TREND_LOCK_DELAY_SECONDS / 60} minutes of +${TREND_LOCK_AT_R}R, or of +${TREND_LATE_LOCK_AT_R}R while the rules had been making money · every choice made from the ${MEMORY_YEARS} years before it only (live backtest) · one trade at a time · XAU/USD`,
+      notes: `${BACKTEST_YEARS} years · market-structure scalp, the target picked every three months from the ${TARGET_MEMORY_YEARS} years before (now ${targetLabel(targetNow(END).r)}), the stop moved within ${TREND_LOCK_DELAY_SECONDS / 60} minutes of +${TREND_LOCK_AT_R}R, or of +${TREND_LATE_LOCK_AT_R}R while the rules had been making money · every choice made from the ${MEMORY_YEARS} years before it only (live backtest) · one trade at a time · XAU/USD`,
       config: {
         engine: ENGINE_VERSION,
         years: BACKTEST_YEARS,
@@ -141,7 +173,11 @@ async function save(trades: T[]): Promise<void> {
           breakoutBars: [...TREND_BREAKOUT_BARS],
           momentumAtr: TREND_MOMENTUM_ATR,
           riskAtr: [TREND_MIN_RISK_ATR, TREND_MAX_RISK_ATR],
-          targetR: TREND_TARGET_R,
+          // the target of each quarter's trades: the picks of lib/analysis/target.ts as they stood for this run, and the one in force at its end
+          targetR: targetNow(END).r,
+          targetOptions: [...TARGET_OPTIONS],
+          targetMemoryYears: TARGET_MEMORY_YEARS,
+          targetPicks: TARGET_PICKS.map((p) => ({ ...p })),
           lock: [TREND_LOCK_AT_R, TREND_LOCK_TO_R],
           lateLock: [TREND_LATE_LOCK_AT_R, TREND_LATE_LOCK_TO_R],
           meterDays: TREND_METER_DAYS,
@@ -181,19 +217,23 @@ async function main() {
   const shadowFrom = (FIXED ? START : MEMORY_START) - 2 * TREND_METER_DAYS * 86400;
   // the minute candles of every setup's life, on each chart: which setups become trades depends on how the trades before them ended
   const minutes = COARSE ? null : await loadMinuteCandles(PAIR, TREND_METER_OFFSETS.flatMap((off) => trendSetupWindows({ ...candles, m15: charts[off], from: shadowFrom })));
-  if (SAVE && (COARSE || FIXED)) throw new Error("--save stores the run the site shows — the live backtest: it cannot be combined with --15min or --fixed");
   const minuteOf = minutes ? (t: number) => minutes.get(t) : undefined;
-  const ledger = shadowLedger({ pair: PAIR, m5, h1: candles.h1, daily: candles.daily, from: shadowFrom, charts, minutes: minuteOf });
+  const ledger = shadowLedger({ pair: PAIR, m5, h1: candles.h1, daily: candles.daily, from: shadowFrom, charts, minutes: minuteOf, target: targetOf });
   const meter = meterOf(ledger);
 
   // the choice, quarter by quarter, from the past only
   const options: { name: string; lock?: (t: number) => ProfitLock }[] = [{ name: "the fast stop for every trade" }, ...METER_LENGTHS.map((d) => ({ name: `the later stop while the last ${d} days paid`, lock: meterOf(ledger, d).lock }))];
   const picks: number[] = [];
+  // --mem-from: the stop rule is also chosen for the quarters before the window (k < 0), so the memory candidates
+  // have the stop each would have had. Those choices have less than MEMORY_YEARS behind them: the candles start there.
+  const MEM_FROM = MEM_FROM_FLAG != null && MEM_FROM_FLAG < START ? MEM_FROM_FLAG : START;
+  const KMIN = -Math.ceil((START - MEM_FROM) / STEP);
+  const prePicks = new Map<number, number>();
   if (!FIXED) {
     const cost = tradeCost(PAIR);
     // every option on every chart, from the start of the memory
-    const past = options.map((o) => TREND_METER_OFFSETS.flatMap((off) => runTrendBacktest({ pair: PAIR, m15: charts[off], h1: candles.h1, daily: candles.daily, from: MEMORY_START, minutes: minuteOf, lock: o.lock })));
-    for (let k = 0; START + k * STEP < END; k++) {
+    const past = options.map((o) => TREND_METER_OFFSETS.flatMap((off) => runTrendBacktest({ pair: PAIR, m15: charts[off], h1: candles.h1, daily: candles.daily, from: MEMORY_START, minutes: minuteOf, lock: o.lock, target: targetOf })));
+    for (let k = KMIN; START + k * STEP < END; k++) {
       const cut = START + k * STEP;
       let best = 0;
       let bestScore = -Infinity;
@@ -206,19 +246,41 @@ async function main() {
           bestScore = score;
         }
       });
-      picks.push(best);
+      if (k >= 0) picks.push(best);
+      else prePicks.set(k, best);
     }
   }
-  const chosen = (t: number): ProfitLock => options[picks[Math.min(picks.length - 1, Math.max(0, Math.floor((t - START) / STEP)))]].lock?.(t) ?? FAST_LOCK;
-  const run = (costMultiplier: number) => runTrendBacktest({ ...candles, costMultiplier, minutes: minuteOf, lock: FIXED ? meter.lock : chosen });
+  const pickAt = (t: number): number => {
+    const k = Math.floor((t - START) / STEP);
+    if (k < 0 && prePicks.has(k)) return prePicks.get(k)!;
+    return picks[Math.min(picks.length - 1, Math.max(0, k))];
+  };
+  const chosen = (t: number): ProfitLock => options[pickAt(t)].lock?.(t) ?? FAST_LOCK;
+  const lock = FIXED ? meter.lock : chosen;
+  const run = (costMultiplier: number) => runTrendBacktest({ ...candles, costMultiplier, minutes: minuteOf, lock, target: targetOf });
   const base = run(1);
   const stressed = run(2);
+  if (DUMP) {
+    // what the picker reads (scripts/target-pick): the trades, and every setup as a candidate with the engine's own exit —
+    // the window's, and with --mem-from the ones entered before it. Mid prices and the flat cost; the picker re-costs each at bid/ask.
+    const slim = (t: T) => ({ te: t.entryTime, tx: t.exitTime, xc: t.exitCandle, d: t.direction === "long" ? 1 : -1, entry: t.entry, stop: t.stopLoss, target: t.takeProfit, risk: t.risk, R: t.rAchieved, how: t.outcome, lockAt: t.lockAt, lockTo: t.lockTo, bars: t.bars, trig: t.trigger, ratio: t.targetR });
+    const candW = runTrendBacktest({ ...candles, minutes: minuteOf, lock, target: targetOf, noBlock: true });
+    const candM = MEM_FROM < START ? runTrendBacktest({ ...candles, from: MEM_FROM, minutes: minuteOf, lock, target: targetOf, noBlock: true }).filter((t) => t.entryTime < START) : [];
+    const lockPicks = FIXED ? [] : [...[...prePicks.entries()].sort((a, b) => a[0] - b[0]), ...picks.map((p, k) => [k, p] as [number, number])].map(([k, p]) => ({ from: START + k * STEP, pick: options[p].name }));
+    // `target`: the fixed ratio of the run, or null; `schedule`: the picks the run was traded with ([quarter start in epoch seconds, ratio]), or null
+    const schedule = TARGET_FIXED == null ? TARGET_PICKS.map((p) => [Date.parse(`${p.from}T00:00:00Z`) / 1000, p.r]) : null;
+    mkdirSync(dirname(DUMP), { recursive: true });
+    writeFileSync(DUMP, JSON.stringify({ start: START, end: END, memFrom: MEM_FROM, target: TARGET_FIXED, schedule, lockPicks, trades: base.map(slim), candW: candW.map(slim), candM: candM.map(slim) }));
+    console.log(`dumped ${base.length} trades, ${candW.length} window candidates, ${candM.length} memory candidates to ${DUMP}`);
+  }
 
   console.log(COARSE ? "\nTrades followed on 15-minute candles, the stop moved at the next candle (--15min)." : `\nTrades followed minute by minute (${minutes!.size} setups), the stop moved ${TREND_LOCK_DELAY_SECONDS / 60} minutes after price touches its trigger.`);
   if (FIXED) console.log("\n--fixed: today's meter length for all five years. This knows the future; the live backtest is the run without --fixed.");
   else console.log(`\nLIVE BACKTEST — the stop rule chosen every three months from the ${MEMORY_YEARS} years before: ` + options.map((o, j) => `${o.name} (${picks.filter((p) => p === j).length} quarters)`).filter((x) => !x.includes("(0 quarters)")).join("; ") + `. Latest choice: ${options[picks[picks.length - 1]].name}.`);
   console.log(`The meter: ${ledger.length} shadow trades on ${TREND_METER_OFFSETS.length} charts; a trade gets the later stop (+${TREND_LATE_LOCK_AT_R}R -> +${TREND_LATE_LOCK_TO_R}R) while the last days of them made money, the fast stop (+${TREND_LOCK_AT_R}R -> +${TREND_LOCK_TO_R}R) otherwise.`);
-  console.log(`Market-structure scalp on ${EXECUTION_TIMEFRAME} candles, 1:${TREND_TARGET_R} target, one trade at a time, ${BACKTEST_YEARS} years to ${new Date(END * 1000).toISOString().slice(0, 10)}, R multiples after full spread + slippage`);
+  if (TARGET_FIXED != null) console.log(`\n--target=${TARGET_FIXED}: every trade, shadow trade and choice of the stop rule at ${targetLabel(TARGET_FIXED)}. This is a test of one ratio, not the live rules.`);
+  const targetWords = TARGET_FIXED != null ? `${targetLabel(TARGET_FIXED)} target (--target)` : `the target picked each quarter from the ${TARGET_MEMORY_YEARS} years before (${[...new Set(base.map((t) => t.targetR))].sort((a, b) => a - b).map(targetLabel).join(", ") || "no trades"}; now ${targetLabel(targetNow(END).r)})`;
+  console.log(`Market-structure scalp on ${EXECUTION_TIMEFRAME} candles, ${targetWords}, one trade at a time, ${BACKTEST_YEARS} years to ${new Date(END * 1000).toISOString().slice(0, 10)}, R multiples after full spread + slippage`);
   console.log(line(`  ${BACKTEST_YEARS} YEARS`, base));
   console.log(line("  …costs doubled", stressed));
   console.log(line(`  LAST ${RECENT_YEARS} YEARS`, base.filter(between(RECENT, END)), RECENT, END));

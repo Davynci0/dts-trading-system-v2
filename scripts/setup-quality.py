@@ -7,7 +7,8 @@ THE TEST, written down before any result was looked at (6 December 2026)
 
   A setup "worked" when price reached +1R before the first level, inside its five hours, with no stop moved
   (the bare path: the owner decides what to do with a setup, so the silent record's profit lock is left out).
-  It "reached 1:3" / "failed" (the level came first) the same way.
+  It "reached the target" / "failed" (the level came first) the same way. The target is the setup's own: the
+  ratio picked for its quarter (lib/analysis/target.ts; a fixed 1:3 when this test was written).
 
   Readings tried: only what the note already shows (confirmations, where the level comes from, zones in the
   way, range position, ADX, candle size, which entry, hours, side). See CANDIDATES.
@@ -21,7 +22,7 @@ THE TEST, written down before any result was looked at (6 December 2026)
   "A" = it holds, "B" = it does not. Nothing after the day of a choice is used for it.
 
   A grade PASSES only if, over the five years, A worked at least 5 points more often than B on EACH of the
-  three charts, and on the usual chart over the last year too, and A reached 1:3 at least as often as B, and
+  three charts, and on the usual chart over the last year too, and A reached the target at least as often as B, and
   the pooled difference is unlikely to be chance (labels shuffled within chart and quarter, p < 0.05).
   Anything else is "no grade".
 """
@@ -40,7 +41,7 @@ CHART_NAME = {0: "usual chart", 300: "chart +5 min", 600: "chart +10 min"}
 WINDOWS = [("5 years", 5 * YEAR), ("1 year", YEAR), ("3 months", 91 * 86400), ("2 weeks", 14 * 86400), ("1 week", 7 * 86400)]
 
 worked = lambda r: r["bare1"]["how"] == "reached"
-target = lambda r: r["bare3"]["how"] == "reached"
+target = lambda r: r["bareTarget"]["how"] == "reached"
 failed = lambda r: r["bare1"]["how"] == "level"
 pct = lambda a, b: f"{100 * a / b:5.1f}%" if b else "    –"
 rate = lambda rows, f: (sum(1 for r in rows if f(r)) / len(rows)) if rows else float("nan")
@@ -66,11 +67,11 @@ def split(rows, a, b, title):
     for r in rows:
         c[r["record"]] += 1
         rsum[r["record"]] += r["recordR"]
-    print(f"      silent record: reached 1:3 {c['target']:3d} ({pct(c['target'], n)})   closed at the moved stop {c['lock']:3d} ({pct(c['lock'], n)})   hit the first level {c['stop']:3d} ({pct(c['stop'], n)})   ran out of time {c['time']:3d} ({pct(c['time'], n)})")
+    print(f"      silent record: reached the target {c['target']:3d} ({pct(c['target'], n)})   closed at the moved stop {c['lock']:3d} ({pct(c['lock'], n)})   hit the first level {c['stop']:3d} ({pct(c['stop'], n)})   ran out of time {c['time']:3d} ({pct(c['time'], n)})")
     won = sum(1 for r in rows if r["recordR"] > 0)
-    print(f"                     counted as won {won} ({pct(won, n)}), total {sum(r['recordR'] for r in rows):+.1f}R  [moved stop {rsum['lock']:+.1f}R, time {rsum['time']:+.1f}R, 1:3 {rsum['target']:+.1f}R, first level {rsum['stop']:+.1f}R]")
+    print(f"                     counted as won {won} ({pct(won, n)}), total {sum(r['recordR'] for r in rows):+.1f}R  [moved stop {rsum['lock']:+.1f}R, time {rsum['time']:+.1f}R, target {rsum['target']:+.1f}R, first level {rsum['stop']:+.1f}R]")
     w, f2, t3, fl = (sum(1 for r in rows if g(r)) for g in (worked, lambda r: r["bare2"]["how"] == "reached", target, failed))
-    print(f"      bare path (no stop moved): reached +1R first {w} ({pct(w, n)})   +2R {f2} ({pct(f2, n)})   1:3 {t3} ({pct(t3, n)})   the level came before +1R {fl} ({pct(fl, n)})   neither in 5 hours {n - w - fl} ({pct(n - w - fl, n)})")
+    print(f"      bare path (no stop moved): reached +1R first {w} ({pct(w, n)})   +2R {f2} ({pct(f2, n)})   the target {t3} ({pct(t3, n)})   the level came before +1R {fl} ({pct(fl, n)})   neither in 5 hours {n - w - fl} ({pct(n - w - fl, n)})")
     # the longest run of setups in a row whose level came first
     run = worst = 0
     for r in sorted(rows, key=lambda r: r["entryTime"]):
@@ -96,10 +97,10 @@ for j, name in enumerate(CONF):
     add(f"met: {name}", lambda r, j=j: r["confirmations"][j])
 add("the level is a structure level (not the minimum or maximum distance)", lambda r: r["stopBasis"] in ("swing", "zone"))
 add("the level is beyond a support/resistance zone", lambda r: r["stopBasis"] == "zone")
-add("no support/resistance zone before the 1:3 level", lambda r: r["zonesInWay"] == 0)
+add("no support/resistance zone before the target level", lambda r: r["zonesInWay"] == 0)
 add("no support/resistance zone within 1R", lambda r: r["nearestZoneR"] is None or r["nearestZoneR"] >= 1)
 add("no support/resistance zone within 2R", lambda r: r["nearestZoneR"] is None or r["nearestZoneR"] >= 2)
-add("no fresh supply/demand before the 1:3 level", lambda r: r["sdInWay"] == 0)
+add("no fresh supply/demand before the target level", lambda r: r["sdInWay"] == 0)
 add("a fresh zone of its own side behind it", lambda r: r["sdBehind"])
 for x in (0.6, 0.7, 0.8, 0.9):
     add(f"{int(x * 100)}% or more of the way through the 24-hour range", lambda r, x=x: (r["rangePosition"] or 0) >= x)
@@ -172,7 +173,7 @@ def line(rows, label):
     n = len(rows)
     if not n:
         return f"      {label:<10}    0 setups"
-    return f"      {label:<10} {n:4d} setups   reached +1R first {pct(sum(map(worked, rows)), n)}   reached 1:3 {pct(sum(map(target, rows)), n)}   level came first {pct(sum(map(failed, rows)), n)}   record won {pct(sum(1 for r in rows if r['recordR'] > 0), n)}   record {sum(r['recordR'] for r in rows):+7.1f}R"
+    return f"      {label:<10} {n:4d} setups   reached +1R first {pct(sum(map(worked, rows)), n)}   reached the target {pct(sum(map(target, rows)), n)}   level came first {pct(sum(map(failed, rows)), n)}   record won {pct(sum(1 for r in rows if r['recordR'] > 0), n)}   record {sum(r['recordR'] for r in rows):+7.1f}R"
 
 
 results = {}
@@ -222,7 +223,7 @@ for off in CHARTS:
     d, dt, na, nb = results[(off, "5 years")]
     good = d >= 0.05 and dt >= 0
     ok &= good
-    print(f"     {CHART_NAME[off]:<14} 5 years: A worked {100 * d:+.1f} points against B ({na} A, {nb} B), reached 1:3 {100 * dt:+.1f} points  -> {'ok' if good else 'NOT ENOUGH'}")
+    print(f"     {CHART_NAME[off]:<14} 5 years: A worked {100 * d:+.1f} points against B ({na} A, {nb} B), reached the target {100 * dt:+.1f} points  -> {'ok' if good else 'NOT ENOUGH'}")
 d, dt, na, nb = results[(0, "1 year")]
 good = d >= 0.05
 ok &= good
@@ -331,7 +332,7 @@ for off in CHARTS:
     d, dt, na, nb = results2[(off, "5 years")]
     good = d >= 0.05 and dt >= 0
     ok2 &= good
-    print(f"     {CHART_NAME[off]:<14} 5 years: A worked {100 * d:+.1f} points against B ({na} A, {nb} B), reached 1:3 {100 * dt:+.1f} points  -> {'ok' if good else 'NOT ENOUGH'}")
+    print(f"     {CHART_NAME[off]:<14} 5 years: A worked {100 * d:+.1f} points against B ({na} A, {nb} B), reached the target {100 * dt:+.1f} points  -> {'ok' if good else 'NOT ENOUGH'}")
 d, dt, na, nb = results2[(0, "1 year")]
 ok2 &= d >= 0.05
 print(f"     usual chart    last year: A worked {100 * d:+.1f} points against B ({na} A, {nb} B)  -> {'ok' if d >= 0.05 else 'NOT ENOUGH'}")
@@ -374,6 +375,36 @@ for title, is_a in (("chosen from the past each three months", is_a_live), ("FIX
             print(f"    {name:<9} {(CHART_NAME[off] if off is not None else 'all three charts'):<17}")
             print(line(a, "grade A"))
             print(line(b, "grade B"))
+
+# ───────── the target level, by ratio: what the note quotes (7 December 2026) ─────────
+"""
+  The target ratio is picked anew every three months, and a far level is reached less often than a near one. So
+  the note must not quote one number for "the target": it quotes the rate of the ratio it shows. Every setup is
+  measured here at each ratio a pick is made among (bareAt), whatever its own ratio was. These are the numbers
+  of GRADE_TEST in lib/analysis/grade.ts: five years, all three charts, no stop moved.
+"""
+if ROWS and "bareAt" in ROWS[0]:
+    print("\n" + "=" * 110)
+    print("2d. THE TARGET LEVEL, BY RATIO — every setup measured at each ratio (five years, all three charts, no stop moved)")
+    win5 = [r for r in ROWS if r["entryTime"] >= START]
+    a5 = [r for r in win5 if is_a_five(r)]
+    b5 = [r for r in win5 if not is_a_five(r)]
+    reached = lambda k: (lambda r: r["bareAt"][k] == "reached")
+    print(f"   setups: {len(a5)} with five or more confirmations, {len(b5)} with fewer, {len(win5)} in all")
+    print("   ratio    5 or more   fewer    all      | 5 or more on each chart      | fewer on each chart")
+    for k in (f"{x:g}" for x in D.get("targetOptions", [1, 1.5, 2, 2.5, 3, 3.5, 4])):
+        f = reached(k)
+        per = lambda rows: "  ".join(pct(sum(1 for r in rows if r["chart"] == off and f(r)), sum(1 for r in rows if r["chart"] == off)) for off in CHARTS)
+        print(f"   1:{k:<5} {pct(sum(map(f, a5)), len(a5))}     {pct(sum(map(f, b5)), len(b5))}   {pct(sum(map(f, win5)), len(win5))}   | {per(a5)}   | {per(b5)}")
+    print(f"   each setup at its own ratio (mixed, 1:2 to 1:4): {pct(sum(map(target, a5)), len(a5)).strip()} with five or more, {pct(sum(map(target, b5)), len(b5)).strip()} with fewer — an average that fits no single ratio")
+    now = D["targetPicks"][-1]["r"]
+    cur = [r for r in win5 if r["targetR"] == now]
+    if cur:
+        ca = [r for r in cur if is_a_five(r)]
+        cb = [r for r in cur if not is_a_five(r)]
+        print(f"   only the setups that had the ratio of the last pick (1:{now:g}, {len(cur)} setups since {day(min(r['entryTime'] for r in cur))}): {pct(sum(map(target, ca)), len(ca)).strip()} of {len(ca)} with five or more, {pct(sum(map(target, cb)), len(cb)).strip()} of {len(cb)} with fewer")
+else:
+    print("\n2d. left out: .cache/quality/setups.json was written before the per-ratio count — run scripts/setup-quality.ts again")
 
 if "--hindsight" in sys.argv:
     print("\n" + "=" * 110)

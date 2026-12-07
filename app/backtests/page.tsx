@@ -84,6 +84,8 @@ export default function BacktestsPage() {
   const [run, setRun] = useState<RunRow | null>(null);
   const [runs, setRuns] = useState<RunRow[]>([]);
   const [results, setResults] = useState<ResultRow[]>([]);
+  /** set when the runs shown are of the rules before the last change (no run of today's rules is stored yet) */
+  const [before, setBefore] = useState<string | null>(null);
 
   const load = useCallback((id?: string) => {
     return fetch(`/api/backtests/latest${id ? `?run=${id}` : ""}`)
@@ -92,6 +94,7 @@ export default function BacktestsPage() {
         setRun(j.run ?? null);
         setRuns(j.runs ?? []);
         setResults(j.results ?? []);
+        setBefore(j.before ?? null);
       })
       .catch(() => undefined);
   }, []);
@@ -122,16 +125,24 @@ export default function BacktestsPage() {
         <div>
           <h1 className="text-lg font-semibold text-neutral-100">Backtest Results</h1>
           <p className="mt-1 max-w-3xl text-xs text-neutral-500">
-            The market-structure scalp (15-minute chart, 1:3 target, one trade at a time, closed within five hours)
+            The market-structure scalp (15-minute chart, one trade at a time, closed within five hours; the target is
+            the ratio — 1:1 to 1:4 — that made the most over the three years before each quarter)
             replayed on five years of gold with the scanner&apos;s own detection: a signal on a closed 15-minute candle
             fills at the next candle&apos;s open, the full spread + slippage is charged once, and a candle that touches
             both the stop and the target counts as a loss.
           </p>
           <p className="mt-1 max-w-3xl text-xs text-neutral-400">
             Every result here is a <span className="text-neutral-200">live backtest</span>: the system is run as if it were live, without knowing
-            what came next. Every three months its stop rule is chosen from the three years before that day only, then traded for
-            the next three months. Runs whose settings were chosen with the whole period in view are not shown.
+            what came next. Every three months its stop rule and its target ratio are chosen from the three years before that day only,
+            then traded for the next three months. Runs whose settings were chosen with the whole period in view are not shown.
           </p>
+          {before && (
+            <p className="mt-2 max-w-3xl rounded border border-amber-900/60 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
+              These results are from before 7 December 2026, when every trade had a fixed 1:3 target ({before}). Since then the
+              target is picked every three months. No run with the picked target has been stored yet, so the numbers below are
+              not those of the rules as they are now.
+            </p>
+          )}
         </div>
       </div>
 

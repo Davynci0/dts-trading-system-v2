@@ -1,6 +1,7 @@
 "use client";
 
 import { lockOf } from "@/lib/analysis/lock";
+import { targetLabel, targetROfRow } from "@/lib/analysis/target";
 import { strategyOf, type Signal } from "@/lib/types";
 
 /** The system's read of the last closed 15-minute candle, as /api/analysis reports it. */
@@ -32,7 +33,12 @@ export interface TrendSummary {
   pullback?: { dir: 1 | -1; level: number; extreme: number; touched: boolean; entry: boolean } | null;
   minRiskAtr: number;
   maxRiskAtr: number;
+  /** the target ratio of a setup entered now: the pick of this quarter (lib/analysis/target.ts) … */
   targetR: number;
+  /** … the day the next pick is due (YYYY-MM-DD), whether it is overdue, and the years of trades a pick is made from */
+  targetNextDue?: string;
+  targetOverdue?: boolean;
+  targetMemoryYears?: number;
   /** the profit lock, in R: at `lockAtR` in favour the stop moves to `lockToR` in profit */
   lockAtR: number;
   lockToR: number;
@@ -139,7 +145,7 @@ export default function TrendTracker({ trend, signals, price, digits = 2 }: { tr
                 <span className="text-[10px] text-neutral-500">since {when(open.created_at)}</span>
               </div>
               <div className="mt-1 font-mono text-neutral-300">
-                Level {open.direction === "long" ? "below" : "above"} {px(open.trail_stop ?? open.stop_loss)} · 1:{trend.targetR} level {px(open.take_profit)}
+                Level {open.direction === "long" ? "below" : "above"} {px(open.trail_stop ?? open.stop_loss)} · {targetLabel(targetROfRow(open) ?? trend.targetR)} level {px(open.take_profit)}
               </div>
               {open.trail_stop != null ? (
                 <div className="mt-0.5 font-mono text-emerald-300">The record&apos;s level moved from {px(open.stop_loss)} — it now ends in profit</div>
@@ -236,7 +242,7 @@ export default function TrendTracker({ trend, signals, price, digits = 2 }: { tr
             <summary className="cursor-pointer text-neutral-400 hover:text-neutral-200">How the rules work</summary>
             <p className="mt-2 text-[11px] leading-relaxed text-neutral-500">
             Read on the 15-minute candle that closed at {clock(trend.readAt * 1000)}. Support/resistance zones are where {trend.srTouches} or more 1-hour swing highs or lows of the last {trend.srDays} days sit together; a candle that has just closed through one is not traded. Nor is a candle {trend.maxCandleAtr} ATR long or longer, or a {up ? "buy with a fresh 1-hour supply" : "sell with a fresh 1-hour demand"} zone less than {trend.sdAheadR}R ahead (a zone is a small base that price left with a strong candle, fresh until price comes back to it). The stop goes just beyond the {up ? "support" : "resistance"} zone behind the entry, or else beyond the {up ? "low" : "high"} of the last two candles
-            {stopSwing != null ? ` (${px(stopSwing)})` : ""}, never closer than {trend.minRiskAtr} ATR or further than {trend.maxRiskAtr} ATR. Take-profit 1:{trend.targetR}; the stop is moved into profit once price has gone the trade&apos;s way — to +{trend.lockToR}R at +{trend.lockAtR}R (the fast stop), or to +{trend.lateLockToR}R at +{trend.lateLockAtR}R (the later stop) while the rules have made money over the last {trend.meterDays} days; each signal says which, and a message comes within a minute of the touch; closed at market after {trend.holdHours} hours. One trade at a time, and no new trade on the same side within {trend.reentryR}R of the last entry for {trend.reentryMinutes} minutes; about three in four close in profit when the stop is moved within minutes.
+            {stopSwing != null ? ` (${px(stopSwing)})` : ""}, never closer than {trend.minRiskAtr} ATR or further than {trend.maxRiskAtr} ATR. Take-profit {targetLabel(trend.targetR)} for a setup entered now: every three months the ratio that made the most over the {trend.targetMemoryYears ?? 3} years before is picked for the next three{trend.targetNextDue ? ` (the next pick ${trend.targetOverdue ? "was" : "is"} due ${trend.targetNextDue})` : ""}, and a trade keeps the ratio it was entered with; the stop is moved into profit once price has gone the trade&apos;s way — to +{trend.lockToR}R at +{trend.lockAtR}R (the fast stop), or to +{trend.lateLockToR}R at +{trend.lateLockAtR}R (the later stop) while the rules have made money over the last {trend.meterDays} days; each signal says which, and a message comes within a minute of the touch; closed at market after {trend.holdHours} hours. One trade at a time, and no new trade on the same side within {trend.reentryR}R of the last entry for {trend.reentryMinutes} minutes; about three in four close in profit when the stop is moved within minutes.
             </p>
           </details>
         </>

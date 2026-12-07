@@ -57,3 +57,6 @@ supabase/.temp/
 
 # the installed app's icons are part of the site
 !public/*.png
+
+# python byte code (scripts/target-pick)
+__pycache__/

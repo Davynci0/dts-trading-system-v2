@@ -9,7 +9,7 @@ import { isLiveSignal } from "@/lib/types";
  * owner's TradeLocker account, the stop is moved there when the "move your
  * stop" moment comes, and the position is closed at the five-hour limit. The
  * system stays what it is — one trade at a time, the stop where the structure
- * puts it, 1:3 — only the hand on the order is replaced.
+ * puts it, the signal's own target — only the hand on the order is replaced.
  *
  * Nothing here runs without ALL of these, set by the owner in the hosting
  * environment (never in the code, never in a chat):

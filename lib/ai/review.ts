@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { GRADE_A_CONFIRMATIONS, GRADE_TEST, setupGrade } from "@/lib/analysis/grade";
+import { GRADE_A_CONFIRMATIONS, GRADE_TEST, gradeRate, setupGrade } from "@/lib/analysis/grade";
+import { targetLabel } from "@/lib/analysis/target";
 import { SITE_URL } from "@/lib/site";
 import { sendFormatted, utcStamp } from "@/lib/telegram";
 
@@ -38,11 +39,14 @@ export interface SetupReview {
 type Env = Record<string, string | undefined>;
 export const reviewAvailable = (env: Env = process.env): boolean => !!env.OPENROUTER_API_KEY && env.AI_REVIEW !== "off";
 
+/** How often a level was reached in the test, by its ratio, from the same numbers the note quotes (lib/analysis/grade.ts). */
+const REACHED = [2, 2.5, 3, 3.5, 4].map((r) => `about ${GRADE_TEST[r].all} in 100 at ${targetLabel(r)}`).join(", ");
+
 export const REVIEW_SYSTEM = `You are the second reader of DTS, a rule-based system that flags potential gold (XAU/USD) setups on the 15-minute chart to its owner. The owner analyses each flag and decides alone; nobody is told to trade. A setup has just been flagged. You are given the note the owner received and the closed candles behind it. Say whether you approve it as a clean setup.
 
 What the rules have already checked, so do not repeat it as a reason: the setup is on the side of the 1-hour market structure and of the daily trend; the candle is a break of structure, a momentum candle, or a pullback to a broken level; it is not into a fresh supply or demand zone less than one risk-distance ahead, not on a candle that just closed through a support or resistance zone, not an oversized candle, and not in an exhausted trend.
 
-How such flags have gone (five years, no stop moved): about half reached one risk-distance in their favour before the first level; about one in six reached the 1:3 level; for about a third the level came first. Nothing in the note told the good ones from the bad reliably, except the number of confirmations, weakly. So your approval has to come from what you see in the candles, not from restating the note.
+How such flags have gone (five years, no stop moved): about half reached one risk-distance in their favour before the first level; for about a third the first level was reached first. The target level (the reference level named in the note, with its ratio) is reached less often the further away it is: ${REACHED}. The ratio changes every three months, so judge the level the note names. Nothing in the note told the good ones from the bad reliably, except the number of confirmations, weakly. So your approval has to come from what you see in the candles, not from restating the note.
 
 The owner's way of reading a chart — judge by it:
 - Market structure decides. Read the swing highs and lows.
@@ -55,8 +59,8 @@ Do not approve when, for example:
 - the market is choppy: structure flipping back and forth, overlapping candles, no clean swings;
 - the first level is not beyond real structure, or a clear swing sits just beyond it where it would be swept;
 - the move is exhausted: a long run with no pullback, and the candle chases it;
-- price has to cross a strong level well before the 1:3 level.
-Approve when the structure is clean on the 1-hour and 15-minute candles, the setup comes out of a pullback, and the way to the 1:3 level is reasonably open. When you are unsure, do not approve.
+- price has to cross a strong level well before the target level.
+Approve when the structure is clean on the 1-hour and 15-minute candles, the setup comes out of a pullback, and the way to the target level is reasonably open. When you are unsure, do not approve.
 
 Judge only from the data given. It ends at the last closed candle. You have no news, no calendar and no other market: do not guess about them.
 
@@ -160,6 +164,8 @@ export interface ReviewedSetup {
   /** how many of the confirmations it met, and of how many */
   confirmed: number;
   of: number;
+  /** the ratio of its target level, as the note shows it */
+  targetR: number;
 }
 
 /** The second message: the AI's answer and the final grade. Pure. `plain` leaves the formatting marks out. */
@@ -179,11 +185,16 @@ export function reviewMessage(s: ReviewedSetup, r: ReviewResult, plain = false):
         : `${b("The AI approves")}, but with ${count} it stays ${b("grade B")}: grade A needs ${GRADE_A_CONFIRMATIONS} or more.`
       : `${b("The AI does not approve.")} ${b(`Grade ${grade}`)}: ${count}${enough ? ", but no approval" : ""}.`;
   const items = (name: string, xs: string[]) => (xs.length ? [b(`${name}:`), ...xs.map((x) => `• ${t(x)}`)] : []);
+  // the rate of the ratio this setup's note shows; for a ratio that was not measured, the +1R figures
+  const rate = gradeRate(s.targetR);
+  const tested = rate
+    ? `about ${rate.enough} in 100 reach a ${targetLabel(s.targetR)} level with ${GRADE_A_CONFIRMATIONS} or more, ${rate.short} with fewer`
+    : `about ${GRADE_TEST[1].enough} in 100 reach a 1:1 level with ${GRADE_A_CONFIRMATIONS} or more, ${GRADE_TEST[1].short} with fewer; a ${targetLabel(s.targetR)} level was not measured`;
   return [
     `🤖 ${b(`AI REVIEW: ${s.pair.replace("_", "/")} — ${s.direction === "long" ? "buy" : "sell"} side`)} (candle closed ${utcStamp(s.closedAt)})`,
     verdict,
     ...(r.review ? [...items("For", r.review.for), ...items("Against", r.review.against), ...(r.review.risk ? [`${b("Main risk:")} ${t(r.review.risk)}`] : [])] : []),
-    i(`The AI's view is an opinion from the candles alone: no news, no other markets. It has no track record yet — its approvals are counted from 7 December 2026. Only the confirmations are tested (about ${GRADE_TEST.enough.target} in 100 reach 1:3 with ${GRADE_A_CONFIRMATIONS} or more, ${GRADE_TEST.short.target} with fewer).`),
+    i(`The AI's view is an opinion from the candles alone: no news, no other markets. It has no track record yet — its approvals are counted from 7 December 2026. Only the confirmations are tested (${tested}).`),
   ].join("\n");
 }
 

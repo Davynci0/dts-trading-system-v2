@@ -17,7 +17,7 @@ import { describeSetup } from "../lib/analysis/describe";
 import { closedCandles, pastRead } from "../lib/analysis/execution";
 import { chartPath, SITE_URL } from "../lib/site";
 import { recordEnd, RECORD_END_WORDS } from "../lib/analysis/record";
-import { confirmedOfRow, GRADE_A_CONFIRMATIONS, GRADE_TEST, gradeOfRow, gradeSentence, setupGrade } from "../lib/analysis/grade";
+import { confirmedOfRow, GRADE_A_CONFIRMATIONS, GRADE_TEST, gradeOfRow, gradeRate, gradeSentence, gradeTested, setupGrade } from "../lib/analysis/grade";
 import { askReview, parseReview, REVIEW_MODEL_DEFAULT, REVIEW_SYSTEM, reviewAvailable, reviewMessage, reviewNote, reviewPrompt, reviewSetup, type ReviewResult } from "../lib/ai/review";
 import type { MeterReading } from "../lib/analysis/meter";
 import { FEED_START } from "../lib/fresh";
@@ -69,8 +69,10 @@ import {
   TREND_STOP_BARS,
   TREND_STOP_BUFFER_ATR,
   TREND_SWING,
-  TREND_TARGET_R,
+  withTarget,
 } from "../lib/analysis/trend";
+import { nextQuarterStart, pickStart, TARGET_DEFAULT_R, TARGET_MEMORY_YEARS, TARGET_OPTIONS, TARGET_PICKS, targetLabel, targetNow, targetRAt, targetROfRow, type TargetPick } from "../lib/analysis/target";
+import { ENGINE_VERSION, PREVIOUS_ENGINE_VERSION } from "../lib/engine/version";
 import { tradeCost } from "../lib/analysis/instruments";
 import { entryTypeOf, runTrendBacktest, trendSetupWindows, TREND_ENTRY_TYPES } from "../lib/backtest/trend";
 import { followTrade, followTradeMinutes, LATE_LOCK, LIVE_LOCK, lockOf, lockSentence, settleSignal } from "../lib/engine/outcomes";
@@ -399,7 +401,10 @@ console.log("\nrules, on the generated market");
     "the fast stop, which a setup carries until the meter is read: the trigger is 0.4R beyond the entry and the moved stop 0.2R beyond it",
     TREND_LOCK_AT_R === 0.4 && TREND_LOCK_TO_R === 0.2 && ok((x, d) => near(x.s.setup!.lockTrigger, x.s.setup!.entry + d * 0.4 * x.s.setup!.risk) && near(x.s.setup!.lockStop, x.s.setup!.entry + d * 0.2 * x.s.setup!.risk))
   );
-  check("the stop is the risk away from the entry and the take-profit three times that", TREND_TARGET_R === 3 && ok((x, d) => near(x.s.setup!.stopLoss, x.s.setup!.entry - d * x.s.setup!.risk) && near(x.s.setup!.takeProfit, x.s.setup!.entry + d * 3 * x.s.setup!.risk)));
+  check(
+    "the stop is the risk away from the entry, and the take-profit that risk times the ratio picked for the quarter the candle closes in",
+    ok((x, d) => near(x.s.setup!.stopLoss, x.s.setup!.entry - d * x.s.setup!.risk) && x.s.setup!.targetR === targetRAt(m15[x.i].time + M15) && near(x.s.setup!.takeProfit, x.s.setup!.entry + d * targetRAt(m15[x.i].time + M15) * x.s.setup!.risk))
+  );
   check(`costs are never more than ${TREND_MAX_COST_SHARE * 100}% of the risk`, TREND_MAX_COST_SHARE === 0.06 && ok((x) => tradeCost("XAU_USD") / x.s.setup!.risk <= 0.06));
   check("the entry is the candle's close and the signal is timed at that close", ok((x) => x.s.setup!.entry === m15[x.i].close && x.s.setup!.time === m15[x.i].time + M15 && x.s.setup!.key === `trend:${m15[x.i].time}`));
   check("nothing is signalled while a condition is unmet", states.every((s) => !(s.blocked && s.setup)) && states.every((s) => !s.setup || s.checks.every((c) => c.met)));
@@ -615,7 +620,7 @@ const trades = runTrendBacktest({ pair: "XAU_USD", m15, h1, daily });
   );
   const won = trades.filter((t) => t.rAchieved > 0).length / trades.length;
   check("more trades close in profit than at a loss", won > 0.5, `${(won * 100).toFixed(0)}%`);
-  check("a take-profit pays 3R less costs", trades.some((t) => t.outcome === "target") && trades.filter((t) => t.outcome === "target").every((t) => near(t.rAchieved, 3 - cost / Math.abs(t.entry - t.stopLoss), 1e-9)));
+  check("a take-profit pays the trade's own target ratio less costs", trades.some((t) => t.outcome === "target") && trades.filter((t) => t.outcome === "target").every((t) => (TARGET_OPTIONS as readonly number[]).includes(t.targetR) && near(t.rAchieved, t.targetR - cost / Math.abs(t.entry - t.stopLoss), 1e-9)));
   const timed = trades.filter((t) => t.outcome === "time");
   check(
     "a trade that reaches neither level is closed at the close of its 20th candle — five hours",
@@ -880,15 +885,32 @@ const MARKS = /[*_`[\]]/;
   // The hash is of the rows built by the code as it stood on production (35d326f) for every seeded setup —
   // on time, and found one candle late — with no meter reading, a later-stop reading and a fast-stop reading in turn.
   const METERS: (MeterReading | null)[] = [null, { trades: 6, sum: 2.3, late: true, days: 14 }, { trades: 5, sum: -1.2, late: false, days: 14 }];
+  // Since 7 December 2026 the target is the ratio picked for the setup's quarter. With the ratio put back to the 1:3
+  // every setup had before, the rows must still be those rows: nothing but the target has changed.
   const rows: unknown[] = [];
+  const rowsNow: { setup: NonNullable<(typeof setups)[number]["s"]["setup"]>; row: ReturnType<typeof setupRow> }[] = [];
   setups.forEach(({ s, i }, k) => {
     const row = (u: NonNullable<typeof s.setup>) => ({ ...setupRow(u, s, m15[i], METERS[k % 3]), why: describeSetup(u, m15[i]).why });
-    rows.push(row(s.setup!));
+    const fixed = withTarget(s.setup!, 3);
+    rows.push(row(fixed));
+    const lateFixed = i + 1 < m15.length ? lateEntry(fixed, [m15[i + 1]]) : null;
+    if (lateFixed) rows.push(row(withTarget(lateFixed, 3)));
+    // and the rows as they are stored now
+    rowsNow.push({ setup: s.setup!, row: setupRow(s.setup!, s, m15[i], METERS[k % 3]) });
     const late = i + 1 < m15.length ? lateEntry(s.setup!, [m15[i + 1]]) : null;
-    if (late) rows.push(row(late));
+    if (late) rowsNow.push({ setup: late, row: setupRow(late, s, m15[i], METERS[k % 3]) });
   });
   const hash = crypto.createHash("sha256").update(JSON.stringify(rows)).digest("hex");
-  check("the stored row of every seeded setup, on time and found late, is exactly what was stored before the note changed", rows.length === 691 && hash === "d28bdd2cc1d3c5461f9e0aa96e7b438106a263df18eec6ddbfc0d83491b5f09e", `${rows.length} rows, ${hash}`);
+  check("the stored row of every seeded setup, on time and found late, is exactly what was stored before the note changed — once its target is put back to the 1:3 it had then", rows.length === 691 && hash === "d28bdd2cc1d3c5461f9e0aa96e7b438106a263df18eec6ddbfc0d83491b5f09e", `${rows.length} rows, ${hash}`);
+  const hashNow = crypto.createHash("sha256").update(JSON.stringify(rowsNow.map((x) => x.row))).digest("hex");
+  check(
+    "the row stored now keeps the setup's own ratio: in r_multiple, in the take-profit and in the words — and the profit lock is still read back from those words",
+    rowsNow.length > 600 &&
+      rowsNow.every(({ setup: u, row }) => row.r_multiple === u.targetR && row.take_profit === u.takeProfit && near(Math.abs(row.take_profit - row.entry), u.targetR * Math.abs(row.entry - row.stop_loss), 1e-9) && row.tp_basis.startsWith(`${u.targetR} × the risk; the stop moves to +`) && [0.4, 1].includes(lockOf(row.tp_basis).at) && targetROfRow(row) === u.targetR) &&
+      new Set(rowsNow.map((x) => x.row.r_multiple)).size >= 2 &&
+      hashNow === "b99aa6ca16821374101f78755ec568aa2c9e3971738e65f6ffc3fead959d63c6",
+    `${rowsNow.length} rows, ratios ${[...new Set(rowsNow.map((x) => x.row.r_multiple))].join(", ")}, ${hashNow}`
+  );
 
   const px = (n: number) => n.toFixed(2);
   const says = (n: SetupNote, text: string) =>
@@ -923,14 +945,14 @@ const MARKS = /[*_`[\]]/;
       setups.every((x) => /idea is wrong/i.test(setupMessage(noteOf(x.i)!, true)) === (x.s.setup!.stopBasis === "swing" || x.s.setup!.stopBasis === "zone")) &&
       structural.length > 0 && structural.every((x) => setupMessage(noteOf(x.i)!, true).includes(`The idea is wrong ${x.s.setup!.direction === "long" ? "below" : "above"} ${px(x.s.setup!.stopLoss)}`))
   );
-  // zones: only what lies between the price and the 1:3 level is "in the way"
+  // zones: only what lies between the price and the target level is "in the way"
   const up = { ...buy, zones: [{ low: buy.close + 1, high: buy.close + 2, touches: 3 }, { low: buy.targetLevel + 5, high: buy.targetLevel + 6, touches: 4 }, { low: buy.close - 9, high: buy.close - 8, touches: 5 }], sdZones: [{ kind: "demand" as const, proximal: buy.close - 3, distal: buy.close - 4 }, { kind: "supply" as const, proximal: buy.close + 3, distal: buy.close + 4 }] };
   const upText = setupMessage(up, true);
   check(
-    "\"in the way\" lists the support/resistance zones between the price and the 1:3 level, with how far; fresh supply and demand are listed with their side",
+    "\"in the way\" lists the support/resistance zones between the price and the setup's own target level, with how far; fresh supply and demand are listed with their side",
     upText.includes(`In the way: resistance zone ${px(buy.close + 1)}–${px(buy.close + 2)} (3 touches), 1.00 above.`) && !upText.includes("4 touches") && !upText.includes("5 touches") &&
-      upText.includes(`Fresh 1-hour supply and demand: supply ${px(buy.close + 3)}–${px(buy.close + 4)} (3.00 above, before the 1:3 level); demand ${px(buy.close - 4)}–${px(buy.close - 3)} (3.00 below).`) &&
-      setupMessage({ ...buy, zones: [], sdZones: [] }, true).includes("In the way: no support/resistance zone before the 1:3 level.") && setupMessage({ ...buy, zones: [], sdZones: [] }, true).includes("Fresh 1-hour supply and demand: none.") &&
+      upText.includes(`Fresh 1-hour supply and demand: supply ${px(buy.close + 3)}–${px(buy.close + 4)} (3.00 above, before the ${targetLabel(buy.targetR)} level); demand ${px(buy.close - 4)}–${px(buy.close - 3)} (3.00 below).`) &&
+      setupMessage({ ...buy, zones: [], sdZones: [] }, true).includes(`In the way: no support/resistance zone before the ${targetLabel(buy.targetR)} level.`) && setupMessage({ ...buy, zones: [], sdZones: [] }, true).includes("Fresh 1-hour supply and demand: none.") &&
       setupMessage({ ...sell, zones: [{ low: sell.close - 2, high: sell.close - 1, touches: 3 }], sdZones: [] }, true).includes(`In the way: support zone ${px(sell.close - 2)}–${px(sell.close - 1)} (3 touches), 1.00 below.`)
   );
   check("the note gives the range position, the 1-hour ADX and the candle's size in ATR", /Also: \d+% of the way up the last 24 hours' range; 1-hour ADX \d+; this candle is \d+\.\d ATR long\./.test(setupMessage(buy, true)) && /% of the way down the last 24 hours' range/.test(setupMessage(sell, true)));
@@ -972,15 +994,34 @@ const MARKS = /[*_`[\]]/;
   {
     check(
       "grade A needs five or more confirmations and the AI's approval; without both it is grade B, and it is undecided only while the AI has not answered",
-      GRADE_A_CONFIRMATIONS === 5 && setupGrade(5, "supports") === "A" && setupGrade(6, "supports") === "A" && setupGrade(4, "supports") === "B" && setupGrade(6, "rejects") === "B" && setupGrade(6, "error") === "B" && setupGrade(6, "skipped") === "B" && setupGrade(6, null) === null && setupGrade(5, undefined) === null && setupGrade(3, null) === "B" && GRADE_TEST.enough.target > GRADE_TEST.short.target && GRADE_TEST.enough.plusOne > GRADE_TEST.short.plusOne
+      GRADE_A_CONFIRMATIONS === 5 && setupGrade(5, "supports") === "A" && setupGrade(6, "supports") === "A" && setupGrade(4, "supports") === "B" && setupGrade(6, "rejects") === "B" && setupGrade(6, "error") === "B" && setupGrade(6, "skipped") === "B" && setupGrade(6, null) === null && setupGrade(5, undefined) === null && setupGrade(3, null) === "B"
     );
-    const graded = setups.map((x) => ({ x, follows: setupMessage(noteOf(x.i)!, true), off: setupMessage(noteOf(x.i, false, "off")!, true), enough: x.s.confirmed >= 5 }));
+    // the test's numbers: one rate for each ratio a pick is made among, so the note can quote the rate of the ratio it shows
+    const rates = TARGET_OPTIONS.map((r) => GRADE_TEST[r]);
+    check(
+      "the five-year test has a rate for every ratio a pick is made among: more with five or more confirmations than with fewer, and fewer the further the level",
+      Object.keys(GRADE_TEST).map(Number).sort((a, b) => a - b).join() === TARGET_OPTIONS.join() &&
+        rates.every((x, k) => x != null && x.enough > x.short && x.all <= x.enough && x.all >= x.short && (k === 0 || (x.enough < rates[k - 1].enough && x.short < rates[k - 1].short && x.all < rates[k - 1].all))) &&
+        gradeRate(3.5)?.enough === 11 && gradeRate(3.5)?.short === 7 && gradeRate(1)?.enough === 53 && gradeRate(1)?.short === 48 && gradeRate(2.5)?.enough === 22 && gradeRate(3)?.enough === 16 && gradeRate(3)?.short === 9 && gradeRate(2.75) === null && gradeRate(5) === null,
+      TARGET_OPTIONS.map((r) => `${targetLabel(r)} ${GRADE_TEST[r]?.enough}/${GRADE_TEST[r]?.short}`).join(", ")
+    );
+    check(
+      "the grade line quotes the rate measured for the ratio it is given — 11 against 7 in 100 at 1:3.5, 29 against 20 at 1:2 — and says so when a ratio was not measured",
+      gradeTested(3.5) === "In the five-year test, setups with 5 or more confirmations reached a 1:3.5 level about 11 times in 100, those with fewer about 7" &&
+        gradeTested(2).includes("reached a 1:2 level about 29 times in 100, those with fewer about 20") && gradeTested(2.5).includes("a 1:2.5 level about 22 times in 100, those with fewer about 14") &&
+        gradeTested(2.75).includes("reached a 1:1 level about 53 times in 100, those with fewer about 48; a 1:2.75 level was not measured") &&
+        TARGET_OPTIONS.every((r) => gradeSentence(6, 6, "follows", r).includes(`a ${targetLabel(r)} level about ${GRADE_TEST[r].enough} times in 100, those with fewer about ${GRADE_TEST[r].short} — a small edge, not a promise.`)) &&
+        // one sentence for each ratio, none shared: the mixed average of every setup at its own ratio (19 against 12) is quoted for none
+        new Set(TARGET_OPTIONS.map((r) => gradeTested(r))).size === TARGET_OPTIONS.length && !TARGET_OPTIONS.some((r) => /about 19 times in 100, those with fewer about 12/.test(gradeTested(r)))
+    );
+    const graded = setups.map((x) => ({ x, r: x.s.setup!.targetR, follows: setupMessage(noteOf(x.i)!, true), off: setupMessage(noteOf(x.i, false, "off")!, true), enough: x.s.confirmed >= 5 }));
     check(
       "the note says what the grade will be and what it depends on, promises nothing, and never calls a setup grade A before the AI has answered",
       graded.some((g) => g.enough) && graded.some((g) => !g.enough) &&
-        graded.every((g) => (g.enough ? g.follows.includes("\nGrade: A if the AI approves, B if it does not — ") && g.off.includes("the AI review is not set up, and grade A needs its approval") : g.follows.includes("\nGrade: B — ") && g.off.includes("\nGrade: B — ") && g.follows.includes("grade A needs 5 or more and the AI's approval")) && g.follows.includes(`about ${GRADE_TEST.enough.target} times in 100`) && g.follows.includes("a small edge, not a promise") && !/Grade A\b/.test(g.follows + g.off)) &&
-        !ORDER_WORDS.test(gradeSentence(6, 6, "follows") + gradeSentence(3, 6, "follows") + gradeSentence(5, 6, "off")) && !MARKS.test(gradeSentence(6, 6, "follows") + gradeSentence(3, 6, "off")),
-      `${graded.filter((g) => g.enough).length} with five or more, ${graded.filter((g) => !g.enough).length} with fewer`
+        graded.every((g) => (g.enough ? g.follows.includes("\nGrade: A if the AI approves, B if it does not — ") && g.off.includes("the AI review is not set up, and grade A needs its approval") : g.follows.includes("\nGrade: B — ") && g.off.includes("\nGrade: B — ") && g.follows.includes("grade A needs 5 or more and the AI's approval")) && g.follows.includes(`reached a ${targetLabel(g.r)} level about ${GRADE_TEST[g.r].enough} times in 100, those with fewer about ${GRADE_TEST[g.r].short}`) && g.follows.includes(`\n${targetLabel(g.r)} reference level: `) && g.follows.includes("a small edge, not a promise") && !/Grade A\b/.test(g.follows + g.off)) &&
+        new Set(graded.map((g) => g.r)).size > 1 &&
+        !ORDER_WORDS.test(gradeSentence(6, 6, "follows", 3.5) + gradeSentence(3, 6, "follows", 2) + gradeSentence(5, 6, "off", 2.5)) && !MARKS.test(gradeSentence(6, 6, "follows", 3.5) + gradeSentence(3, 6, "off", 2.5)),
+      `${graded.filter((g) => g.enough).length} with five or more, ${graded.filter((g) => !g.enough).length} with fewer; ratios ${[...new Set(graded.map((g) => g.r))].sort((a, b) => a - b).map(targetLabel).join(", ")}`
     );
     check(
       "the page reads the grade back from the stored row and the AI's stored answer; a row of a removed system has none",
@@ -993,7 +1034,7 @@ const MARKS = /[*_`[\]]/;
   {
     const row = { direction: "long" as const, stop_loss: 90, take_profit: 130, trail_stop: null as number | null };
     check(
-      "a followed setup's end is read from its row: the 1:3 level, the profit lock, the first level or the clock — a win at the moved stop is not \"reached 1:3\"",
+      "a followed setup's end is read from its row: the target level, the profit lock, the first level or the clock — a win at the moved stop is not \"reached the target\"",
       recordEnd({ ...row, outcome: null, outcome_price: null }) === null &&
         recordEnd({ ...row, outcome: "win", outcome_price: 130 }) === "target" && recordEnd({ ...row, trail_stop: 103, outcome: "win", outcome_price: 130 }) === "target" &&
         recordEnd({ ...row, trail_stop: 103, outcome: "win", outcome_price: 103 }) === "lock" && recordEnd({ ...row, trail_stop: 103, outcome: "loss", outcome_price: 99 }) === "lock" &&
@@ -1012,7 +1053,7 @@ const MARKS = /[*_`[\]]/;
     check("…and every closed backtest trade is read back the way it ended", stored.length > 100 && stored.every((x) => x.end === want[x.t.outcome as keyof typeof want]), `${stored.filter((x) => x.end !== want[x.t.outcome as keyof typeof want]).length} differ of ${stored.length}`);
     check(
       "the page no longer speaks of a trade alarm or of signals to place: the feed shows the split, the phone button says setup notices",
-      sourceOf("components/SignalFeed.tsx").includes("reached 1:3 ·") && !/ won ·|Signal feed/.test(sourceOf("components/SignalFeed.tsx")) && sourceOf("components/AlarmCenter.tsx").includes("Turn setup notices on") && !/Turn the trade alarm on|● Alarm on/.test(sourceOf("components/AlarmCenter.tsx")) && !/Gold Signals|gold signals|trade signals/.test(sourceOf("app/layout.tsx") + sourceOf("app/manifest.ts"))
+      sourceOf("components/SignalFeed.tsx").includes("reached the target ·") && !/ won ·|Signal feed/.test(sourceOf("components/SignalFeed.tsx")) && sourceOf("components/AlarmCenter.tsx").includes("Turn setup notices on") && !/Turn the trade alarm on|● Alarm on/.test(sourceOf("components/AlarmCenter.tsx")) && !/Gold Signals|gold signals|trade signals/.test(sourceOf("app/layout.tsx") + sourceOf("app/manifest.ts"))
     );
   }
 
@@ -1026,6 +1067,216 @@ const MARKS = /[*_`[\]]/;
   check(
     "the open app rings only for an alarm of the old kind, never for a setup notice or from the feed, and the Test button sends a sample setup notice",
     sourceOf("components/AlarmCenter.tsx").includes('m?.type === "dts-alarm" && m.data?.kind === "trade"') && !sourceOf("components/AlarmCenter.tsx").includes("/api/signals") && (sourceOf("components/AlarmCenter.tsx").match(/\bring\(/g) ?? []).length === 1 && /SAMPLE_NOTICE: AlarmPayload = \{ kind: "setup"/.test(sourceOf("app/api/push/test/route.ts"))
+  );
+}
+
+// ───────────── the target: the best ratio, picked from the past (7 December 2026) ─────────────
+console.log("\nthe target, picked each quarter");
+{
+  const at = (y: number, m: number, d = 1) => Date.UTC(y, m - 1, d) / 1000;
+  const WEEK = 7 * DAY;
+  // the list itself
+  check(
+    "the picks are calendar-quarter starts in order, each one of the ratios a pick is made among",
+    TARGET_PICKS.length >= 21 &&
+      TARGET_PICKS.every((p, k) => /^\d{4}-(01|04|07|10)-01$/.test(p.from) && (k === 0 || p.from > TARGET_PICKS[k - 1].from) && (TARGET_OPTIONS as readonly number[]).includes(p.r)) &&
+      TARGET_OPTIONS.join() === "1,1.5,2,2.5,3,3.5,4" && TARGET_MEMORY_YEARS === 3 && TARGET_DEFAULT_R === 3
+  );
+  check(
+    "the picks to 7 December 2026 are the tested ones — a later pick is added at the end and changes none of them",
+    TARGET_PICKS.slice(0, 21).map((p) => `${p.from}:${p.r}`).join(" ") ===
+      "2021-10-01:4 2022-01-01:4 2022-04-01:4 2022-07-01:4 2022-10-01:4 2023-01-01:4 2023-04-01:2 2023-07-01:2.5 2023-10-01:2 2024-01-01:2 2024-04-01:2 2024-07-01:2 2024-10-01:2.5 2025-01-01:2.5 2025-04-01:2.5 2025-07-01:2.5 2025-10-01:2.5 2026-01-01:2.5 2026-04-01:2.5 2026-07-01:3.5 2026-10-01:3.5"
+  );
+  // a pick made after 7 December 2026 says when it went live, inside its own quarter; the tested ones count from 00:00 UTC
+  check(
+    "the tested picks count from 00:00 UTC of their quarter; every later pick carries the UTC time it went live, inside its own quarter",
+    TARGET_PICKS.slice(0, 21).every((p) => p.liveFrom === undefined && pickStart(p) === Date.parse(`${p.from}T00:00:00Z`) / 1000) &&
+      TARGET_PICKS.slice(21).every((p) => {
+        const quarter = Date.parse(`${p.from}T00:00:00Z`) / 1000;
+        return p.liveFrom != null && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?Z$/.test(p.liveFrom) && Number.isFinite(Date.parse(p.liveFrom)) && pickStart(p) === Date.parse(p.liveFrom) / 1000 && pickStart(p) >= quarter && pickStart(p) < nextQuarterStart(quarter);
+      }) &&
+      TARGET_PICKS.every((p, k) => k === 0 || pickStart(p) > pickStart(TARGET_PICKS[k - 1])),
+    TARGET_PICKS.slice(21).map((p) => `${p.from}: ${p.liveFrom ?? "no liveFrom"}`).join(", ")
+  );
+  {
+    // a pick that went live at 09:30 UTC on its quarter's first day: the setups entered before that keep the pick before, everywhere
+    const Q = at(2027, 1);
+    const live = Q + 9.5 * 3600;
+    const later: TargetPick[] = [...TARGET_PICKS.slice(0, 21), { from: "2027-01-01", r: 2, liveFrom: "2027-01-01T09:30:00Z" }];
+    const gap = targetNow(Q + 3600, later);
+    const after = targetNow(live, later);
+    check(
+      "a pick with a live time counts from that time, not from 00:00: a setup entered in between keeps the last pick, in the backtest as it did live",
+      pickStart(later[21]) === live && targetRAt(Q - 1, later) === 3.5 && targetRAt(Q, later) === 3.5 && targetRAt(live - 900, later) === 3.5 && targetRAt(live - 1, later) === 3.5 && targetRAt(live, later) === 2 && targetRAt(live + 900, later) === 2 && targetRAt(at(2027, 3, 31), later) === 2 &&
+        // without it the same pick counts from 00:00, as the tested ones do; a live time before the quarter never moves a pick earlier; an unreadable one is ignored
+        targetRAt(Q, [...later.slice(0, 21), { from: "2027-01-01", r: 2 }]) === 2 && pickStart({ from: "2027-01-01", r: 2, liveFrom: "2026-12-30T09:30:00Z" }) === Q && pickStart({ from: "2027-01-01", r: 2, liveFrom: "soon" }) === Q &&
+        // the tested picks are not moved by any of this
+        TARGET_PICKS.slice(0, 21).every((p) => targetRAt(pickStart(p), later) === p.r && targetRAt(pickStart(p), later) === targetRAt(pickStart(p))) &&
+        // the page: until the pick is live the last one is in force and the new one is overdue; then the new one, since that day
+        gap.r === 3.5 && gap.since === "2026-10-01" && gap.nextDue === "2027-01-01" && gap.overdue && after.r === 2 && after.since === "2027-01-01" && after.nextDue === "2027-04-01" && !after.overdue &&
+        targetNow(at(2026, 12, 7), later).nextDue === "2027-01-01" && !targetNow(at(2026, 12, 7), later).overdue
+    );
+  }
+  // the ratio at a moment
+  const B = at(2026, 7); // 1 July 2026 00:00 UTC: 1:2.5 until then, 1:3.5 from then
+  const first = at(2021, 10);
+  const lastPick = TARGET_PICKS[TARGET_PICKS.length - 1];
+  const lastStart = Date.parse(`${lastPick.from}T00:00:00Z`) / 1000;
+  check(
+    "a ratio counts from 00:00 UTC of its quarter's first day: the old one a second before, the new one at the boundary and after it",
+    targetRAt(B - 1) === 2.5 && targetRAt(B) === 3.5 && targetRAt(B + 1) === 3.5 && targetRAt(at(2023, 4) - 1) === 4 && targetRAt(at(2023, 4)) === 2 && targetRAt(at(2024, 10) - 900) === 2 && targetRAt(at(2024, 10)) === 2.5
+  );
+  check("before the first pick the target is the 1:3 the system had", targetRAt(first - 1) === 3 && targetRAt(0) === 3 && targetRAt(first) === 4);
+  check("the last pick stays in force until a newer one is added, however long that takes", targetRAt(lastStart) === lastPick.r && targetRAt(nextQuarterStart(lastStart) + 1) === lastPick.r && targetRAt(lastStart + 10 * 365 * DAY) === lastPick.r);
+  check("on 7 December 2026 the target is 1:3.5", targetRAt(at(2026, 12, 7)) === 3.5 && targetRAt(at(2026, 10)) === 3.5 && targetRAt(at(2026, 12, 31) + DAY - 1) === 3.5);
+  const mid = targetNow(at(2024, 11, 15));
+  const early = targetNow(first - DAY);
+  const current = targetNow(lastStart + DAY);
+  const overdue = targetNow(nextQuarterStart(lastStart) + DAY);
+  check(
+    "the page is told the pick in force, since when, and when the next one is due — and that it is overdue once that day has passed with no new pick",
+    mid.r === 2.5 && mid.since === "2024-10-01" && mid.nextDue === "2025-01-01" && !mid.overdue &&
+      early.r === 3 && early.since === null && early.nextDue === "2021-10-01" && !early.overdue &&
+      current.r === lastPick.r && current.since === lastPick.from && current.nextDue === new Date(nextQuarterStart(lastStart) * 1000).toISOString().slice(0, 10) && !current.overdue &&
+      overdue.r === lastPick.r && overdue.since === lastPick.from && overdue.nextDue === current.nextDue && overdue.overdue &&
+      nextQuarterStart(at(2026, 12, 7)) === at(2027, 1) && nextQuarterStart(at(2026, 10)) === at(2027, 1) && nextQuarterStart(at(2026, 10) - 1) === at(2026, 10) && nextQuarterStart(at(2027, 2, 14)) === at(2027, 4)
+  );
+  check(
+    "a ratio is written as it is — 1:2.5 is not rounded to 1:3 — and a stored setup's ratio is read from its row",
+    targetLabel(3) === "1:3" && targetLabel(2.5) === "1:2.5" && targetLabel(3.5) === "1:3.5" && targetLabel(4) === "1:4" && targetLabel(1) === "1:1" &&
+      targetROfRow({ r_multiple: 2.5, entry: 100, stop_loss: 90, take_profit: 130 }) === 2.5 && targetROfRow({ r_multiple: null, entry: 100, stop_loss: 90, take_profit: 135 }) === 3.5 && targetROfRow({ entry: 100, stop_loss: 110, take_profit: 80 }) === 2 && targetROfRow({ r_multiple: null, entry: 100, stop_loss: 100, take_profit: 0 }) === null
+  );
+
+  // every setup: the ratio of the quarter its candle closes in, on the setup itself
+  const turn = at(2024, 10); // inside the generated market: 1:2 before, 1:2.5 from then
+  const ratioOk = (u: { direction: "long" | "short"; entry: number; risk: number; takeProfit: number; targetR: number }, entryTime: number) => u.targetR === targetRAt(entryTime) && near(u.takeProfit, u.entry + (u.direction === "long" ? 1 : -1) * targetRAt(entryTime) * u.risk);
+  check(
+    "a setup's take-profit is its entry plus or minus the risk times the ratio of the quarter its candle closes in, and the setup carries that ratio",
+    setups.every((x) => ratioOk(x.s.setup!, m15[x.i].time + M15)) &&
+      setups.some((x) => m15[x.i].time + M15 < turn) && setups.filter((x) => m15[x.i].time + M15 < turn).every((x) => x.s.setup!.targetR === 2) &&
+      setups.some((x) => m15[x.i].time + M15 >= turn) && setups.filter((x) => m15[x.i].time + M15 >= turn).every((x) => x.s.setup!.targetR === 2.5),
+    `${setups.filter((x) => x.s.setup!.targetR === 2).length} setups at 1:2, ${setups.filter((x) => x.s.setup!.targetR === 2.5).length} at 1:2.5`
+  );
+  check(
+    "the backtest's fill at the next open changes the entry and the risk, not the ratio: the same quarter, the same ratio",
+    setups.filter((x) => x.i + 1 < m15.length).filter((_, k) => k % 7 === 0).every((x) => {
+      const filled = trendStateAt(series, x.i, "XAU_USD", m15[x.i + 1].open).setup;
+      return !filled || (filled.time === m15[x.i].time + M15 && ratioOk(filled, m15[x.i].time + M15));
+    })
+  );
+  // the same candles moved by whole weeks, so that one setup's candle closes on either side of a quarter's turn:
+  // nothing in the read depends on the date but the ratio
+  {
+    const x = setups[setups.length - 1];
+    const end = m15[x.i].time + M15;
+    const moved = (by: number) => {
+      const move = (cs: Candle[]) => cs.map((c) => ({ ...c, time: c.time + by }));
+      return trendStateAt(buildTrendSeries({ m15: move(m15.slice(0, x.i + 1)), h1: move(h1.filter((c) => c.time + H1 <= end)), daily: move(daily.filter((c) => c.time + DAY <= end)) }), x.i).setup;
+    };
+    const k = Math.ceil((B - end) / WEEK);
+    const before = moved((k - 1) * WEEK);
+    const after = moved(k * WEEK);
+    const old = moved(-Math.ceil((end - first + 1) / WEEK) * WEEK);
+    const here = x.s.setup!;
+    const same = (u: typeof before) => !!u && u.direction === here.direction && u.trigger === here.trigger && near(u.entry, here.entry) && near(u.stopLoss, here.stopLoss) && near(u.risk, here.risk) && near(u.lockTrigger, here.lockTrigger);
+    check(
+      "the same candles a week apart, across a quarter's turn: the same setup, entry, stop and risk — only the target follows the new quarter's ratio",
+      same(before) && same(after) && same(old) && before!.time < B && after!.time >= B && after!.time - before!.time === WEEK &&
+        before!.targetR === 2.5 && after!.targetR === 3.5 && old!.time < first && old!.targetR === 3 &&
+        [before!, after!, old!].every((u) => near(u.takeProfit, u.entry + (u.direction === "long" ? 1 : -1) * u.targetR * u.risk)),
+      `${before?.targetR} then ${after?.targetR}; before the first pick ${old?.targetR}`
+    );
+  }
+  // found late: entered at the latest close, so the ratio in force then
+  {
+    const lates = setups.filter((x) => x.i + 1 < m15.length).map((x) => ({ x, late: lateEntry(x.s.setup!, [m15[x.i + 1]]) })).filter((v) => v.late != null);
+    const long = setups.find((v) => v.s.setup!.direction === "long")!.s.setup!;
+    const signal = { ...withTarget({ ...long, entry: 100, stopLoss: 80, risk: 20 }, 2.5), time: B - M15 };
+    const closingAt = (t: number): Candle => ({ time: t - M15, open: 100, high: 106, low: 98, close: 105, volume: 1 });
+    const sameQuarter = lateEntry({ ...signal, time: B - 2 * M15 }, [closingAt(B - M15)]);
+    const nextQuarter = lateEntry(signal, [closingAt(B)]);
+    check(
+      "a setup found late has the ratio in force at the close it is entered on — the new quarter's when the quarter has turned since its candle closed",
+      lates.length > 100 && lates.every(({ x, late }) => ratioOk(late!, m15[x.i + 1].time + M15)) &&
+        signal.takeProfit === 150 && !!sameQuarter && sameQuarter.targetR === 2.5 && near(sameQuarter.takeProfit, 105 + 2.5 * 25) && !!nextQuarter && nextQuarter.targetR === 3.5 && near(nextQuarter.takeProfit, 105 + 3.5 * 25) && nextQuarter.stopLoss === 80,
+      `${lates.length} late entries`
+    );
+    check("no late entry once the signal's own target has been reached — 1:2.5 here, where 1:3 would not have been", lateEntry(signal, [{ ...closingAt(B - M15), high: 151, close: 149 }]) == null && lateEntry(withTarget(signal, 3), [{ ...closingAt(B - M15), high: 151, close: 149 }]) != null);
+  }
+
+  // the backtest
+  const signalClose = (t: { entryTime: number }) => m15[m15.findIndex((c) => c.time === t.entryTime) - 1].time + M15;
+  check(
+    "every backtest trade has the ratio of the quarter its signal candle closed in, and its take-profit is that many times its risk away",
+    trades.every((t) => t.targetR === targetRAt(signalClose(t)) && near(t.risk, Math.abs(t.entry - t.stopLoss)) && near(Math.abs(t.takeProfit - t.entry), t.targetR * t.risk) && t.lockTo === TREND_LOCK_TO_R && (t.outcome === "open" || t.exitCandle + M15 === t.exitTime)) &&
+      trades.some((t) => t.targetR === 2) && trades.some((t) => t.targetR === 2.5),
+    `${trades.filter((t) => t.targetR === 2).length} trades at 1:2, ${trades.filter((t) => t.targetR === 2.5).length} at 1:2.5`
+  );
+  {
+    // a turn placed inside a trade's life: the ratio is 1:4 for every trade entered from then on
+    const held = trades.find((t, k) => k > trades.length / 2 && t.bars >= 4 && k + 5 < trades.length)!;
+    const turnAt = held.entryTime + M15;
+    const turned = runTrendBacktest({ pair: "XAU_USD", m15, h1, daily, target: (t) => (t < turnAt ? targetRAt(t) : 4) });
+    const n = trades.indexOf(held);
+    check(
+      "a trade entered before a quarter turns keeps its target to the end; the trades entered after it have the new ratio",
+      held.exitTime > turnAt && JSON.stringify(turned.slice(0, n + 1)) === JSON.stringify(trades.slice(0, n + 1)) && turned[n].targetR !== 4 &&
+        turned.length > n + 5 && turned.slice(n + 1).every((t) => t.entryTime >= turnAt && t.targetR === 4 && near(Math.abs(t.takeProfit - t.entry), 4 * t.risk)),
+      `${turned.length - n - 1} trades after the turn`
+    );
+    const one = runTrendBacktest({ pair: "XAU_USD", m15, h1, daily, target: () => 1 });
+    const cost = tradeCost("XAU_USD");
+    check(
+      "a test of one ratio (`target`) gives every trade that ratio, and the same entries and stops as the picks give",
+      one.length > 100 && one.every((t) => t.targetR === 1 && near(Math.abs(t.takeProfit - t.entry), t.risk)) && one.filter((t) => t.outcome === "target").length > trades.filter((t) => t.outcome === "target").length &&
+        one.filter((t) => t.outcome === "target").every((t) => near(t.rAchieved, 1 - cost / t.risk, 1e-9)) && one[0].entryTime === trades[0].entryTime && one[0].entry === trades[0].entry && one[0].stopLoss === trades[0].stopLoss
+    );
+    // the candidates the picker reads: every setup, whether or not a trade was open
+    const candidates = runTrendBacktest({ pair: "XAU_USD", m15, h1, daily, noBlock: true });
+    const windows = trendSetupWindows({ pair: "XAU_USD", m15, h1, daily });
+    const byEntry = new Map(candidates.map((c) => [c.entryTime, c]));
+    check(
+      "the candidate list holds every setup once, each followed on its own — and every trade of the system is one of them, with the same result",
+      candidates.length === windows.length && candidates.every((c, k) => c.entryTime === windows[k].entry) && candidates.length > trades.length && byEntry.size === candidates.length &&
+        trades.every((t) => JSON.stringify(byEntry.get(t.entryTime)) === JSON.stringify(t)),
+      `${candidates.length} candidates, ${trades.length} trades`
+    );
+  }
+
+  // the words and the plumbing
+  const notes = setups.map((x) => ({ u: x.s.setup!, n: noteOf(x.i)! })).concat(setups.map((x) => ({ u: lateEntry(x.s.setup!, m15.slice(x.i + 1, x.i + 2)), n: noteOf(x.i, true) })).filter((v): v is { u: NonNullable<typeof v.u>; n: SetupNote } => v.u != null && v.n != null));
+  check(
+    "a note names the setup's own ratio — \"1:2.5 reference level\" for a 1:2.5 setup — and its level is that many times the distance away",
+    notes.length > setups.length && notes.every(({ u, n }) => n.targetR === u.targetR && n.targetLevel === u.takeProfit && setupMessage(n, true).includes(`\n${targetLabel(u.targetR)} reference level: ${u.takeProfit.toFixed(2)} (`) && (u.targetR === 3 || !setupMessage(n, true).includes("1:3 "))) &&
+      notes.some(({ u }) => u.targetR === 2) && notes.some(({ u }) => u.targetR === 2.5)
+  );
+  check(
+    "no text promises 1:3 any more: the feed says \"reached the target\", the grade names the setup's own ratio and no other, the AI's brief gives the rate of each ratio, and the page reads a setup's ratio from its row",
+    RECORD_END_WORDS.target === "reached the target level" && !/1:3/.test(gradeSentence(6, 6, "follows", 2.5) + gradeSentence(3, 6, "off", 2)) && (gradeSentence(6, 6, "follows", 3.5).match(/1:\d(\.\d)?/g) ?? []).join() === "1:3.5" && REVIEW_SYSTEM.includes("target level") &&
+      [2, 2.5, 3, 3.5, 4].every((r) => REVIEW_SYSTEM.includes(`about ${GRADE_TEST[r].all} in 100 at ${targetLabel(r)}`)) && !REVIEW_SYSTEM.includes("one in five") && REVIEW_SYSTEM.includes("judge the level the note names") &&
+      !/1:3/.test(sourceOf("components/SignalFeed.tsx") + sourceOf("components/TrendTracker.tsx") + sourceOf("lib/analysis/record.ts") + sourceOf("lib/telegram.ts")) &&
+      sourceOf("components/SignalFeed.tsx").includes("targetROfRow(s)") && sourceOf("components/TrendTracker.tsx").includes("targetROfRow(open) ?? trend.targetR") && sourceOf("app/api/analysis/route.ts").includes("targetR: target.r")
+  );
+  check(
+    "nothing reads a fixed target: the constant is gone, the scanner stores and says the setup's own ratio, and the meter's shadow trades can be given a test's ratio",
+    mentioning(/\bTREND_TARGET_R\b/).length === 0 && (sourceOf("lib/engine/scanner.ts").match(/setup\.targetR/g) ?? []).length === 4 && sourceOf("lib/analysis/meter.ts").includes("target: opts.target") && sourceOf("lib/engine/meter.ts").includes("shadowLedger({ pair, m5, h1, daily: closed(data.daily, 86_400), from: from / 1000, minutes })"),
+    mentioning(/\bTREND_TARGET_R\b/).join()
+  );
+  const script = sourceOf("scripts/backtest.ts");
+  check(
+    "the backtest script takes --target, --dump and --mem-from, gives the ratio to every run of the rules, and refuses to store a run of one fixed ratio",
+    script.includes('flag("target")') && script.includes('flag("dump")') && script.includes('flag("mem-from")') && (script.match(/target: targetOf/g) ?? []).length === 5 && (script.match(/runTrendBacktest\(|shadowLedger\(/g) ?? []).length === 5 &&
+      script.includes('if (SAVE && (COARSE || FIXED || TARGET_FIXED != null)) throw new Error') && (script.match(/\.insert\(/g) ?? []).length === 2 && script.indexOf(".insert(") > script.indexOf("async function save(") && script.lastIndexOf(".insert(") < script.indexOf("async function main(")
+  );
+  const picker = readFileSync(`${ROOT}scripts/target-pick/pick.py`, "utf8"); // Python: not among the sources read above
+  check(
+    "the picker leaves a trade out that is still open at the quarter's start — also one the bid/ask data end on — and answers only for quarters whose whole memory the dumps hold",
+    picker.includes('if ran_out and y.how == "time": y.how = "open"; y.tx = float("inf")') && picker.includes("x.tx <= q)") && picker.includes("x.te < q < x.tx]") && picker.includes("left out, still open at the quarter's start") &&
+      picker.includes("def memory_gap(q, back):") && picker.includes("real_picks = {q: best for q, best, _, _, _ in rows if memory_gap(q, back)[0]}") && picker.includes("compared = [(q, r) for q, r in dumped if q in real_picks]") && picker.includes("liveFrom")
+  );
+  check(
+    "the rules are structure-scalp-v13; the Backtests page shows the stored v12 runs, marked as from before the change, until a v13 run is stored",
+    ENGINE_VERSION === "structure-scalp-v13" && PREVIOUS_ENGINE_VERSION === "structure-scalp-v12" && sourceOf("app/api/backtests/latest/route.ts").includes("current.length ? current : liveRunsOf(PREVIOUS_ENGINE_VERSION)") && sourceOf("app/backtests/page.tsx").includes("These results are from before 7 December 2026")
   );
 }
 
@@ -1105,7 +1356,7 @@ void (async () => {
         parseReview('{"approve": "yes"}') === null && parseReview("I approve.") === null && parseReview("") === null && parseReview('{"approve": true, "for": ["a","b","c","d"]}')?.for.length === 3 && parseReview('{"approve": true, "for": "x", "risk": 5}')?.for.length === 0
     );
     const res = (verdict: ReviewResult["verdict"], error?: string): ReviewResult => ({ verdict, review: verdict === "error" ? null : parseReview(verdict === "supports" ? yes : yes.replace("true", "false"))!, error });
-    const who = (x: typeof at) => ({ pair: "XAU_USD", direction: "long" as const, closedAt: m15[x.i].time + M15, confirmed: x.s.confirmed, of: 6 });
+    const who = (x: typeof at) => ({ pair: "XAU_USD", direction: "long" as const, closedAt: m15[x.i].time + M15, confirmed: x.s.confirmed, of: 6, targetR: 3.5 });
     const five = { ...who(at), confirmed: 5 };
     const msg = (s: ReturnType<typeof who>, r: ReviewResult) => reviewMessage(s, r, true);
     check(
@@ -1116,6 +1367,12 @@ void (async () => {
         [res("supports"), res("rejects"), res("error", "x")].every((r) => { const t = msg(five, r); return t.includes("AI REVIEW: XAU/USD — buy side") && t.includes("It has no track record yet") && t.includes("an opinion from the candles alone") && !MARKS.test(t) && t.length < 4096 && MARKS.test(reviewMessage(five, r)); }) &&
         msg(five, res("supports")).includes("• Clean higher lows on the 1-hour chart.") && msg(five, res("supports")).includes("Main risk: A rejection at 3781.00.") && !/Grade A/.test(msg(five, res("rejects")) + msg(five, res("error", "x")) + msg({ ...five, confirmed: 4 }, res("supports"))) &&
         reviewMessage(five, { verdict: "supports", review: { approve: true, for: ["a_b *c* [d]"], against: [], risk: "" } }).includes("a\\_b \\*c\\* \\[d]")
+    );
+    check(
+      "the second message quotes the test for the ratio of the setup it is about — 11 against 7 in 100 at 1:3.5, 29 against 20 at 1:2 — and the scanner hands it the note's ratio",
+      [res("supports"), res("rejects"), res("error", "x")].every((r) => msg(five, r).includes("Only the confirmations are tested (about 11 in 100 reach a 1:3.5 level with 5 or more, 7 with fewer).") && msg({ ...five, targetR: 2 }, r).includes("(about 29 in 100 reach a 1:2 level with 5 or more, 20 with fewer).") && !msg({ ...five, targetR: 2 }, r).includes("1:3")) &&
+        msg({ ...five, targetR: 2.75 }, res("supports")).includes("(about 53 in 100 reach a 1:1 level with 5 or more, 48 with fewer; a 1:2.75 level was not measured).") &&
+        sourceOf("lib/engine/scanner.ts").includes("of: c.note.confirmations.length, targetR: c.note.targetR }") && sourceOf("lib/telegram.ts").includes('gradeSentence(met, n.confirmations.length, n.ai ?? "off", n.targetR)')
     );
     check("the AI review is off without its key, and can be switched off", !reviewAvailable({}) && reviewAvailable({ OPENROUTER_API_KEY: "k" }) && !reviewAvailable({ OPENROUTER_API_KEY: "k", AI_REVIEW: "off" }) && noteOf(few.i, false, "off")!.ai === "off" && noteOf(at.i)!.ai === "follows");
 

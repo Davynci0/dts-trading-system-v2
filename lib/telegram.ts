@@ -120,6 +120,7 @@ export async function sendStopMoved(opts: { pair: string; direction: "long" | "s
 
 // ───────────── the setup note (since 7 December 2026) ─────────────
 import { gradeSentence } from "@/lib/analysis/grade";
+import { targetLabel } from "@/lib/analysis/target";
 
 /** What the note is built from: the read of the candle, as the scanner already has it. */
 export interface SetupNote {
@@ -132,7 +133,7 @@ export interface SetupNote {
   /** the close of the candle the setup was read on, and when it closed (epoch seconds) */
   close: number;
   closedAt: number;
-  /** the two reference prices of the silent record: beyond `wrongLevel` it ends at a loss, at `targetLevel` it has made `targetR` times the distance */
+  /** the two reference prices of the silent record: beyond `wrongLevel` it ends at a loss, at `targetLevel` it has made `targetR` times the distance (the ratio picked for the setup's quarter: lib/analysis/target.ts) */
   wrongLevel: number;
   targetLevel: number;
   targetR: number;
@@ -210,7 +211,7 @@ export function setupMessage(n: SetupNote, plain = false): string {
     b(`Confirmations: ${met} of ${n.confirmations.length} met`),
     ...n.confirmations.map((c) => `${c.met ? "✓" : "✗"} ${t(c.label)}`),
     // grade A = enough confirmations and the AI's approval (lib/analysis/grade.ts); the AI answers after this note
-    `${b("Grade:")} ${gradeSentence(met, n.confirmations.length, n.ai ?? "off")}`,
+    `${b("Grade:")} ${gradeSentence(met, n.confirmations.length, n.ai ?? "off", n.targetR)}`,
   ];
 
   // a level set at the system's minimum or maximum distance is not where the structure says the idea fails
@@ -218,9 +219,9 @@ export function setupMessage(n: SetupNote, plain = false): string {
   const wrong = clamped
     ? `${b(`Reference level ${beyond}:`)} ${code(px(n.wrongLevel))} (${away(n.wrongLevel)} away). This is the system's ${n.stopBasis === "nearest" ? `minimum distance (${n.minRiskAtr} ATR)` : `maximum distance (${n.maxRiskAtr} ATR)`}, not a structure level: ${t(n.swingName)} is ${n.stopBasis === "nearest" ? "closer" : "further"} than that.`
     : `${b(`The idea is wrong ${beyond}`)} ${code(px(n.wrongLevel))} (${away(n.wrongLevel)} away): ${t(n.stopWhy)}.`;
-  const target = `${b(`1:${n.targetR} reference level:`)} ${code(px(n.targetLevel))} (${away(n.targetLevel)} away${n.late ? ", measured from the price now" : ""}).`;
+  const target = `${b(`${targetLabel(n.targetR)} reference level:`)} ${code(px(n.targetLevel))} (${away(n.targetLevel)} away${n.late ? ", measured from the price now" : ""}).`;
 
-  // support/resistance between the price and the 1:3 level, nearest first
+  // support/resistance between the price and the target level, nearest first
   const lo = Math.min(from, n.targetLevel);
   const hi = Math.max(from, n.targetLevel);
   const inWay = n.zones
@@ -228,7 +229,7 @@ export function setupMessage(n: SetupNote, plain = false): string {
     .map((z) => ({ z, gap: up ? z.low - from : from - z.high }))
     .sort((x, y) => x.gap - y.gap)
     .map(({ z, gap }) => `${up ? "resistance" : "support"} zone ${px(z.low)}–${px(z.high)} (${z.touches} touches), ${gap > 0 ? `${px(gap)} ${ahead}` : "price is inside it"}`);
-  const way = `${b("In the way:")} ${inWay.length ? inWay.join("; ") : `no support/resistance zone before the 1:${n.targetR} level`}.`;
+  const way = `${b("In the way:")} ${inWay.length ? inWay.join("; ") : `no support/resistance zone before the ${targetLabel(n.targetR)} level`}.`;
 
   // the fresh 1-hour supply and demand zones: the kind ahead of the price first
   const sd = n.sdZones
@@ -236,7 +237,7 @@ export function setupMessage(n: SetupNote, plain = false): string {
       const zl = Math.min(z.proximal, z.distal);
       const zh = Math.max(z.proximal, z.distal);
       const where = zl > from ? `${px(zl - from)} above` : zh < from ? `${px(from - zh)} below` : "price is inside it";
-      const before = (up ? zl > from && zl < n.targetLevel : zh < from && zh > n.targetLevel) ? `, before the 1:${n.targetR} level` : "";
+      const before = (up ? zl > from && zl < n.targetLevel : zh < from && zh > n.targetLevel) ? `, before the ${targetLabel(n.targetR)} level` : "";
       return { first: z.kind === (up ? "supply" : "demand") ? 0 : 1, text: `${z.kind} ${px(zl)}–${px(zh)} (${where}${before})` };
     })
     .sort((x, y) => x.first - y.first)

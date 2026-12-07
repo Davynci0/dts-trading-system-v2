@@ -4,6 +4,7 @@ import {
   buildTrendSeries,
   reentryBlock,
   trendStateAt,
+  withTarget,
   TREND_LOCK_AT_R,
   TREND_LOCK_DELAY_SECONDS,
   TREND_LOCK_TO_R,
@@ -25,6 +26,10 @@ import type { MinuteWindow } from "@/lib/backtest/minutes";
  * the candles that follow, then the time limit. One trade at a time
  * (TREND_MAX_OPEN) and no duplicate entry of the last one (reentryBlock).
  *
+ * Each trade has the target the live rules give it: the ratio picked for the
+ * quarter its signal candle closes in (lib/analysis/target.ts), so a trade
+ * open when a quarter turns keeps its own. `target` replaces that for a test.
+ *
  * With `minutes` — the 1-minute candles of a trade's life — the trade is
  * followed minute by minute instead (followTradeMinutes): the same order of
  * tests, but the stop is moved TREND_LOCK_DELAY_SECONDS after price first
@@ -40,6 +45,10 @@ export interface TrendTrade {
   entry: number;
   stopLoss: number;
   takeProfit: number;
+  /** the target in R the trade was entered with */
+  targetR: number;
+  /** the stop distance (1R), in price */
+  risk: number;
   exitPrice: number;
   /** result in R after costs */
   rAchieved: number;
@@ -50,8 +59,12 @@ export interface TrendTrade {
   trigger: TrendTrigger;
   /** how many of the six trend confirmations it had */
   confirmed: number;
-  /** the profit lock the trade had: the R at which its stop is moved (0.4 the fast stop, 1 the later one) */
+  /** the profit lock the trade had: the R at which its stop is moved (0.4 the fast stop, 1 the later one) … */
   lockAt: number;
+  /** … and the R it is moved to */
+  lockTo: number;
+  /** the open of the 15-minute candle the trade closed in (epoch seconds); for a trade still open, of the last candle */
+  exitCandle: number;
 }
 
 /** The entries, as the results are grouped. */
@@ -75,6 +88,17 @@ export function runTrendBacktest(opts: {
   lockDelaySeconds?: number;
   /** the profit lock of the trade entered at this time; the fast stop when not given (see lib/analysis/meter.ts) */
   lock?: (entryTime: number) => ProfitLock;
+  /**
+   * The target in R of the trade entered at this time — the close of its signal candle, as targetRAt is asked.
+   * The picks of lib/analysis/target.ts when not given, as live; a test of one ratio passes its own.
+   */
+  target?: (entryTime: number) => number;
+  /**
+   * Every setup becomes a "trade", whether or not one is open and whether or not it repeats the last one: the
+   * list of candidates for a sequencer outside (scripts/target-pick re-costs each at real bid/ask and applies
+   * the two rules itself, because a different exit frees or blocks the setups after it). Never the result of the system.
+   */
+  noBlock?: boolean;
 }): TrendTrade[] {
   const { pair, m15, from = 0, costMultiplier = 1, lockDelaySeconds = TREND_LOCK_DELAY_SECONDS } = opts;
   const s = buildTrendSeries(opts);
@@ -88,16 +112,18 @@ export function runTrendBacktest(opts: {
   let last: LastEntry | null = null;
 
   for (let i = TREND_MIN_CANDLES; i < s.n - 1; i++) {
-    if (m15[i + 1].time < from || i < busyUntil) continue;
+    if (m15[i + 1].time < from || (!opts.noBlock && i < busyUntil)) continue;
     // cheap gate before the full read
     if (s.dailyTrend[i] === 0 || s.dailyTrend[i] !== s.h1Trend[i]) continue;
-    const setup = trendStateAt(s, i, pair, m15[i + 1].open).setup;
-    if (!setup) continue;
+    const read = trendStateAt(s, i, pair, m15[i + 1].open).setup;
+    if (!read) continue;
+    // the setup carries the target of its quarter; a test of another ratio re-works the take-profit from the same entry and risk
+    const setup = opts.target ? withTarget(read, opts.target(read.time)) : read;
     const dir = setup.direction === "long" ? 1 : -1;
     // a trade that closed on or before the signal candle has been settled by the time the signal is read
     open = open.filter((t) => t.exitIndex > i);
-    if (open.length >= TREND_MAX_OPEN || open.some((t) => t.dir !== dir)) continue;
-    if (reentryBlock(last, { direction: setup.direction, time: m15[i + 1].time, entry: setup.entry })) continue;
+    if (!opts.noBlock && (open.length >= TREND_MAX_OPEN || open.some((t) => t.dir !== dir))) continue;
+    if (!opts.noBlock && reentryBlock(last, { direction: setup.direction, time: m15[i + 1].time, entry: setup.entry })) continue;
 
     const e = i + 1;
     const lock = opts.lock?.(m15[e].time) ?? { at: TREND_LOCK_AT_R, to: TREND_LOCK_TO_R };
@@ -158,6 +184,8 @@ export function runTrendBacktest(opts: {
       entry: setup.entry,
       stopLoss: setup.stopLoss,
       takeProfit: setup.takeProfit,
+      targetR: setup.targetR,
+      risk: setup.risk,
       exitPrice,
       bars: k - e + 1,
       rAchieved: (dir * (exitPrice - setup.entry) - cost) / setup.risk,
@@ -165,6 +193,8 @@ export function runTrendBacktest(opts: {
       trigger: setup.trigger,
       confirmed: setup.confirmed,
       lockAt: lock.at,
+      lockTo: lock.to,
+      exitCandle: m15[k].time,
     });
     open.push({ exitIndex: outcome === "open" ? Infinity : k, dir });
     last = { direction: setup.direction, time: m15[e].time, entry: setup.entry, risk: setup.risk };

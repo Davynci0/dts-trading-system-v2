@@ -8,7 +8,8 @@ import { FAST_LOCK, LATE_LOCK, type ProfitLock } from "@/lib/analysis/lock";
  *
  * The rules are run, with the fast stop, on three 15-minute charts of the same
  * market — the usual one and the ones that start 5 and 10 minutes after the
- * quarter hour — whether or not a signal was sent: the "shadow" trades. A new
+ * quarter hour — whether or not a signal was sent: the "shadow" trades (each
+ * with the target of its quarter, as a real trade has: lib/analysis/target.ts). A new
  * trade gets the later stop (to +0.3R once +1R is reached) while the shadow
  * trades that closed in the last TREND_METER_DAYS days made money in total,
  * and the fast stop (to +0.2R once +0.4R) otherwise or when fewer than
@@ -59,11 +60,13 @@ export function shadowLedger(opts: {
   from?: number;
   charts?: Partial<Record<number, Candle[]>>;
   minutes?: (entryTime: number) => Candle[] | undefined;
+  /** the target in R of a shadow trade, for a test of one ratio; the picks of lib/analysis/target.ts when not given, as live */
+  target?: (entryTime: number) => number;
 }): ShadowTrade[] {
   const out: ShadowTrade[] = [];
   for (const offset of TREND_METER_OFFSETS) {
     const m15 = opts.charts?.[offset] ?? chartFromFive(opts.m5, offset);
-    for (const t of runTrendBacktest({ pair: opts.pair, m15, h1: opts.h1, daily: opts.daily, from: opts.from, minutes: opts.minutes })) {
+    for (const t of runTrendBacktest({ pair: opts.pair, m15, h1: opts.h1, daily: opts.daily, from: opts.from, minutes: opts.minutes, target: opts.target })) {
       if (t.outcome !== "open") out.push({ chart: offset, exitTime: t.exitTime, r: t.rAchieved });
     }
   }

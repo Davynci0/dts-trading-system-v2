@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { isLiveSignal, type Signal } from "@/lib/types";
 import { RECORD_END_WORDS, recordEnd, type RecordEnd } from "@/lib/analysis/record";
 import { gradeOfRow } from "@/lib/analysis/grade";
+import { targetLabel, targetROfRow } from "@/lib/analysis/target";
 
 const fmtTime = (iso: string) =>
   new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
@@ -69,7 +70,7 @@ export default function SignalFeed() {
         <h2 className="text-sm font-semibold text-neutral-100">Potential setups</h2>
         {stats && (
           <span className="text-right text-[10px] text-neutral-400">
-            {stats.closed} followed as if taken: {stats.ends.target} reached 1:3 · {stats.ends.lock} profit lock · {stats.ends.level} hit the level · {stats.ends.time} ran out of time · {signedR(stats.total)}
+            {stats.closed} followed as if taken: {stats.ends.target} reached the target · {stats.ends.lock} profit lock · {stats.ends.level} hit the level · {stats.ends.time} ran out of time · {signedR(stats.total)}
           </span>
         )}
       </div>
@@ -81,6 +82,8 @@ export default function SignalFeed() {
           const hasLevels = s.stop_loss > 0;
           const risk = Math.abs(s.entry - s.stop_loss);
           const end = recordEnd(s);
+          // the ratio this setup was entered with — not every setup has the same one
+          const ratio = targetROfRow(s);
           // "pending" only while the AI can still be answering; after that a setup without an answer is grade B
           const read = live ? gradeOfRow(s.confirmations, s.vision_verdict) : null;
           const grade = read === "pending" && readAt - Date.parse(s.created_at) > 3 * 60_000 ? "B" : read;
@@ -103,7 +106,7 @@ export default function SignalFeed() {
               {hasLevels && live && (
                 <div className="mt-1 font-mono text-neutral-400">
                   From {px(s.entry)} · level {px(s.stop_loss)} ({px(risk)} away)
-                  {s.take_profit > 0 ? ` · 1:${s.r_multiple != null ? s.r_multiple.toFixed(0) : "3"} level ${px(s.take_profit)}` : ""}
+                  {s.take_profit > 0 ? ` · ${ratio != null ? targetLabel(ratio) : "target"} level ${px(s.take_profit)}` : ""}
                 </div>
               )}
               {/* a setup's stored target text is the silent record's own rule (other code reads it), so only where the level comes from is shown */}

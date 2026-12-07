@@ -17,7 +17,6 @@ import {
   TREND_MIN_CANDLES,
   TREND_MIN_H1_CANDLES,
   TREND_MIN_RISK_ATR,
-  TREND_TARGET_R,
   lateEntry,
   reentryBlock,
   type LastEntry,
@@ -182,8 +181,10 @@ interface Candidate {
  * follows it (re-worked from the latest close when it was found late), `state`
  * the read of its candle, `candle` that candle, and `meter` the reading that
  * decides which profit lock the record is followed with (null = it could not
- * be read: the fast stop). Pure, and unchanged by the move to setup notes — a
- * check in scripts/verify-trend.ts holds it to what was stored before.
+ * be read: the fast stop). The target is the setup's own: the ratio picked for
+ * the quarter it is entered in (lib/analysis/target.ts). Pure, and unchanged by
+ * the move to setup notes — a check in scripts/verify-trend.ts holds it to what
+ * was stored before, the target apart.
  */
 export function setupRow(setup: TrendSetup, state: Pick<TrendState, "checks">, candle: { high: number; low: number }, meter: MeterReading | null): { entry: number; stop_loss: number; take_profit: number; r_multiple: number; sl_basis: string; tp_basis: string; confidence: number; confirmations: Record<string, boolean> } {
   const lock = meter?.late ? LATE_LOCK : LIVE_LOCK;
@@ -198,9 +199,9 @@ export function setupRow(setup: TrendSetup, state: Pick<TrendState, "checks">, c
     entry: setup.entry,
     stop_loss: setup.stopLoss,
     take_profit: setup.takeProfit,
-    r_multiple: TREND_TARGET_R,
+    r_multiple: setup.targetR,
     sl_basis: describeSetup(setup, candle).stopWhy,
-    tp_basis: `${TREND_TARGET_R} × the risk; ${lockSentence(lock)} (${lockTrigger.toFixed(2)}) — ${meterNote.replace(/\.$/, "")}; closed at market after ${holdHours} hours if neither is hit`,
+    tp_basis: `${setup.targetR} × the risk; ${lockSentence(lock)} (${lockTrigger.toFixed(2)}) — ${meterNote.replace(/\.$/, "")}; closed at market after ${holdHours} hours if neither is hit`,
     confidence: state.checks.filter((x) => x.met).length,
     confirmations: { ...Object.fromEntries(state.checks.map((x) => [x.label, x.met])), [`Entry: ${setup.trigger}`]: true },
   };
@@ -223,7 +224,7 @@ export function setupNoteOf(pair: string, signal: TrendSetup, setup: TrendSetup,
     closedAt: signal.time,
     wrongLevel: setup.stopLoss,
     targetLevel: setup.takeProfit,
-    targetR: TREND_TARGET_R,
+    targetR: setup.targetR,
     stopBasis: setup.stopBasis,
     stopWhy: words.stopWhy,
     swingName: words.swingName,
@@ -381,7 +382,7 @@ export async function runScan(opts: {
         confirmed: state.confirmed,
         note,
         row: setupRow(setup, state, c, meter),
-        describe: `${late ? "recovered late: " : ""}${up ? "buy" : "sell"} at ${setup.entry.toFixed(2)}, stop ${setup.stopLoss.toFixed(2)}, target ${setup.takeProfit.toFixed(2)} (${TREND_TARGET_R}R) — ${setup.trigger}`,
+        describe: `${late ? "recovered late: " : ""}${up ? "buy" : "sell"} at ${setup.entry.toFixed(2)}, stop ${setup.stopLoss.toFixed(2)}, target ${setup.takeProfit.toFixed(2)} (${setup.targetR}R) — ${setup.trigger}`,
         // the note: a potential setup with the read behind it — nothing to place, nothing to do afterwards
         announce: () => sendSetupAlert(note),
       });
@@ -428,7 +429,7 @@ export async function runScan(opts: {
           if (aiOn && stored?.id) {
             const id = stored.id as string;
             const work = async () => {
-              await reviewSetup(supabase!, id, { pair, direction: c.signal.direction, closedAt: c.signal.time, confirmed: c.confirmed, of: c.note.confirmations.length }, setupMessage({ ...c.note, chartUrl: undefined }, true), data, { send: sendTelegrams }).catch(() => undefined);
+              await reviewSetup(supabase!, id, { pair, direction: c.signal.direction, closedAt: c.signal.time, confirmed: c.confirmed, of: c.note.confirmations.length, targetR: c.note.targetR }, setupMessage({ ...c.note, chartUrl: undefined }, true), data, { send: sendTelegrams }).catch(() => undefined);
             };
             if (opts.defer) opts.defer(work);
             else await work();

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { ENGINE_VERSION } from "@/lib/engine/version";
+import { ENGINE_VERSION, PREVIOUS_ENGINE_VERSION } from "@/lib/engine/version";
 
 /**
  * GET /api/backtests/latest[?run=<id>] — one stored run with all its scope
@@ -8,10 +8,14 @@ import { ENGINE_VERSION } from "@/lib/engine/version";
  * the page can switch between them. Only LIVE BACKTESTS of the rules that are
  * live now are listed (every choice made from the years before it only): runs of earlier systems, and their longer test windows, stay in
  * the database but are not shown.
+ *
+ * While no run of the rules as they are now has been stored, the runs of the
+ * rules just before them are listed instead, with `before` naming that
+ * version, so the page can say that the numbers are from before the change.
  */
 export async function GET(req: NextRequest) {
   const supabase = createAdminClient();
-  if (!supabase) return NextResponse.json({ configured: false, run: null, results: [], runs: [] });
+  if (!supabase) return NextResponse.json({ configured: false, run: null, results: [], runs: [], before: null });
 
   const { data: stored } = await supabase
     .from("backtest_runs")
@@ -19,16 +23,20 @@ export async function GET(req: NextRequest) {
     .order("created_at", { ascending: false })
     .limit(60);
   // only live backtests are shown: a run whose settings were chosen with the whole period in view says more than the system could have known
-  const runs = (stored ?? []).filter((r) => { const c = r.config as { engine?: string; liveBacktest?: boolean } | null; return c?.engine === ENGINE_VERSION && c.liveBacktest === true; }).slice(0, 20);
+  const liveRunsOf = (engine: string) => (stored ?? []).filter((r) => { const c = r.config as { engine?: string; liveBacktest?: boolean } | null; return c?.engine === engine && c.liveBacktest === true; }).slice(0, 20);
+  const current = liveRunsOf(ENGINE_VERSION);
+  const runs = current.length ? current : liveRunsOf(PREVIOUS_ENGINE_VERSION);
+  /** the version the runs listed are of, when it is not the rules that are live now */
+  const before = current.length || !runs.length ? null : PREVIOUS_ENGINE_VERSION;
 
   const wanted = req.nextUrl.searchParams.get("run");
   const run = (wanted && runs.find((r) => r.id === wanted)) || runs[0] || null;
-  if (!run) return NextResponse.json({ configured: true, run: null, results: [], runs: [] });
+  if (!run) return NextResponse.json({ configured: true, run: null, results: [], runs: [], before: null });
 
   const { data: results } = await supabase
     .from("backtest_results")
     .select("scope, metrics")
     .eq("run_id", run.id);
 
-  return NextResponse.json({ configured: true, run, results: results ?? [], runs });
+  return NextResponse.json({ configured: true, run, results: results ?? [], runs, before });
 }

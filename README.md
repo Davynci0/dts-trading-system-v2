@@ -9,8 +9,10 @@
 > silently, as if taken, so its result can be counted.
 
 Signal-only gold (XAU/USD) trading system: a **market-structure scalp on the 15-minute chart**
-("the trend scalp"). One trade at a time, a **1:3** target with a **profit lock**, every trade
-closed within **five hours**, with **support and resistance zones** deciding where not to enter
+("the trend scalp"). One trade at a time, a target that is **the best ratio, picked from the past**
+(every three months, among 1:1 to 1:4; **1:3.5 until 1 January 2027** — it was a fixed 1:3 until
+7 December 2026, see [the target](#the-target-the-best-ratio-picked-from-the-past-7-december-2026))
+with a **profit lock**, every trade closed within **five hours**, with **support and resistance zones** deciding where not to enter
 and where the stop goes, **supply and demand zones** it will not trade into, no duplicate
 entries, and at least **one of six trend confirmations** before any trade. Each trade has one of
 two profit locks, and its signal says which: the **fast stop** (to +0.2R once the trade is 0.4R
@@ -21,7 +23,11 @@ profit**, a win is worth about as much as a loss (0.9R each), at about **one and
 a trading day** over the last year. As a live backtest (the meter's length re-chosen every three
 months from the three years before): 723 trades in five years, 69% won, +217.8R (+26,989 pips),
 worst drawdown 5.9R, longest losing run four
-([why](#the-meter-which-stop-a-trade-gets-30-november-2026), [backtest](#backtesting)).
+([why](#the-meter-which-stop-a-trade-gets-30-november-2026), [backtest](#backtesting)). Those
+numbers are of the fixed 1:3 target, at a flat cost, to 29 November 2026. With the picked target, at
+real bid/ask cost, to 7 December 2026: 736 trades in five years, 67% won, +139.0R — less than the
+fixed 1:3 made on the same test (+145.9R); the picked target is the owner's choice
+([the table](#the-target-the-best-ratio-picked-from-the-past-7-december-2026)).
 
 The scanner reads the chart every 15 minutes; when a candle completes an entry, the trade —
 entry, stop loss and take profit — is sent to Telegram. While a trade is open, a one-minute
@@ -43,7 +49,7 @@ Supabase (auth + persistence) · Telegram Bot API (alerts).
 **What is sent.** When a 15-minute candle completes a setup, one note goes to Telegram and one calm
 notice to the phone. The note says "POTENTIAL SETUP … a flag for your own analysis, not a trade",
 then: what happened, the candle's close and time, the trend, the six confirmations by name (met or
-not), the level where the idea is wrong, a 1:3 reference level, support/resistance zones in the way,
+not), the level where the idea is wrong, a reference level at the quarter's target ratio (1:3.5 now), support/resistance zones in the way,
 fresh 1-hour supply and demand, range position, 1-hour ADX, the candle's size, what was **not**
 checked (news, the dollar, other markets), and a link to the chart as it stood. It gives no position
 size and nothing to do afterwards. When the first level was set at the system's minimum or maximum
@@ -57,26 +63,33 @@ in their files, unused, so that going back one deployment works.
 
 **The silent record.** Each flagged setup is still stored and followed for five hours exactly as the
 backtest follows a trade, profit lock included, and its result goes in the feed "as if taken". The
-feed shows how each one ended — reached 1:3 / closed at the profit lock / hit the first level / ran
+feed shows how each one ended — reached the target / closed at the profit lock / hit the first level / ran
 out of time — instead of one "won" number, because a setup that only reached the profit lock counts
 as won in its row.
 
 **How good the setups are** (`scripts/setup-quality.ts`, then `python3 scripts/setup-quality.py`;
-as if live, to 4 December 2026, the usual 15-minute chart, flat costs in the record):
+as if live, to 7 December 2026, the usual 15-minute chart, flat costs in the record). Counted again
+on 7 December with each setup's own target — the ratio picked for its quarter, 1:2 to 1:4 over these
+years — so "reached the target" is not one ratio throughout:
 
-| window | setups | a trading day | reached 1:3 | profit lock | first level | out of time | counted won | record |
+| window | setups | a trading day | reached the target | profit lock | first level | out of time | counted won | record |
 |---|---|---|---|---|---|---|---|---|
-| 5 years | 729 | 0.56 | 10% | 44% | 26% | 20% | 69% | +218.2R |
-| 1 year | 348 | 1.33 | 12% | 43% | 28% | 17% | 69% | +114.2R |
-| 3 months | 86 | 1.32 | 12% | 45% | 24% | 19% | 70% | +34.3R |
-| 2 weeks | 14 | 1.40 | 2 of 14 | 4 | 5 | 3 | 9 of 14 | +4.7R |
-| 1 week | 8 | 1.60 | 1 of 8 | 2 | 4 | 1 | 4 of 8 | −0.3R |
+| 5 years | 733 | 0.56 | 12% | 44% | 27% | 18% | 68% | +186.4R |
+| 1 year | 349 | 1.34 | 12% | 45% | 28% | 16% | 68% | +91.2R |
+| 3 months | 86 | 1.32 | 7% | 49% | 26% | 19% | 69% | +27.3R |
+| 2 weeks | 14 | 1.40 | 2 of 14 | 4 | 5 | 3 | 9 of 14 | +5.7R |
+| 1 week | 6 | 1.20 | 1 of 6 | 1 | 3 | 1 | 3 of 6 | +1.0R |
+
+(With the fixed 1:3, to 4 December 2026, the same count was 729 setups, 69% counted won and +218.2R
+over five years, 348 setups and +114.2R over one year. The record here is at a flat cost of $0.35 a
+trade; at real bid/ask the five years are +139.0R with the picked target and +145.9R with 1:3 —
+[the target](#the-target-the-best-ratio-picked-from-the-past-7-december-2026).)
 
 With no stop moved at all (the bare path, which is what matters to someone who decides for
-themselves): over five years 54% of setups reached +1R before the first level, 15% reached the 1:3
-level, and for 34% the level came first; the longest run of "level first" setups in a row was 7. On
-the two charts that start 5 and 10 minutes later the same rules do worse: 50% reached +1R first, 12 to
-13% reached 1:3, 38% level first, and the record is +81.3R and +82.8R, not +218.2R.
+themselves): over five years 54% of setups reached +1R before the first level, 18% reached their
+target level, and for 34% the level came first; the longest run of "level first" setups in a row was
+7. On the two charts that start 5 and 10 minutes later the same rules do worse: 50% reached +1R first,
+15 to 16% reached the target, 38% level first, and the record is +78.3R and +79.4R, not +186.4R.
 
 **The grade: A = five or more confirmations and the AI's approval; everything else B**
 (`lib/analysis/grade.ts`, `lib/ai/review.ts`; the owner's word, 7 December 2026). Every setup is still
@@ -87,18 +100,41 @@ asked whether anything the note says — confirmations, where the level comes fr
 range position, ADX, candle size, which entry, the hours, the side — tells the setups that work from
 the ones that fail. In both, the reading (or a points score of readings) was chosen every three months
 from the three years before, on all three charts, and grade A did not beat grade B (−12, −3 and −7
-points in the first test, +5, −5 and −7 in the second), which agrees with the studies of 2 December 2026
-(45 readings, three learned models). The number of confirmations, looked at on its own at the owner's
-suggestion, was the one reading that leaned the right way on every chart. Five years, all three charts
-together, no stop moved:
+points in the first test, +5, −5 and −7 in the second, with the fixed 1:3 to 4 December 2026; run again
+on 7 December with the picked targets: 0, +5 and −1, then +1, 0 and −4 — still no grade), which agrees
+with the studies of 2 December 2026 (45 readings, three learned models). The number of confirmations,
+looked at on its own at the owner's suggestion, was the one reading that leaned the right way on every
+chart. Five years to 7 December 2026, all three charts together, no stop moved, each setup's own
+target level:
 
-| confirmations | setups | reached +1R before the level | reached 1:3 | the level came first |
+| confirmations | setups | reached +1R before the level | reached the target | the level came first |
 |---|---|---|---|---|
-| 5 or 6 | 1,405 | 54% | 16% | 34% |
-| fewer | 782 | 48% | 9% | 41% |
+| 5 or 6 | 1,427 | 53% | 19% | 35% |
+| fewer | 782 | 48% | 12% | 41% |
 
-(All six alone: 55% / 17% / 34% on 765 setups.) It is a small edge and it was the third look at the
-same data, so the note says what the test found and promises nothing.
+(All six alone: 55% / 22% / 34% on 780 setups. With the fixed 1:3, to 4 December: 54% / 16% / 34% on
+1,405 setups against 48% / 9% / 41%.)
+
+**"Reached the target" in that table is an average over different ratios** — mostly 1:2 and 1:2.5,
+which are reached far more often than the 1:3.5 in force now — so it is not what a note may quote
+beside a 1:3.5 level. The same setups, each measured at every ratio a pick is made among (the last
+table of `scripts/setup-quality.py`):
+
+| level | 5 or 6 confirmations | fewer | all setups |
+|---|---|---|---|
+| 1:1 (+1R) | 53% | 48% | 51% |
+| 1:1.5 | 41% | 31% | 37% |
+| 1:2 | 29% | 20% | 26% |
+| 1:2.5 | 22% | 14% | 19% |
+| 1:3 | 16% | 9% | 13% |
+| **1:3.5 (now)** | **11%** | **7%** | **10%** |
+| 1:4 | 8% | 5% | 7% |
+
+The note and the AI's message quote the row of the ratio they show (`GRADE_TEST` in
+`lib/analysis/grade.ts`): this quarter "reached a 1:3.5 level about 11 times in 100, those with fewer
+about 7". Only the 451 setups that really had a 1:3.5 target (July to December 2026): 9.6% of 291
+with five or six confirmations, 5.0% of 160 with fewer. It is a small edge and it was the third look
+at the same data, so the note says what the test found and promises nothing.
 
 *The AI half is not tested, and cannot be on past candles* — the model may know what happened. After a
 setup's note has gone out, the note and the closed candles behind it (20 daily, 72 one-hour, 64
@@ -186,7 +222,7 @@ Conditions 3 to 6 and 9 come from the losing trades, 8 from the support and resi
 | --- | --- |
 | Entry | at market, at the close of the 15-minute candle |
 | Stop loss | just beyond the support (buy) or resistance (sell) zone behind the entry, plus 0.2 ATR, when there is one and that puts the stop between 0.75 and 2 ATR away. Otherwise just beyond the high of the last two candles for a sell (their low for a buy) — the small pullback the trade is leaving behind — plus 0.2 ATR, never closer than 0.75 ATR or further than 2 ATR. The distance is 1R. A pullback entry's stop goes 0.2 ATR beyond the pullback's own low (buy) or high (sell), never closer than 0.75 ATR; a pullback whose stop would be more than 2 ATR away is not traded |
-| Take profit | 3 × the risk (1:3) |
+| Take profit | the risk × the ratio picked for the quarter the trade is entered in: the one of 1, 1.5, 2, 2.5, 3, 3.5 and 4 that made the most over the three years before that quarter. **1:3.5 until 1 January 2027.** A trade open when a quarter turns keeps its own. It was 3 × the risk for every trade until 7 December 2026 ([the target](#the-target-the-best-ratio-picked-from-the-past-7-december-2026)) |
 | Profit lock | each trade has one of two, named in its signal. **Fast stop:** once price has gone 0.4R the trade's way the stop is moved to 0.2R in profit. **Later stop:** to 0.3R in profit once price has gone 1R. The later stop is given while the rules — run with the fast stop on three 15-minute charts of gold (starting on the quarter hour, 5 and 10 minutes after it) — made money over the last 14 days, with at least four trades closed; the fast stop otherwise. A one-minute check sends the Telegram message as soon as price touches the trigger, and the stop is moved by hand straight away |
 | Time limit | closed at market at the close of the 20th candle — five hours |
 | Positions | **one trade at a time**; no new signal until it has closed |
@@ -250,7 +286,9 @@ badly in both the older and the newer half of the trades:
 - **A nearer target wins more often and earns less.** With a target of two-thirds of the risk
   63% of trades win, but five years make about +60R to +75R, against more than +200R for the
   1:3 target with the same filters.
-- **The profit lock does both jobs better.** The target stays at 1:3; once a trade is 0.4R up
+- **The profit lock does both jobs better.** The target stays at 1:3 (it did until 7 December
+  2026, when [the picked target](#the-target-the-best-ratio-picked-from-the-past-7-december-2026)
+  replaced it); once a trade is 0.4R up
   its stop moves to 0.2R in profit. Trades that used to come all the way back now close with a
   small gain: 64% close in profit, the win rate is 60% or more in every one of the five years,
   and it stays at 62% with costs doubled.
@@ -559,6 +597,77 @@ randomly chosen weeks makes about +197R, so about half of the gain is the later 
 half the meter. For the quarter from December 2026 the past picks 14 days
 (`TREND_METER_DAYS`); the choice is made again every three months.
 
+### The target: the best ratio, picked from the past (7 December 2026)
+
+Until 7 December 2026 every trade had the same target: three times its risk (1:3). The owner asked
+what another ratio would have made, and then chose to let the past pick it.
+
+**The rule.** At the start of every calendar quarter (00:00 UTC on 1 January, 1 April, 1 July and
+1 October) the target ratio is the one of 1, 1.5, 2, 2.5, 3, 3.5 and 4 that made the most R in total
+over the three years before that day, at real bid/ask cost, counting only trades that had closed by
+then. That ratio is used for every setup entered in the quarter. A trade open when the quarter turns
+keeps the target it was entered with. Nothing else changes: the entries, the stop, the profit lock,
+the meter and the five-hour limit are what they were.
+
+**Tested as if live**, at real bid/ask cost (OANDA's 1-minute bid and ask candles: a buy fills at the
+ask and is stopped by the bid, a stop pays one more spread of slippage), windows ending 7 December
+2026. Each row is the whole system at that target — the meter's shadow trades and the quarterly choice
+of the stop rule included. Trades, share won, total:
+
+| target | 5 years | 1 year | 3 months | 2 weeks | 1 week |
+| --- | --- | --- | --- | --- | --- |
+| 1:1 | 824 · 65% · +87.1R | 400 · 66% · +48.7R | 102 · 62% · +9.1R | 18 · 56% · −0.4R | 7 · 43% · −2.1R |
+| 1:1.5 | 794 · 65% · +97.8R | 386 · 66% · +55.6R | 97 · 64% · +15.6R | 15 · 60% · +1.3R | 7 · 43% · −2.3R |
+| 1:2 | 759 · 67% · +127.4R | 366 · 68% · +66.8R | 89 · 66% · +20.8R | 15 · 60% · +3.3R | 7 · 43% · −1.8R |
+| 1:2.5 | 741 · 66% · +137.5R | 356 · 66% · +61.9R | 89 · 67% · +24.6R | 15 · 60% · +2.2R | 7 · 43% · −1.3R |
+| 1:3, fixed (before) | 731 · 67% · +145.9R | 350 · 67% · +81.1R | 87 · 69% · +29.7R | 15 · 60% · +3.2R | 7 · 43% · −0.8R |
+| 1:3.5 | 727 · 67% · +142.0R | 351 · 67% · +79.0R | 84 · 67% · +22.0R | 14 · 64% · +5.3R | 6 · 50% · +0.8R |
+| 1:4 | 713 · 66% · +130.3R | 341 · 65% · +69.3R | 82 · 65% · +16.1R | 14 · 64% · +2.5R | 6 · 50% · −2.5R |
+| **Best, picked from the past (now)** | **736 · 67% · +139.0R** | **352 · 67% · +66.4R** | **86 · 69% · +23.5R** | **14 · 64% · +5.3R** | **6 · 50% · +0.8R** |
+
+**The picked target made less than the fixed 1:3 it replaces**: 6.9R less over five years and 14.7R
+less over one year, and less over three months. It did better only over the last two weeks and the
+last week, a handful of trades. The fixed 1:3 made the most of every fixed ratio on five years, one
+year and three months, and the picker never once picked 1:3. Going by these numbers 1:3 was the
+better target; the picked one is the owner's choice. Over the
+five years the worst drawdown was 11.9R (12.0R with 1:3) and the longest losing run 6 (4); it won 61%
+or more in every 12-month block, as every fixed ratio did.
+
+These are real-cost numbers, lower than the flat-cost tables elsewhere in this file (which charge
+$0.35 a trade): at the flat cost the same five years are +186.4R with the picked target and +216.6R
+with 1:3.
+
+**The picks.** 1:4 for the six quarters from October 2021 to March 2023, 1:2 from April 2023, 1:2.5
+from July 2023, 1:2 for the four quarters from October 2023, 1:2.5 for the seven from October 2024,
+and **1:3.5 since July 2026**. The bid/ask data start in July 2019, so the first four picks had 2.2 to
+2.9 years behind them instead of three; and in the memory of the first seven every ratio had lost
+(mostly the wide spreads of 2020), so the six 1:4 picks and the first 1:2 were the least bad, not
+proven. Before the first pick the target is 1:3.
+
+**Now: 1:3.5, for every setup entered until 1 January 2027.** The panel on the dashboard and the note
+of each setup name the ratio; the feed says "reached the target", and each stored setup keeps the
+ratio it was entered with.
+
+**How the next pick is made.** On the first day of the quarter: extend the bid/ask data, run the
+engine once at each of the seven ratios, run the picker, and add its line to the list in
+`lib/analysis/target.ts`. The commands, and what "memory" and "tie" mean exactly, are in
+[`scripts/target-pick/README.md`](scripts/target-pick/README.md). The pick is made by hand; until a
+new one is added the last one stays in force, and the dashboard's rules text says when the next is
+due.
+
+A pick needs the trades closed by 00:00 UTC of the quarter's first day, so it cannot be live at that
+moment: it is worked out and deployed some hours later, and the setups flagged in between keep the
+last pick. So that a later backtest gives those setups the ratio the scanner gave them, each new
+pick carries the time it counts from (`liveFrom`), and the scanner, the backtest and the meter all
+switch at that time. The 21 tested picks have none and count from 00:00 UTC, as tested. A trade
+still open at the quarter's start is left out of the pick whichever day the pick is made, and the
+picker names it.
+
+**What is stored.** The Backtests page's stored results are from before this change (the fixed 1:3),
+and say so; they stay until the owner approves storing a run of the rules as they are now. The
+five-year figures for the grade (`lib/analysis/grade.ts`) were counted again, one rate for each
+ratio a pick is made among, and the note quotes the rate of the ratio it shows.
+
 ## Four ways gold is usually traded, tested
 
 On 25 November 2026 the four methods gold traders most often describe were each looked up, built
@@ -859,7 +968,10 @@ used for it. Results are given on **five years, one year, three months, two week
   instead of five](#one-confirmation-instead-of-five-27-november-2026) and [the stop moved within
   minutes](#the-stop-moved-within-minutes-27-november-2026). The same day the owner chose a third:
   [the stop moved later](#the-stop-moved-later-27-november-2026) (structure-scalp-v11), and on 30 November the later stop was made to depend on
-  [the meter](#the-meter-which-stop-a-trade-gets-30-november-2026) (structure-scalp-v12).
+  [the meter](#the-meter-which-stop-a-trade-gets-30-november-2026) (structure-scalp-v12). On
+  7 December the fixed 1:3 target was replaced by
+  [the ratio picked each quarter](#the-target-the-best-ratio-picked-from-the-past-7-december-2026)
+  (structure-scalp-v13) — the owner's choice; it made less than 1:3 on five years and on one year.
 
 ## The phone app and the trade alarm (30 November 2026)
 
@@ -934,7 +1046,8 @@ stop). Optional: `TRADELOCKER_ENV` (`demo`, the default, or `live`), `TRADELOCKE
   is followed on 15-minute candles, as it was.
 - **A missed scan.** Each scan also reads the candle before the newest one. A signal that candle
   gave and that was never sent is recovered while it is under 20 minutes old, marked ⏰ LATE: the
-  original stop, the entry at the current price, the target re-worked to 1:3 from there — unless
+  original stop, the entry at the current price, the target re-worked from there at the ratio in
+  force at that moment — unless
   its stop or target has been reached. The send rules are applied as they stood when its own
   candle closed, so a trade that was open then still blocks it. Over five years, entering one
   candle late made +0.11R a trade (68% won) against +0.18R on time. Two missed scans in a row
@@ -971,7 +1084,16 @@ npx tsx --env-file=.env.local scripts/backtest.ts            # the live backtest
 npx tsx --env-file=.env.local scripts/backtest.ts --save     # …and stored for the Backtests page
 npx tsx --env-file=.env.local scripts/backtest.ts --fixed    # today's meter length for all five years — knows the future, for checking the code only
 npx tsx --env-file=.env.local scripts/backtest.ts --15min    # trades followed on 15-minute candles, the stop moved at the next candle (as before 27 November 2026)
+npx tsx --env-file=.env.local scripts/backtest.ts --target=3 # one fixed target ratio for every trade instead of the quarterly picks — a test, never stored
+npx tsx --env-file=.env.local scripts/backtest.ts --dump=.cache/target-pick/run.json   # also write the trades and every setup as JSON, for the target pick (scripts/target-pick/README.md)
 ```
+
+Without a flag every trade has the target picked for its quarter
+([the target](#the-target-the-best-ratio-picked-from-the-past-7-december-2026)), in the meter's
+shadow trades and in the choice of the stop rule too. **The table below, and the results stored
+for the Backtests page, are from before that change** — the fixed 1:3 target (structure-scalp-v12),
+at a flat cost. The page says so above its tables. They stay until the owner approves storing a
+run of the rules as they are now (`--save`); nothing has been stored since the change.
 
 The window of the stored runs is always the same — **five years, with the last three shown next to them** (the shorter windows are below it) — and
 so are the costs and the measures. The backtest uses the scanner's own detection: a signal on a
@@ -1012,8 +1134,8 @@ In pips: five years +26,989, one year +17,738, three months +4,603, two weeks +2
 | Nov 2025 | 347 | 6.7 | 69% | +113.3R |
 
 - **How trades end:** 187 at the first stop (a full loss), 321 at the moved stop (a small gain,
-  or a little less when price was already through it), 73 at the 1:3 target, 142 at the
-  five-hour limit.
+  or a little less when price was already through it), 73 at the target (1:3 for every trade
+  then), 142 at the five-hour limit.
 - **The two stops:** 380 trades had the later stop (65% won, +150.4R) and 343 the fast stop
   (+67.4R).
 - **What a win and a loss are worth:** the average win is 0.84R, the average loss 0.92R.
@@ -1068,7 +1190,7 @@ In pips: five years +26,989, one year +17,738, three months +4,603, two weeks +2
 ```bash
 npx tsx --tsconfig tsconfig.json --env-file=.env.local scripts/audit-live.ts   # the LIVE site against the provider's raw candles and a calculation written from scratch: candles, swings and labels, breaks of structure, moving averages, day levels, entry and stop levels, the Bitcoin page (51 checks)
 npx tsx --tsconfig tsconfig.json scripts/verify-btc.ts     # the Bitcoin system: the 4-hour chart, yesterday's levels, the trend line, entry, stop, exits, one trade at a time, and that the page reads what the backtest reads
-npx tsx --tsconfig tsconfig.json scripts/verify-trend.ts   # swings, structure, filters, support/resistance, supply/demand, oversized candles, entries (the pullback among them), stop, profit lock, the stop moved within minutes, backtest, settlement, send rules, duplicates
+npx tsx --tsconfig tsconfig.json scripts/verify-trend.ts   # swings, structure, filters, support/resistance, supply/demand, oversized candles, entries (the pullback among them), stop, the target picked each quarter, profit lock, the stop moved within minutes, backtest, settlement, send rules, duplicates
 ```
 
 ## Routes

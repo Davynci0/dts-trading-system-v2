@@ -1,9 +1,11 @@
 import { TREND_KEY_PREFIX, type Candle, type SignalDirection } from "@/lib/types";
 import { tradeCost } from "./instruments";
+import { targetRAt } from "./target";
 
 /**
  * The system: a market-structure scalp on the 15-minute chart. One trade at a
- * time, a 1:3 target, closed within five hours.
+ * time, its target the ratio picked from the past for the quarter, closed
+ * within five hours.
  *
  *  - MARKET STRUCTURE is read from swing highs and swing lows — a high with
  *    three lower highs on each side, a low with three higher lows — the way it
@@ -37,9 +39,12 @@ import { tradeCost } from "./instruments";
  *    trade is leaving behind — and the low of the last two for a buy. It is
  *    never closer than 0.75 ATR or further than 2 ATR, so a trade's risk
  *    follows the structure without one trade dwarfing the next.
- *  - THE EXIT: the stop, a take-profit at 3 times the risk, or the clock — a
- *    trade that has reached neither after 20 candles (five hours) is closed
- *    at market.
+ *  - THE EXIT: the stop, the take-profit, or the clock — a trade that has
+ *    reached neither after 20 candles (five hours) is closed at market. The
+ *    take-profit is the risk times the ratio picked for the calendar quarter
+ *    the trade is entered in: the one of 1, 1.5, 2, 2.5, 3, 3.5 and 4 that
+ *    made the most over the three years before that quarter
+ *    (lib/analysis/target.ts). It was a fixed 3 until 7 December 2026.
  *  - THE PROFIT LOCK: once price has gone some way in the trade's favour the
  *    stop is moved into profit, so a trade that comes back ends with a small
  *    gain instead of a loss. There are two forms, and each trade is given one
@@ -103,8 +108,6 @@ export const TREND_STOP_BARS = 2;
 export const TREND_STOP_BUFFER_ATR = 0.2;
 export const TREND_MIN_RISK_ATR = 0.75;
 export const TREND_MAX_RISK_ATR = 2;
-/** Take-profit in R. */
-export const TREND_TARGET_R = 3;
 /** A trade that has reached neither level by the close of this many 15-minute candles (five hours) is closed at market. */
 export const TREND_MAX_HOLD_BARS = 20;
 /**
@@ -763,7 +766,10 @@ export interface TrendSetup {
   /** entry at market: the close of the signal candle (the next candle's open) */
   entry: number;
   stopLoss: number;
+  /** the take-profit: `targetR` times the risk beyond the entry */
   takeProfit: number;
+  /** the target in R: the ratio picked for the quarter the trade is entered in (targetRAt of its entry time) */
+  targetR: number;
   /** the stop distance (1R), in price */
   risk: number;
   /** the profit lock: once price reaches `lockTrigger`, the stop is moved to `lockStop` */
@@ -840,6 +846,12 @@ const hours = (bars: number) => `${(bars * M15) / H1}`;
  * swings, and — when the candle is an entry with the trend — the trade, with
  * its stop set beyond the last two candles. `entry` overrides the entry price (the
  * backtest fills at the next candle's open).
+ *
+ * The trade is entered when its candle closes — that is when the scanner reads
+ * it and when the next candle opens — so its target is the ratio in force at
+ * that moment (targetRAt of the close). The read depends on candle `i` and
+ * what came before it only: the scanner, which has no later candle, and the
+ * backtest, which has, give the same trade the same target.
  */
 export function trendStateAt(s: TrendSeries, i: number, pair = "XAU_USD", entry?: number): TrendState {
   const c = s.candles[i];
@@ -1064,13 +1076,16 @@ export function trendStateAt(s: TrendSeries, i: number, pair = "XAU_USD", entry?
   const entryPlan = usePull ? pullPlan : trigger ? plan : null;
   if (!blocked && enough && side && entryPlan && (usePull || !quiet) && !brokeZone && !oversized && !sdAhead) {
     const price = entry ?? c.close;
+    // entered at the close of this candle: the ratio picked for the quarter that moment is in
+    const targetR = targetRAt(c.time + M15);
     setup = {
       direction: side,
       trigger: usePull ? "pullback to the broken level" : trigger!,
       breakoutBars: usePull ? null : breakoutBars,
       entry: price,
       stopLoss: price - dir * entryPlan.risk,
-      takeProfit: price + dir * TREND_TARGET_R * entryPlan.risk,
+      takeProfit: price + dir * targetR * entryPlan.risk,
+      targetR,
       risk: entryPlan.risk,
       lockTrigger: price + dir * TREND_LOCK_AT_R * entryPlan.risk,
       lockStop: price + dir * TREND_LOCK_TO_R * entryPlan.risk,
@@ -1122,6 +1137,10 @@ export function trendStateAt(s: TrendSeries, i: number, pair = "XAU_USD", entry?
  * nothing left to take: the stop or the target has been reached, price is
  * beyond the stop, or the costs are more than the limit of what is left.
  * Over five years such entries made +0.11R a trade against +0.18R on time.
+ *
+ * It is entered at the close of the last of those candles, so its target is
+ * the ratio in force then — the new quarter's when a quarter has turned since
+ * the signal candle closed.
  */
 export function lateEntry(setup: TrendSetup, since: Candle[], pair = "XAU_USD"): TrendSetup | null {
   const last = since[since.length - 1];
@@ -1132,14 +1151,22 @@ export function lateEntry(setup: TrendSetup, since: Candle[], pair = "XAU_USD"):
   const entry = last.close;
   const risk = dir * (entry - setup.stopLoss);
   if (!(risk > 0) || tradeCost(pair) / risk > TREND_MAX_COST_SHARE) return null;
+  const targetR = targetRAt(last.time + M15);
   return {
     ...setup,
     entry,
     risk,
-    takeProfit: entry + dir * TREND_TARGET_R * risk,
+    takeProfit: entry + dir * targetR * risk,
+    targetR,
     lockTrigger: entry + dir * TREND_LOCK_AT_R * risk,
     lockStop: entry + dir * TREND_LOCK_TO_R * risk,
   };
+}
+
+/** The same setup with another target ratio: the take-profit `r` times the risk beyond the entry. For a test of one ratio (scripts/backtest.ts --target) — the live rules never call it. */
+export function withTarget(setup: TrendSetup, r: number): TrendSetup {
+  const dir = setup.direction === "long" ? 1 : -1;
+  return { ...setup, targetR: r, takeProfit: setup.entry + dir * r * setup.risk };
 }
 
 /** A confirmed swing, for the chart: how it compares with the swing of its kind before it. */

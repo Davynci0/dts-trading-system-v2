@@ -2,19 +2,21 @@
  * How a followed setup ended, read from its stored row. Pure and
  * dependency-free, so the feed can show the split instead of one "won" number:
  * a setup whose moved stop was hit counts as a win in the row, though it never
- * came near the 1:3 level — over five years most "wins" are of that kind.
+ * came near its target level — over five years most "wins" are of that kind.
+ * The target is not the same ratio for every setup (lib/analysis/target.ts),
+ * so the words name no ratio.
  */
 export type RecordEnd = "target" | "lock" | "level" | "time";
 
 export const RECORD_END_WORDS: Record<RecordEnd, string> = {
-  target: "reached the 1:3 level",
+  target: "reached the target level",
   lock: "closed at the profit lock",
   level: "hit the first level",
   time: "ran out of time",
 };
 
 /**
- * `target` = it reached its 1:3 level · `lock` = it closed at the stop the
+ * `target` = it reached its target level · `lock` = it closed at the stop the
  * profit lock had moved · `level` = it hit the level it started with ·
  * `time` = neither inside the five hours. Null while it is still followed.
  */
@@ -29,6 +31,6 @@ export function recordEnd(s: { direction: "long" | "short"; outcome: "win" | "lo
     const dir = s.direction === "long" ? 1 : -1;
     return dir * (price - s.stop_loss) <= 0.005 ? "level" : "lock";
   }
-  // no price stored: a win that did not close at a moved stop reached the 1:3 level
+  // no price stored: a win that did not close at a moved stop reached the target level
   return s.outcome === "win" ? (s.trail_stop != null ? "lock" : "target") : "level";
 }

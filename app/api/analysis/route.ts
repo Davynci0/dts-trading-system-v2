@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { EXECUTION_CANDLES, EXECUTION_TIMEFRAME, pastRead, SCAN_HISTORY } from "@/lib/analysis/execution";
-import { buildTrendSeries, emaOf, structureMarks, trendStateAt, TREND_QUIET_HOURS_UTC, TREND_LOCK_AT_R, TREND_LOCK_TO_R, TREND_LATE_LOCK_AT_R, TREND_LATE_LOCK_TO_R, TREND_METER_DAYS, TREND_MAX_HOLD_BARS, TREND_MAX_OPEN, TREND_MAX_RISK_ATR, TREND_MIN_CANDLES, TREND_MIN_H1_CANDLES, TREND_MIN_RISK_ATR, TREND_REENTRY_MINUTES, TREND_REENTRY_R, TREND_SR_DAYS, TREND_SR_TOUCHES, TREND_TARGET_R, TREND_MAX_CANDLE_ATR, TREND_SD_AHEAD_R } from "@/lib/analysis/trend";
+import { buildTrendSeries, emaOf, structureMarks, trendStateAt, TREND_QUIET_HOURS_UTC, TREND_LOCK_AT_R, TREND_LOCK_TO_R, TREND_LATE_LOCK_AT_R, TREND_LATE_LOCK_TO_R, TREND_METER_DAYS, TREND_MAX_HOLD_BARS, TREND_MAX_OPEN, TREND_MAX_RISK_ATR, TREND_MIN_CANDLES, TREND_MIN_H1_CANDLES, TREND_MIN_RISK_ATR, TREND_REENTRY_MINUTES, TREND_REENTRY_R, TREND_SR_DAYS, TREND_SR_TOUCHES, TREND_MAX_CANDLE_ATR, TREND_SD_AHEAD_R } from "@/lib/analysis/trend";
+import { TARGET_MEMORY_YEARS, TARGET_OPTIONS, targetNow } from "@/lib/analysis/target";
 import { fetchScanCandles } from "@/lib/engine/scanner";
 import { fetchCandles } from "@/lib/oanda";
 import type { Candle } from "@/lib/types";
@@ -54,6 +55,8 @@ export async function GET(req: NextRequest) {
     if (data.m15.length > TREND_MIN_CANDLES && data.h1.length > TREND_MIN_H1_CANDLES) {
       const ts = buildTrendSeries(data);
       const t = trendStateAt(ts, ts.n - 1, instrument);
+      // the target a setup read on this candle has: the ratio picked for the quarter its close is in
+      const target = targetNow(ts.candles[ts.n - 1].time + 900);
       trend = {
         dailyTrend: t.dailyTrend,
         h1Trend: t.h1Trend,
@@ -77,7 +80,13 @@ export async function GET(req: NextRequest) {
         pullback: t.pullback,
         minRiskAtr: TREND_MIN_RISK_ATR,
         maxRiskAtr: TREND_MAX_RISK_ATR,
-        targetR: TREND_TARGET_R,
+        targetR: target.r,
+        /** the day that pick started, the day the next one is due, whether it is overdue, and what it is picked among */
+        targetSince: target.since,
+        targetNextDue: target.nextDue,
+        targetOverdue: target.overdue,
+        targetOptions: [...TARGET_OPTIONS],
+        targetMemoryYears: TARGET_MEMORY_YEARS,
         lockAtR: TREND_LOCK_AT_R,
         lockToR: TREND_LOCK_TO_R,
         lateLockAtR: TREND_LATE_LOCK_AT_R,
@@ -100,7 +109,7 @@ export async function GET(req: NextRequest) {
         holdHours: (TREND_MAX_HOLD_BARS * 900) / 3600,
         /** when the 15-minute candle this was read on closed (epoch seconds) */
         readAt: ts.candles[ts.n - 1].time + 900,
-        setup: t.setup ? { direction: t.setup.direction, entry: t.setup.entry, stopLoss: t.setup.stopLoss, takeProfit: t.setup.takeProfit, trigger: t.setup.trigger, lockTrigger: t.setup.lockTrigger, lockStop: t.setup.lockStop } : null,
+        setup: t.setup ? { direction: t.setup.direction, entry: t.setup.entry, stopLoss: t.setup.stopLoss, takeProfit: t.setup.takeProfit, targetR: t.setup.targetR, trigger: t.setup.trigger, lockTrigger: t.setup.lockTrigger, lockStop: t.setup.lockStop } : null,
       };
     }
     // what a chartist would mark by hand: the swings and breaks of structure of the chart shown (on the 15-minute
