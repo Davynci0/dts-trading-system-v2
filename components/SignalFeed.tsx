@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { isLiveSignal, type Signal } from "@/lib/types";
 import { RECORD_END_WORDS, recordEnd, type RecordEnd } from "@/lib/analysis/record";
+import { gradeOfRow } from "@/lib/analysis/grade";
 
 const fmtTime = (iso: string) =>
   new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
@@ -36,6 +37,8 @@ function record(signals: Signal[]) {
 export default function SignalFeed() {
   const [signals, setSignals] = useState<Signal[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** when the feed was last read — a setup still without the AI's answer three minutes on is no longer "pending" */
+  const [readAt, setReadAt] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -46,6 +49,7 @@ export default function SignalFeed() {
           if (cancelled) return;
           if (j.error) setError(j.error);
           else setSignals((j.signals ?? []) as Signal[]);
+          setReadAt(Date.now());
         })
         .catch(() => undefined);
     };
@@ -77,12 +81,20 @@ export default function SignalFeed() {
           const hasLevels = s.stop_loss > 0;
           const risk = Math.abs(s.entry - s.stop_loss);
           const end = recordEnd(s);
+          // "pending" only while the AI can still be answering; after that a setup without an answer is grade B
+          const read = live ? gradeOfRow(s.confirmations, s.vision_verdict) : null;
+          const grade = read === "pending" && readAt - Date.parse(s.created_at) > 3 * 60_000 ? "B" : read;
           return (
             <li key={s.id} className={`rounded border border-neutral-800 bg-neutral-950 p-2 text-xs ${live ? "" : "opacity-60"}`}>
               <div className="flex justify-between gap-2">
                 <span className="font-medium text-neutral-200">
                   {s.pair.replace("_", "/")}{" "}
                   <span className={s.direction === "long" ? "text-teal-400" : "text-red-400"}>{live ? (s.direction === "long" ? "buy side" : "sell side") : s.direction === "long" ? "BUY" : "SELL"}</span>
+                  {grade && (
+                    <span className={`ml-1.5 rounded border px-1 text-[10px] ${grade === "A" ? "border-teal-700 text-teal-300" : "border-neutral-700 text-neutral-400"}`} title="Grade A = five or more confirmations and the AI's approval. The AI's approval is an opinion, counted from 7 December 2026.">
+                      {grade === "pending" ? "AI review pending" : `grade ${grade}`}
+                    </span>
+                  )}
                 </span>
                 <span className="text-right text-neutral-500">
                   {fmtTime(s.created_at)} · {strategyName(s)}
@@ -96,6 +108,7 @@ export default function SignalFeed() {
               )}
               {/* a setup's stored target text is the silent record's own rule (other code reads it), so only where the level comes from is shown */}
               {live && s.sl_basis && <div className="mt-0.5 text-neutral-500">Level: {s.sl_basis}</div>}
+              {live && s.vision_note && <div className="mt-0.5 text-neutral-400">AI (an opinion): {s.vision_note}</div>}
               {hasLevels && !live && (
                 <div className="mt-1 font-mono text-neutral-400">
                   E {px(s.entry)} · SL {px(s.stop_loss)}

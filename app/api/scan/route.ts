@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
 import { runScan } from "@/lib/engine/scanner";
 import { isAuthorizedMutation } from "@/lib/apiGuard";
 import { PAIRS, type Pair } from "@/lib/types";
@@ -16,7 +16,8 @@ async function handle(req: NextRequest, body: Record<string, unknown> | null, so
   if (secret && req.headers.get("authorization") !== `Bearer ${secret}` && !body) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
-  return NextResponse.json(await runScan({ pairs: parsePairs(req, body), source }));
+  // the AI's review of a flagged setup runs after the response has gone out, so the scheduler is not kept waiting
+  return NextResponse.json(await runScan({ pairs: parsePairs(req, body), source, defer: (work) => after(work) }));
 }
 
 /** GET — the scheduler's entry point, every 15 minutes. */

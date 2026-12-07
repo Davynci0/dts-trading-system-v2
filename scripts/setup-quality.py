@@ -339,6 +339,42 @@ ok2 &= p2 < 0.025
 print(f"     all charts together: A worked {100 * real2:+.1f} points more often than B; chance of that or more by luck: {p2:.3f}  -> {'ok' if p2 < 0.025 else 'NOT ENOUGH'}")
 print(f"     RESULT: {'THE POINTS SCORE PASSES' if ok2 else 'NO GRADE — the points score does not tell the good setups from the bad reliably enough either'}")
 
+# ───────── a third look, asked for by the owner: grade by the number of confirmations (6 December 2026) ─────────
+"""
+  "You grade them by the confirmations that are fulfilled." Tested on its own, after the two tests above failed:
+  at the start of every three months, the count k (2 to 6) is chosen whose "k or more confirmations" setups
+  worked most often in the three years before, on all three charts, keeping at least 30% and 100 of the setups.
+  Grade A = that many or more. Then the fixed rule the system uses: A = all six.
+  This is the third look at the same setups, so it is held to no pass rule here; the numbers are shown as they are.
+"""
+picks3 = []
+for q in quarters:
+    mem = [r for r in ROWS if r["entryTime"] >= q - MEMORY and r["exitTime"] <= q]
+    best, best_rate = None, -1.0
+    for kk in range(2, 7):
+        kept = [r for r in mem if r["confirmed"] >= kk]
+        if len(kept) < 100 or len(kept) < 0.3 * len(mem):
+            continue
+        if rate(kept, worked) > best_rate:
+            best, best_rate = kk, rate(kept, worked)
+    picks3.append(best)
+print("\n" + "=" * 110)
+print("2c. THIRD LOOK — grade by the number of confirmations (the owner's suggestion)")
+print(f"   confirmations needed for grade A, chosen each three months from the three years before: {picks3}")
+is_a_live = lambda r: picks3[quarter_of(r)] is not None and r["confirmed"] >= picks3[quarter_of(r)]
+is_a_six = lambda r: r["confirmed"] >= 6
+is_a_five = lambda r: r["confirmed"] >= 5
+for title, is_a in (("chosen from the past each three months", is_a_live), ("FIXED: all six confirmations", is_a_six), ("FIXED: five or more confirmations (what the grade uses, together with the AI's approval — which this test cannot cover)", is_a_five)):
+    print(f"\n   {title}")
+    for name, span in WINDOWS[:3]:
+        for off in CHARTS + [None]:
+            w = [r for r in ROWS if (off is None or r["chart"] == off) and r["entryTime"] >= max(START, END - span)]
+            a = [r for r in w if is_a(r)]
+            b = [r for r in w if not is_a(r)]
+            print(f"    {name:<9} {(CHART_NAME[off] if off is not None else 'all three charts'):<17}")
+            print(line(a, "grade A"))
+            print(line(b, "grade B"))
+
 if "--hindsight" in sys.argv:
     print("\n" + "=" * 110)
     print("3. FOR CHECKING ONLY — every reading over the whole five years. This knows the future; it is not a result.")

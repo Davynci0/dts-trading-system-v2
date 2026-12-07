@@ -78,14 +78,47 @@ level, and for 34% the level came first; the longest run of "level first" setups
 the two charts that start 5 and 10 minutes later the same rules do worse: 50% reached +1R first, 12 to
 13% reached 1:3, 38% level first, and the record is +81.3R and +82.8R, not +218.2R.
 
-**A grade was looked for and not found.** Two tests, each written down before its result was read,
+**The grade: A = five or more confirmations and the AI's approval; everything else B**
+(`lib/analysis/grade.ts`, `lib/ai/review.ts`; the owner's word, 7 December 2026). Every setup is still
+flagged; the grade is a label on the note, the phone notice and the feed.
+
+*The confirmations half is tested.* Two broad tests, each written down before its result was read,
 asked whether anything the note says — confirmations, where the level comes from, zones in the way,
 range position, ADX, candle size, which entry, the hours, the side — tells the setups that work from
 the ones that fail. In both, the reading (or a points score of readings) was chosen every three months
-from the three years before, on all three charts. Grade A did not beat grade B: −12, −3 and −7 points
-on the three charts in the first test, +5, −5 and −7 in the second. This agrees with the studies of 2
-December 2026 (45 readings, three learned models). So the note carries **no grade**: one would be
-noise. The numbers above are what a flag is worth; the judgement is the owner's.
+from the three years before, on all three charts, and grade A did not beat grade B (−12, −3 and −7
+points in the first test, +5, −5 and −7 in the second), which agrees with the studies of 2 December 2026
+(45 readings, three learned models). The number of confirmations, looked at on its own at the owner's
+suggestion, was the one reading that leaned the right way on every chart. Five years, all three charts
+together, no stop moved:
+
+| confirmations | setups | reached +1R before the level | reached 1:3 | the level came first |
+|---|---|---|---|---|
+| 5 or 6 | 1,405 | 54% | 16% | 34% |
+| fewer | 782 | 48% | 9% | 41% |
+
+(All six alone: 55% / 17% / 34% on 765 setups.) It is a small edge and it was the third look at the
+same data, so the note says what the test found and promises nothing.
+
+*The AI half is not tested, and cannot be on past candles* — the model may know what happened. After a
+setup's note has gone out, the note and the closed candles behind it (20 daily, 72 one-hour, 64
+fifteen-minute) go to a model on OpenRouter (`OPENROUTER_REVIEW_MODEL`, default
+`anthropic/claude-opus-5.5`), which answers approve or not, with up to three points for and against and
+the main risk. Its answer is stored on the row (`vision_verdict`, `vision_note` — columns that already
+existed) and follows on Telegram as a second message with the final grade. It runs after the scan's
+response has gone (`after()`), never holds a flag back, and a failed or unreadable answer is "could not
+be asked" — grade B, never an approval. Every AI message says it is an opinion with no track record
+yet: its approvals are counted from the day it goes live, and only that count can say whether "grade A"
+is worth more than "five confirmations". One call a flagged setup — about 5 cents each on the default
+model in the one real call made so far, so one to two dollars a month. Off unless `OPENROUTER_API_KEY`
+is set in the hosting settings; `AI_REVIEW=off` switches it off, and then no setup can be grade A.
+
+**4-hour trend line and Fibonacci setups were tested and left out** (`scripts/h4-setups.py`, rules
+fixed before the run, with the daily trend, four 4-hour charts). Five years to 4 December 2026, usual
+chart: the trend line's third touch 88 setups, 32% won, −14.4R at 1:2 and −0.8R at 1:3; the 50–61.8%
+retracement 34 setups, 24% won, −15.3R to the swing's end and −8.7R at 1:3; both on one candle five
+setups in five years. They reached +1R before the stop 32 to 43% of the time (the 15-minute setups:
+54%), and no version made money on all four charts.
 
 ## Setup
 

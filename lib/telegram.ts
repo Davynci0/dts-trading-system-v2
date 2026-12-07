@@ -117,6 +117,7 @@ export async function sendStopMoved(opts: { pair: string; direction: "long" | "s
 }
 
 // ───────────── the setup note (since 7 December 2026) ─────────────
+import { gradeSentence } from "@/lib/analysis/grade";
 
 /** What the note is built from: the read of the candle, as the scanner already has it. */
 export interface SetupNote {
@@ -159,17 +160,19 @@ export interface SetupNote {
   late?: { minutes: number; price: number };
   /** the chart as it stood at the close */
   chartUrl?: string;
+  /** the AI's second reading: "follows" = it comes in a second message; "off" (the default) = it is not set up */
+  ai?: "follows" | "off";
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-const utcStamp = (seconds: number) => {
+export const utcStamp = (seconds: number) => {
   const d = new Date(seconds * 1000);
   return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")} UTC`;
 };
 
 /**
- * The note for a potential setup: what happened, the read behind it, two
- * reference prices and what was NOT looked at. It is a flag for the owner's
+ * The note for a potential setup: what happened, the read behind it, its
+ * grade, two reference prices and what was NOT looked at. It is a flag for the owner's
  * own analysis — no position size, no order to place, nothing to do
  * afterwards. Pure: the same input gives the same text. `plain` leaves the
  * formatting marks out (sent when Telegram refuses the formatted note).
@@ -204,6 +207,8 @@ export function setupMessage(n: SetupNote, plain = false): string {
     `${b("Trend:")} 1-hour structure ${up ? "bullish (higher highs)" : "bearish (lower lows)"}, daily ${up ? "above" : "below"} its ${n.trendDays}-day average.`,
     b(`Confirmations: ${met} of ${n.confirmations.length} met`),
     ...n.confirmations.map((c) => `${c.met ? "✓" : "✗"} ${t(c.label)}`),
+    // grade A = enough confirmations and the AI's approval (lib/analysis/grade.ts); the AI answers after this note
+    `${b("Grade:")} ${gradeSentence(met, n.confirmations.length, n.ai ?? "off")}`,
   ];
 
   // a level set at the system's minimum or maximum distance is not where the structure says the idea fails
@@ -251,12 +256,17 @@ export function setupMessage(n: SetupNote, plain = false): string {
   return [...head, "", ...read, "", wrong, target, way, fresh, ...(also.length ? [`${b("Also:")} ${also.join("; ")}.`] : []), "", ...foot].join("\n");
 }
 
-/** Sends the setup note. When Telegram refuses the formatting (HTTP 400), the same note goes out as plain text. */
-export async function sendSetupAlert(note: SetupNote): Promise<void> {
+/** Sends a formatted message. When Telegram refuses the formatting (HTTP 400), the plain version goes out instead. */
+export async function sendFormatted(formatted: string, plain: string): Promise<void> {
   try {
-    await sendTelegramMessage(setupMessage(note));
+    await sendTelegramMessage(formatted);
   } catch (e) {
     if (!/^Telegram 400\b/.test((e as Error).message)) throw e;
-    await sendTelegramMessage(setupMessage(note, true), null);
+    await sendTelegramMessage(plain, null);
   }
+}
+
+/** Sends the setup note. When Telegram refuses the formatting (HTTP 400), the same note goes out as plain text. */
+export async function sendSetupAlert(note: SetupNote): Promise<void> {
+  await sendFormatted(setupMessage(note), setupMessage(note, true));
 }

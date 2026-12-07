@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { isLiveSignal } from "@/lib/types";
 import { chartPath, SITE_URL } from "@/lib/site";
+import { GRADE_A_CONFIRMATIONS } from "@/lib/analysis/grade";
 
 /**
  * The phone notice: Web Push to every device that installed the app and
@@ -165,12 +166,12 @@ const px = (n: number) => n.toFixed(2);
  * it opens the chart as it stood when the candle closed (`closedAt`, epoch
  * seconds). It carries no `signalId`: there is nothing to acknowledge.
  */
-export function setupNotice(s: { id: string; direction: "long" | "short"; close: number; closedAt: number; trigger: string }): AlarmPayload {
+export function setupNotice(s: { id: string; direction: "long" | "short"; close: number; closedAt: number; trigger: string; /** how many of the six confirmations it has */ confirmed: number; /** the AI's review follows in a second message */ aiFollows?: boolean }): AlarmPayload {
   const at = new Date(s.closedAt * 1000).toISOString().slice(11, 16);
   return {
     kind: "setup",
     title: `Potential setup — gold, ${s.direction === "long" ? "buy" : "sell"} side`,
-    body: `${s.trigger[0].toUpperCase()}${s.trigger.slice(1)}. Candle closed ${at} UTC at ${px(s.close)}. A flag for your own analysis, not a trade.`,
+    body: `${s.trigger[0].toUpperCase()}${s.trigger.slice(1)}. Candle closed ${at} UTC at ${px(s.close)}. ${s.confirmed >= GRADE_A_CONFIRMATIONS && s.aiFollows ? `${s.confirmed} of 6 confirmations: grade A if the AI approves.` : `Grade B (${s.confirmed} of 6 confirmations).`} A flag for your own analysis, not a trade.`,
     tag: `setup-${s.id}`,
     url: chartPath(s.closedAt),
   };

@@ -78,7 +78,7 @@ export default function TrendTracker({ trend, signals, price, digits = 2 }: { tr
     : open
       ? { text: "A setup is being followed silently — no new flag until its record ends", tone: "text-sky-300" }
       : trend.setup
-        ? { text: `Potential ${trend.setup.direction === "long" ? "buy" : "sell"} setup on the last 15-minute candle (${trend.setup.trigger}) — a flag for your own analysis, not a trade`, tone: trend.setup.direction === "long" ? "text-emerald-400" : "text-rose-400" }
+        ? { text: `Potential ${trend.setup.direction === "long" ? "buy" : "sell"} setup on the last 15-minute candle (${trend.setup.trigger}${trend.confirmed != null ? `, ${trend.confirmed} of 6 confirmations` : ""}) — a flag for your own analysis, not a trade`, tone: trend.setup.direction === "long" ? "text-emerald-400" : "text-rose-400" }
         : trend.blocked
           ? { text: `Nothing to flag right now: ${trend.blocked}.`, tone: "text-amber-400" }
           : { text: `Ready — waiting for a ${trend.side === "long" ? "buy" : "sell"}-side setup candle on the 15-minute chart.`, tone: "text-emerald-300" };

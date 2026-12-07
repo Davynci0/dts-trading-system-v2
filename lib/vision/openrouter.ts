@@ -9,7 +9,8 @@
  */
 
 const DEFAULT_MODEL = "anthropic/claude-haiku-4.5";
-const MAX_TOKENS = 500;
+/** Room for a model that reasons before it answers (its reasoning counts as output); the prompt keeps the answer itself short. */
+const MAX_TOKENS = 3000;
 
 export interface OpenRouterVisionCall {
   prompt: string;

@@ -27,6 +27,8 @@ import {
 import { scoreOpenSignals } from "@/lib/engine/outcomes";
 import { sendSetupAlert, type SetupNote } from "@/lib/telegram";
 import { chartPath, SITE_URL } from "@/lib/site";
+import { reviewAvailable, reviewSetup } from "@/lib/ai/review";
+import { setupMessage } from "@/lib/telegram";
 import { createAdminClient } from "@/lib/supabase/admin";
 
 export interface ScanEvent {
@@ -163,8 +165,11 @@ interface Candidate {
   signal: { key: string; direction: SignalDirection; time: number; entry: number };
   /** found on the candle before the newest: its own scan did not send it */
   late: boolean;
-  /** which entry the candle was */
+  /** which entry the candle was, and how many of the six confirmations it has */
   trigger: string;
+  confirmed: number;
+  /** the note, as it is sent and as the AI reads it */
+  note: SetupNote;
   /** the columns of the stored trade */
   row: { entry: number; stop_loss: number; take_profit: number } & Record<string, unknown>;
   /** the trade in a line, for the scan log */
@@ -207,7 +212,7 @@ export function setupRow(setup: TrendSetup, state: Pick<TrendState, "checks">, c
  * `lateMinutes` late, re-worked from the latest close, which is where the
  * silent record starts. Pure.
  */
-export function setupNoteOf(pair: string, signal: TrendSetup, setup: TrendSetup, state: TrendState, candle: { high: number; low: number }, lateMinutes?: number): SetupNote {
+export function setupNoteOf(pair: string, signal: TrendSetup, setup: TrendSetup, state: TrendState, candle: { high: number; low: number }, lateMinutes?: number, ai: "follows" | "off" = "off"): SetupNote {
   const words = describeSetup(setup, candle);
   return {
     pair,
@@ -234,6 +239,7 @@ export function setupNoteOf(pair: string, signal: TrendSetup, setup: TrendSetup,
     holdHours: (TREND_MAX_HOLD_BARS * EXECUTION_BAR_SECONDS) / 3600,
     late: lateMinutes == null ? undefined : { minutes: lateMinutes, price: setup.entry },
     chartUrl: `${SITE_URL}${chartPath(signal.time)}`,
+    ai,
   };
 }
 
@@ -253,6 +259,8 @@ export async function runScan(opts: {
   source?: "schedule" | "manual";
   /** read the charts as they stood at `now` and say what would be sent — nothing is stored, settled, logged or sent */
   dryRun?: boolean;
+  /** runs work once the response has gone out (the route passes Next's `after`); without it the work is awaited */
+  defer?: (work: () => Promise<void>) => void;
 }): Promise<ScanSummary> {
   const { pairs, sendTelegrams = true, source = "manual", dryRun = false } = opts;
   const now = opts.now ?? Date.now();
@@ -261,6 +269,8 @@ export async function runScan(opts: {
   // asked for a past moment, the data feed also returns the candle that was still forming then — as it ended up
   const closedBy = (candles: Candle[], seconds: number) => (to ? closedCandles(candles, seconds, now / 1000) : candles);
   const supabase = createAdminClient();
+  /** the AI's second reading follows each note when its key is set (lib/ai/review.ts) */
+  const aiOn = reviewAvailable();
   const events: ScanEvent[] = [];
   let units = 0;
   const lastCandle: Record<string, string> = {};
@@ -362,15 +372,18 @@ export async function runScan(opts: {
       }
       const lateMinutes = late ? Math.round((now / 1000 - signal.time) / 60) : undefined;
       // the send rules are applied to the signal itself; what is stored and sent is the trade as it can be entered now
+      const note = setupNoteOf(pair, signal, setup, state, c, lateMinutes, aiOn ? "follows" : "off");
       candidates.push({
         strategy: "trend",
         signal,
         late,
         trigger: setup.trigger,
+        confirmed: state.confirmed,
+        note,
         row: setupRow(setup, state, c, meter),
         describe: `${late ? "recovered late: " : ""}${up ? "buy" : "sell"} at ${setup.entry.toFixed(2)}, stop ${setup.stopLoss.toFixed(2)}, target ${setup.takeProfit.toFixed(2)} (${TREND_TARGET_R}R) — ${setup.trigger}`,
         // the note: a potential setup with the read behind it — nothing to place, nothing to do afterwards
-        announce: () => sendSetupAlert(setupNoteOf(pair, signal, setup, state, c, lateMinutes)),
+        announce: () => sendSetupAlert(note),
       });
       }
     } catch (e) {
@@ -408,8 +421,17 @@ export async function runScan(opts: {
           if (sendTelegrams) await c.announce().catch((e) => push("error", `the trade was recorded but Telegram failed: ${(e as Error).message.slice(0, 120)}`, c.strategy));
           // the phone: one calm notice, with no repeats
           if (sendTelegrams && stored?.id) {
-            const told = await pushAll(supabase!, setupNotice({ id: stored.id as string, direction: c.signal.direction, close: c.signal.entry, closedAt: c.signal.time, trigger: c.trigger }));
+            const told = await pushAll(supabase!, setupNotice({ id: stored.id as string, direction: c.signal.direction, close: c.signal.entry, closedAt: c.signal.time, trigger: c.trigger, confirmed: c.confirmed, aiFollows: aiOn }));
             if (told.devices) push("watching", `phone notice sent to ${told.sent} of ${told.devices} device${told.devices === 1 ? "" : "s"}`, c.strategy);
+          }
+          // the AI's second reading: asked after the note has gone, never holding it back; its answer and the final grade follow
+          if (aiOn && stored?.id) {
+            const id = stored.id as string;
+            const work = async () => {
+              await reviewSetup(supabase!, id, { pair, direction: c.signal.direction, closedAt: c.signal.time, confirmed: c.confirmed, of: c.note.confirmations.length }, setupMessage({ ...c.note, chartUrl: undefined }, true), data, { send: sendTelegrams }).catch(() => undefined);
+            };
+            if (opts.defer) opts.defer(work);
+            else await work();
           }
           push("signal", c.describe, c.strategy);
         }

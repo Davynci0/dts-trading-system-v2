@@ -17,6 +17,8 @@ import { describeSetup } from "../lib/analysis/describe";
 import { closedCandles, pastRead } from "../lib/analysis/execution";
 import { chartPath, SITE_URL } from "../lib/site";
 import { recordEnd, RECORD_END_WORDS } from "../lib/analysis/record";
+import { confirmedOfRow, GRADE_A_CONFIRMATIONS, GRADE_TEST, gradeOfRow, gradeSentence, setupGrade } from "../lib/analysis/grade";
+import { askReview, parseReview, REVIEW_MODEL_DEFAULT, REVIEW_SYSTEM, reviewAvailable, reviewMessage, reviewNote, reviewPrompt, reviewSetup, type ReviewResult } from "../lib/ai/review";
 import type { MeterReading } from "../lib/analysis/meter";
 import { FEED_START } from "../lib/fresh";
 import { autoConfig, levelsFrom, lostToday, lotsFor, newYorkDayStart, readPosition, strategyIdOf } from "../lib/autotrade";
@@ -865,10 +867,10 @@ const SOURCE = ["app", "components", "lib", "scripts", "public"].flatMap(sources
 const sourceOf = (file: string) => SOURCE.find((x) => x.file === file)?.text ?? "";
 const mentioning = (re: RegExp) => SOURCE.filter((x) => re.test(x.text)).map((x) => x.file).sort();
 /** the note of the seeded setup on candle `i`, built the way the scanner builds it; `late` = found on the next candle */
-const noteOf = (i: number, late = false): SetupNote | null => {
+const noteOf = (i: number, late = false, ai: "follows" | "off" = "follows"): SetupNote | null => {
   const signal = states[i].setup!;
   const setup = late ? lateEntry(signal, m15.slice(i + 1, i + 2)) : signal;
-  return setup ? setupNoteOf("XAU_USD", signal, setup, states[i], m15[i], late ? 17 : undefined) : null;
+  return setup ? setupNoteOf("XAU_USD", signal, setup, states[i], m15[i], late ? 17 : undefined, ai) : null;
 };
 /** what a note must never say: it is not an order to place or to manage */
 const ORDER_WORDS = /\b(signal|at market|stop loss|take profit|close the trade|move the stop|execute)\b|\bsize:/i;
@@ -959,12 +961,33 @@ const MARKS = /[*_`[\]]/;
 
   // the phone: one calm notice
   const id = "00000000-0000-4000-8000-000000000002";
-  const notice = setupNotice({ id, direction: "short", close: 4000.5, closedAt: Date.UTC(2026, 11, 7, 14, 15) / 1000, trigger: "break of structure" });
+  const notice = setupNotice({ id, direction: "short", close: 4000.5, closedAt: Date.UTC(2026, 11, 7, 14, 15) / 1000, trigger: "break of structure", confirmed: 6, aiFollows: true });
   check(
     "the phone notice of a setup is one calm push: its own kind, nothing to acknowledge, no repeat count, and it opens the chart as it stood",
-    notice.kind === "setup" && notice.signalId === undefined && notice.n === undefined && notice.of === undefined && notice.title === "Potential setup — gold, sell side" && notice.body === "Break of structure. Candle closed 14:15 UTC at 4000.50. A flag for your own analysis, not a trade." && !ORDER_WORDS.test(`${notice.title} ${notice.body}`) && !/trade open|alarm/i.test(`${notice.title} ${notice.body}`) && notice.tag === `setup-${id}` && notice.url === "/?asOf=2026-12-07T14:15:00Z" &&
-      setupNotice({ id, direction: "long", close: 1, closedAt: 0, trigger: "momentum candle" }).title.includes("buy side")
+    notice.kind === "setup" && notice.signalId === undefined && notice.n === undefined && notice.of === undefined && notice.title === "Potential setup — gold, sell side" && notice.body === "Break of structure. Candle closed 14:15 UTC at 4000.50. 6 of 6 confirmations: grade A if the AI approves. A flag for your own analysis, not a trade." && !ORDER_WORDS.test(`${notice.title} ${notice.body}`) && !/trade open|alarm/i.test(`${notice.title} ${notice.body}`) && notice.tag === `setup-${id}` && notice.url === "/?asOf=2026-12-07T14:15:00Z" &&
+      setupNotice({ id, direction: "long", close: 1, closedAt: 0, trigger: "momentum candle", confirmed: 4, aiFollows: true }).body.includes("Grade B (4 of 6 confirmations).") && setupNotice({ id, direction: "long", close: 1, closedAt: 0, trigger: "momentum candle", confirmed: 6 }).body.includes("Grade B (6 of 6 confirmations).") && setupNotice({ id, direction: "long", close: 1, closedAt: 0, trigger: "momentum candle", confirmed: 5, aiFollows: true }).title === "Potential setup — gold, buy side"
   );
+
+  // the grade: A = five or more confirmations AND the AI's approval; everything else B
+  {
+    check(
+      "grade A needs five or more confirmations and the AI's approval; without both it is grade B, and it is undecided only while the AI has not answered",
+      GRADE_A_CONFIRMATIONS === 5 && setupGrade(5, "supports") === "A" && setupGrade(6, "supports") === "A" && setupGrade(4, "supports") === "B" && setupGrade(6, "rejects") === "B" && setupGrade(6, "error") === "B" && setupGrade(6, "skipped") === "B" && setupGrade(6, null) === null && setupGrade(5, undefined) === null && setupGrade(3, null) === "B" && GRADE_TEST.enough.target > GRADE_TEST.short.target && GRADE_TEST.enough.plusOne > GRADE_TEST.short.plusOne
+    );
+    const graded = setups.map((x) => ({ x, follows: setupMessage(noteOf(x.i)!, true), off: setupMessage(noteOf(x.i, false, "off")!, true), enough: x.s.confirmed >= 5 }));
+    check(
+      "the note says what the grade will be and what it depends on, promises nothing, and never calls a setup grade A before the AI has answered",
+      graded.some((g) => g.enough) && graded.some((g) => !g.enough) &&
+        graded.every((g) => (g.enough ? g.follows.includes("\nGrade: A if the AI approves, B if it does not — ") && g.off.includes("the AI review is not set up, and grade A needs its approval") : g.follows.includes("\nGrade: B — ") && g.off.includes("\nGrade: B — ") && g.follows.includes("grade A needs 5 or more and the AI's approval")) && g.follows.includes(`about ${GRADE_TEST.enough.target} times in 100`) && g.follows.includes("a small edge, not a promise") && !/Grade A\b/.test(g.follows + g.off)) &&
+        !ORDER_WORDS.test(gradeSentence(6, 6, "follows") + gradeSentence(3, 6, "follows") + gradeSentence(5, 6, "off")) && !MARKS.test(gradeSentence(6, 6, "follows") + gradeSentence(3, 6, "off")),
+      `${graded.filter((g) => g.enough).length} with five or more, ${graded.filter((g) => !g.enough).length} with fewer`
+    );
+    check(
+      "the page reads the grade back from the stored row and the AI's stored answer; a row of a removed system has none",
+      setups.every((x) => { const c = setupRow(x.s.setup!, x.s, m15[x.i], null).confirmations; return confirmedOfRow(c) === x.s.confirmed && gradeOfRow(c, "supports") === (x.s.confirmed >= 5 ? "A" : "B") && gradeOfRow(c, "rejects") === "B" && gradeOfRow(c, null) === (x.s.confirmed >= 5 ? "pending" : "B"); }) &&
+        gradeOfRow({ "RSI under 30": true }, "supports") === null && gradeOfRow(null, null) === null && sourceOf("components/SignalFeed.tsx").includes("gradeOfRow(s.confirmations, s.vision_verdict)")
+    );
+  }
 
   // the feed shows how each followed setup ended, not one "won" number
   {
@@ -1037,7 +1060,7 @@ void (async () => {
     };
     const pushOf = (payload: object) => ({ data: { json: () => payload } });
     const clickOf = (payload: object) => ({ notification: { data: payload, close: () => undefined } });
-    const setup = setupNotice({ id: "s1", direction: "long", close: 4000, closedAt: Date.UTC(2026, 11, 7, 14, 15) / 1000, trigger: "break of structure" });
+    const setup = setupNotice({ id: "s1", direction: "long", close: 4000, closedAt: Date.UTC(2026, 11, 7, 14, 15) / 1000, trigger: "break of structure", confirmed: 4 });
     const old = tradeAlarm({ id: "t1", direction: "short", entry: 4000, stop_loss: 4010, take_profit: 3970 }, 2);
 
     windows = [win(true)];
@@ -1059,6 +1082,100 @@ void (async () => {
     posted.length = 0;
     await fire("notificationclick", clickOf(old));
     check("tapping an alarm of the old kind still acknowledges it and brings the app forward without moving it", acked.join() === "/api/push/ack" && posted.length === 1 && posted[0].type === "dts-ack" && navigated.length === 1 && opened.length === 1);
+  }
+
+  // ── the AI's second reading (lib/ai/review.ts): asked once per flagged setup, after the note has gone ──
+  {
+    const at = setups.find((x) => x.s.confirmed >= 5)!;
+    const few = setups.find((x) => x.s.confirmed < 5)!;
+    const note = noteOf(at.i)!;
+    const text = setupMessage({ ...note, chartUrl: undefined }, true);
+    const candles = { m15: m15.slice(0, at.i + 1), h1: h1.filter((c) => c.time + H1 <= m15[at.i].time + M15), daily: daily.filter((c) => c.time + DAY <= m15[at.i].time + M15) };
+    const prompt = reviewPrompt(text, candles);
+    const lastRow = prompt.trim().split("\n").pop()!;
+    check(
+      "the AI is given the note and only candles that had closed, and is told to judge from them alone, not to trade, and not to guess about news",
+      prompt.includes("POTENTIAL SETUP") && prompt.includes("15-minute, last 64:") && prompt.includes("1-hour, last 72:") && prompt.includes("Daily, last 20:") && lastRow.includes(`C ${m15[at.i].close.toFixed(2)}`) && lastRow.startsWith(new Date(m15[at.i].time * 1000).toISOString().slice(0, 16).replace("T", " ")) && !prompt.includes(m15[at.i + 1].close.toFixed(2) + "\n") &&
+        REVIEW_SYSTEM.includes("nobody is told to trade") && REVIEW_SYSTEM.includes("do not guess about them") && REVIEW_SYSTEM.includes("When you are unsure, do not approve") && REVIEW_SYSTEM.includes('"approve": true or false') && !ORDER_WORDS.test(REVIEW_SYSTEM) && REVIEW_MODEL_DEFAULT === "anthropic/claude-opus-5.5"
+    );
+    const yes = '{"approve": true, "for": ["Clean higher lows on the 1-hour chart.", "Pullback held above 3769.00."], "against": ["Resistance at 3781.00 is close."], "risk": "A rejection at 3781.00."}';
+    check(
+      "its answer is read strictly: one JSON object with a true or false verdict; anything else is no answer",
+      parseReview(yes)?.approve === true && parseReview(yes)?.for.length === 2 && parseReview("Here it is:\n```json\n" + yes + "\n```")?.risk === "A rejection at 3781.00." && parseReview('{"approve": false}')?.approve === false && parseReview('{"approve": false}')?.against.length === 0 &&
+        parseReview('{"approve": "yes"}') === null && parseReview("I approve.") === null && parseReview("") === null && parseReview('{"approve": true, "for": ["a","b","c","d"]}')?.for.length === 3 && parseReview('{"approve": true, "for": "x", "risk": 5}')?.for.length === 0
+    );
+    const res = (verdict: ReviewResult["verdict"], error?: string): ReviewResult => ({ verdict, review: verdict === "error" ? null : parseReview(verdict === "supports" ? yes : yes.replace("true", "false"))!, error });
+    const who = (x: typeof at) => ({ pair: "XAU_USD", direction: "long" as const, closedAt: m15[x.i].time + M15, confirmed: x.s.confirmed, of: 6 });
+    const five = { ...who(at), confirmed: 5 };
+    const msg = (s: ReturnType<typeof who>, r: ReviewResult) => reviewMessage(s, r, true);
+    check(
+      "the second message gives the final grade: A only with five or more confirmations and the AI's approval — and says the AI is an untested opinion",
+      msg(five, res("supports")).includes("The AI approves. Grade A: 5 of 6 confirmations and the AI's approval.") && msg(five, res("rejects")).includes("The AI does not approve. Grade B: 5 of 6 confirmations, but no approval.") &&
+        msg({ ...five, confirmed: 3 }, res("supports")).includes("The AI approves, but with 3 of 6 confirmations it stays grade B") && msg({ ...five, confirmed: 3 }, res("rejects")).includes("The AI does not approve. Grade B: 3 of 6 confirmations.") &&
+        msg(five, res("error", "no answer within 40 seconds")).includes("The AI could not be asked (no answer within 40 seconds). Grade B: 5 of 6 confirmations, but grade A needs the AI's approval.") &&
+        [res("supports"), res("rejects"), res("error", "x")].every((r) => { const t = msg(five, r); return t.includes("AI REVIEW: XAU/USD — buy side") && t.includes("It has no track record yet") && t.includes("an opinion from the candles alone") && !MARKS.test(t) && t.length < 4096 && MARKS.test(reviewMessage(five, r)); }) &&
+        msg(five, res("supports")).includes("• Clean higher lows on the 1-hour chart.") && msg(five, res("supports")).includes("Main risk: A rejection at 3781.00.") && !/Grade A/.test(msg(five, res("rejects")) + msg(five, res("error", "x")) + msg({ ...five, confirmed: 4 }, res("supports"))) &&
+        reviewMessage(five, { verdict: "supports", review: { approve: true, for: ["a_b *c* [d]"], against: [], risk: "" } }).includes("a\\_b \\*c\\* \\[d]")
+    );
+    check("the AI review is off without its key, and can be switched off", !reviewAvailable({}) && reviewAvailable({ OPENROUTER_API_KEY: "k" }) && !reviewAvailable({ OPENROUTER_API_KEY: "k", AI_REVIEW: "off" }) && noteOf(few.i, false, "off")!.ai === "off" && noteOf(at.i)!.ai === "follows");
+
+    // one call, its answer stored on the row and sent — with a stand-in for the network and the database
+    const realFetch = globalThis.fetch;
+    const calls: { url: string; body: Record<string, unknown>; auth: string }[] = [];
+    const answer = (reply: (n: number) => { status: number; json?: unknown; throws?: string }) => {
+      calls.length = 0;
+      globalThis.fetch = ((url: unknown, init?: { body?: unknown; headers?: Record<string, string> }) => {
+        calls.push({ url: String(url), body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>, auth: init?.headers?.Authorization ?? "" });
+        if (String(url).includes("api.telegram.org")) return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve("") });
+        const r = reply(calls.filter((c) => c.url.includes("openrouter")).length);
+        if (r.throws) return Promise.reject(Object.assign(new Error(r.throws), { name: r.throws }));
+        return Promise.resolve({ ok: r.status === 200, status: r.status, text: () => Promise.resolve("upstream said no"), json: () => Promise.resolve(r.json) });
+      }) as typeof fetch;
+    };
+    const completion = (content: string) => ({ status: 200, json: { choices: [{ finish_reason: "stop", message: { content } }], usage: { cost: 0.0312 } } });
+    const updates: Record<string, unknown>[] = [];
+    const db = { from: () => ({ update: (row: Record<string, unknown>) => ({ eq: () => (updates.push(row), Promise.resolve({ error: null })) }) }) } as unknown as Parameters<typeof reviewSetup>[0];
+    const saved = { key: process.env.OPENROUTER_API_KEY, model: process.env.OPENROUTER_REVIEW_MODEL, token: process.env.TELEGRAM_BOT_TOKEN, chat: process.env.TELEGRAM_CHAT_ID };
+    process.env.OPENROUTER_API_KEY = "check-key";
+    delete process.env.OPENROUTER_REVIEW_MODEL;
+    process.env.TELEGRAM_BOT_TOKEN = "check";
+    process.env.TELEGRAM_CHAT_ID = "1";
+    try {
+      answer(() => completion(yes));
+      const ok = await askReview(text, candles);
+      const sent = calls[0];
+      check("the AI is asked once, on OpenRouter, with the model chosen, the note and the candles", calls.length === 1 && sent.url === "https://openrouter.ai/api/v1/chat/completions" && sent.auth === "Bearer check-key" && sent.body.model === "anthropic/claude-opus-5.5" && JSON.stringify(sent.body.messages).includes("POTENTIAL SETUP") && ok.verdict === "supports" && ok.review?.approve === true && ok.costUsd === 0.0312);
+      answer(() => completion("I would rather not say."));
+      const unread = await askReview(text, candles);
+      answer(() => ({ status: 402 }));
+      const unpaid = await askReview(text, candles);
+      answer(() => ({ status: 0, throws: "TimeoutError" }));
+      const slow = await askReview(text, candles);
+      check("an answer that cannot be read, a refused call or no answer in time is \"could not be asked\" — never an approval", unread.verdict === "error" && unread.review === null && unpaid.verdict === "error" && !!unpaid.error?.startsWith("OpenRouter 402") && slow.verdict === "error" && !!slow.error?.includes("no answer within") && calls.length === 1);
+      answer(() => completion(yes.replace("true", "false")));
+      updates.length = 0;
+      const line = await reviewSetup(db, "row-1", five, text, candles);
+      const tg = calls.filter((c) => c.url.includes("api.telegram.org"));
+      check(
+        "a review is stored on the row in the columns that were already there, and sent as the second message with the final grade",
+        updates.length === 1 && updates[0].vision_verdict === "rejects" && String(updates[0].vision_note).startsWith("Does not approve. For: ") && Object.keys(updates[0]).join() === "vision_verdict,vision_note" && tg.length === 1 && String(tg[0].body.text).includes("The AI does not approve.") && line.includes("does not approve — grade B") && line.includes("$0.0312") &&
+          reviewNote(res("error", "x")) === "The AI could not be asked: x."
+      );
+      answer(() => ({ status: 500 }));
+      updates.length = 0;
+      await reviewSetup(db, "row-2", five, text, candles, { send: false });
+      check("when the AI fails the row says so and the grade stays B; nothing is sent when messages are off", updates[0].vision_verdict === "error" && calls.filter((c) => c.url.includes("api.telegram.org")).length === 0 && gradeOfRow({ "Trend confirmations: 5 of 6 (at least 1)": true }, "error") === "B");
+    } finally {
+      globalThis.fetch = realFetch;
+      for (const [name, value] of [["OPENROUTER_API_KEY", saved.key], ["OPENROUTER_REVIEW_MODEL", saved.model], ["TELEGRAM_BOT_TOKEN", saved.token], ["TELEGRAM_CHAT_ID", saved.chat]] as const) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+    check(
+      "the review runs after the note and the response have gone, and never holds a flag back",
+      sourceOf("app/api/scan/route.ts").includes("defer: (work) => after(work)") && sourceOf("lib/engine/scanner.ts").indexOf("await c.announce()") < sourceOf("lib/engine/scanner.ts").indexOf("reviewSetup(supabase!") && sourceOf("lib/engine/scanner.ts").includes("if (opts.defer) opts.defer(work);")
+    );
   }
 
   // Telegram refuses the formatting: the same note goes out again as plain text
