@@ -2,9 +2,6 @@ import type { createAdminClient } from "@/lib/supabase/admin";
 import { fetchCandles } from "@/lib/oanda";
 import { TREND_LOCK_ACT_SECONDS, TREND_MAX_HOLD_BARS } from "@/lib/analysis/trend";
 import { FAST_LOCK, lockOf, type ProfitLock } from "@/lib/analysis/lock";
-import { sendStopMoved } from "@/lib/telegram";
-import { pushAll } from "@/lib/push";
-import { autoClose, autoMoveStop } from "@/lib/autotrade";
 import { strategyOf } from "@/lib/types";
 
 export interface SettleInput {
@@ -231,18 +228,19 @@ let lastRun = 0;
 
 /**
  * Settles every open signal. A trade of the live rules is followed minute by
- * minute (followTradeMinutes), so that the "move your stop" message goes out
- * as soon as price has touched the lock trigger and the trade is then scored
- * with the stop moved from that message on; anything else, and a live trade
- * whose minute candles cannot be read, is followed on 15-minute candles as
- * before. Throttled so polling the feed doesn't hammer OANDA.
+ * minute (followTradeMinutes): the touch of the lock trigger is recorded on the
+ * row as soon as it is seen, and the trade is then scored with the stop moved
+ * from that record on. Nothing is sent — since 7 December 2026 the record is
+ * kept silently, "as if taken". Anything else, and a live trade whose minute
+ * candles cannot be read, is followed on 15-minute candles as before.
+ * Throttled so polling the feed doesn't hammer OANDA.
  *
  * `fast` is the one-minute check (/api/watch): only the open trades of the
  * live rules, and nothing is fetched when none is open.
  */
 export async function scoreOpenSignals(
   supabase: ReturnType<typeof createAdminClient>,
-  opts: { force?: boolean; /** false = do not send the "stop moved" message */ notify?: boolean; fast?: boolean } = {}
+  opts: { force?: boolean; fast?: boolean } = {}
 ): Promise<number> {
   if (!supabase) return 0;
   if (!opts.force && Date.now() - lastRun < 60_000) return 0;
@@ -299,7 +297,7 @@ export async function scoreOpenSignals(
       const firedAt = new Date(r.created_at).getTime();
       let res: Settlement | null;
       if (byMinute(r)) {
-        // the moved stop counts from the minute the message went out, plus the time to act on it
+        // the moved stop counts from the minute the touch was recorded, plus the time the backtest allows to act on it
         const sentAt = r.trail_stop != null && r.trail_checked_at ? Date.parse(r.trail_checked_at) / 1000 : null;
         const lock = lockOf(r.tp_basis);
         const followed = followTradeMinutes({ ...r, firedAt }, minutes!, {
@@ -308,17 +306,11 @@ export async function scoreOpenSignals(
           now: Date.now() / 1000,
         });
         res = followed.settlement;
-        // price has touched the lock trigger of a trade that is still open: record it once, and say so at once
+        // price has touched the lock trigger of a trade that is still open: record it once, silently
         if (!res && followed.touchedAt != null && r.trail_stop == null) {
           const dir = r.direction === "long" ? 1 : -1;
           const lockStop = r.entry + dir * lock.to * Math.abs(r.entry - r.stop_loss);
-          const { data: marked } = await supabase.from("signals").update({ trail_stop: lockStop, trail_checked_at: new Date().toISOString() }).eq("id", r.id).is("trail_stop", null).select("id");
-          if (marked?.length && opts.notify !== false) {
-            await sendStopMoved({ pair: r.pair, direction: r.direction, entry: r.entry, stop: lockStop, takeProfit: r.take_profit, lockedR: lock.to }).catch(() => undefined);
-            await pushAll(supabase, { kind: "stop", title: "⚠️ MOVE YOUR STOP NOW", body: `New stop ${lockStop.toFixed(2)} (+${lock.to}R) on the ${r.direction === "long" ? "buy" : "sell"} from ${r.entry.toFixed(2)}`, tag: `stop-${r.id}`, url: "/" });
-            // auto-execution, when the owner has switched it on: the stop is moved on the account at this same moment
-            await autoMoveStop(r, lock.to);
-          }
+          await supabase.from("signals").update({ trail_stop: lockStop, trail_checked_at: new Date().toISOString() }).eq("id", r.id).is("trail_stop", null).select("id");
         }
         // stored as the open of the 15-minute candle that closed the trade, as the send rules read it
         if (res?.hitTime != null) res = { ...res, hitTime: Math.floor(res.hitTime / (CANDLE_MS / 1000)) * (CANDLE_MS / 1000) };
@@ -338,13 +330,9 @@ export async function scoreOpenSignals(
         const lock = lockOf(r.tp_basis);
         const followed = followTrade({ ...r, firedAt }, candles, { maxHoldBars: TREND_MAX_HOLD_BARS, lock });
         res = followed.settlement;
-        // the profit lock has moved the stop of a trade that is still open: record it once, and say so once
+        // the profit lock has moved the stop of a trade that is still open: record it once, silently
         if (!res && followed.stop !== r.stop_loss && r.trail_stop == null) {
-          const { data: marked } = await supabase.from("signals").update({ trail_stop: followed.stop }).eq("id", r.id).is("trail_stop", null).select("id");
-          if (marked?.length && opts.notify !== false) {
-            await sendStopMoved({ pair: r.pair, direction: r.direction, entry: r.entry, stop: followed.stop, takeProfit: r.take_profit, lockedR: lock.to }).catch(() => undefined);
-            await autoMoveStop(r, lock.to);
-          }
+          await supabase.from("signals").update({ trail_stop: followed.stop }).eq("id", r.id).is("trail_stop", null).select("id");
         }
       } else {
         res = settleSignal({ ...r, firedAt }, candles, LEGACY_MAX_HOLD_BARS);
@@ -360,8 +348,6 @@ export async function scoreOpenSignals(
         })
         .eq("id", r.id);
       if (!upErr) settled++;
-      // auto-execution: a trade that ran out of time is closed on the account; one that hit its stop or target was closed there by its own orders
-      if (!upErr && res.outcome === "expired" && isLive(r)) await autoClose(r, "the five-hour limit");
     }
   }
   return settled;

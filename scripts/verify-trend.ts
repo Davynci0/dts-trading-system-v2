@@ -5,10 +5,19 @@
  * (seeded, so every run sees the same one).
  *
  * Usage: npx tsx --tsconfig tsconfig.json scripts/verify-trend.ts
+ *        … scripts/verify-trend.ts --preview   prints three full setup notes (a buy, a sell, a late one)
+ *                                              from the generated market, and nothing else
  */
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import crypto from "node:crypto";
-import { ALARM_REPEATS, encryptPayload, generateVapidKeys, tradeAlarm, vapidHeader } from "../lib/push";
+import { ALARM_REPEATS, encryptPayload, generateVapidKeys, setupNotice, tradeAlarm, vapidHeader } from "../lib/push";
+import { sendSetupAlert, setupMessage, type SetupNote } from "../lib/telegram";
+import { describeSetup } from "../lib/analysis/describe";
+import { closedCandles, pastRead } from "../lib/analysis/execution";
+import { chartPath, SITE_URL } from "../lib/site";
+import { recordEnd, RECORD_END_WORDS } from "../lib/analysis/record";
+import type { MeterReading } from "../lib/analysis/meter";
 import { FEED_START } from "../lib/fresh";
 import { autoConfig, levelsFrom, lostToday, lotsFor, newYorkDayStart, readPosition, strategyIdOf } from "../lib/autotrade";
 import {
@@ -65,8 +74,13 @@ import { entryTypeOf, runTrendBacktest, trendSetupWindows, TREND_ENTRY_TYPES } f
 import { followTrade, followTradeMinutes, LATE_LOCK, LIVE_LOCK, lockOf, lockSentence, settleSignal } from "../lib/engine/outcomes";
 import { chartFromFive, meterOf } from "../lib/analysis/meter";
 import { FAST_LOCK } from "../lib/analysis/lock";
-import { lastEntryOf, scanLogKey, sendBlock, type EarlierSignal } from "../lib/engine/scanner";
+import { lastEntryOf, scanLogKey, sendBlock, setupNoteOf, setupRow, type EarlierSignal } from "../lib/engine/scanner";
 import { isLiveSignal, strategyOf, TREND_STRATEGY, type Candle } from "../lib/types";
+
+/** --preview: the checks run silently and three notes are printed at the end */
+const PREVIEW = process.argv.includes("--preview");
+const say = console.log.bind(console);
+if (PREVIEW) console.log = () => undefined;
 
 let failed = 0;
 let passed = 0;
@@ -838,5 +852,268 @@ console.log("\nsend rules");
   check("the scan log keeps one row a 15-minute slot and starts again after a week", scanLogKey(T * 1000, "schedule") === scanLogKey((T + 7 * 86400) * 1000, "schedule") && scanLogKey(T * 1000, "schedule") !== scanLogKey((T + 900) * 1000, "schedule") && scanLogKey(T * 1000, "schedule") !== scanLogKey(T * 1000, "manual"));
 }
 
-console.log(`\n${passed} passed, ${failed} failed`);
-if (failed > 0) process.exit(1);
+// ───────────── the setup note (since 7 December 2026): a flag for the owner's own analysis, not a trade ─────────────
+console.log("\nthe setup note");
+/** every source file of the app, the libraries, the scripts and the service worker, as "lib/push.ts" */
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const sources = (dir: string): string[] =>
+  readdirSync(`${ROOT}${dir}`).flatMap((name) => {
+    const rel = `${dir}/${name}`;
+    return statSync(`${ROOT}${rel}`).isDirectory() ? sources(rel) : /\.(ts|tsx|js|mjs)$/.test(name) ? [rel] : [];
+  });
+const SOURCE = ["app", "components", "lib", "scripts", "public"].flatMap(sources).map((file) => ({ file, text: readFileSync(`${ROOT}${file}`, "utf8") }));
+const sourceOf = (file: string) => SOURCE.find((x) => x.file === file)?.text ?? "";
+const mentioning = (re: RegExp) => SOURCE.filter((x) => re.test(x.text)).map((x) => x.file).sort();
+/** the note of the seeded setup on candle `i`, built the way the scanner builds it; `late` = found on the next candle */
+const noteOf = (i: number, late = false): SetupNote | null => {
+  const signal = states[i].setup!;
+  const setup = late ? lateEntry(signal, m15.slice(i + 1, i + 2)) : signal;
+  return setup ? setupNoteOf("XAU_USD", signal, setup, states[i], m15[i], late ? 17 : undefined) : null;
+};
+/** what a note must never say: it is not an order to place or to manage */
+const ORDER_WORDS = /\b(signal|at market|stop loss|take profit|close the trade|move the stop|execute)\b|\bsize:/i;
+const MARKS = /[*_`[\]]/;
+{
+  // the sentences moved out of runScan into lib/analysis/describe.ts: the stored row must be what it was.
+  // The hash is of the rows built by the code as it stood on production (35d326f) for every seeded setup —
+  // on time, and found one candle late — with no meter reading, a later-stop reading and a fast-stop reading in turn.
+  const METERS: (MeterReading | null)[] = [null, { trades: 6, sum: 2.3, late: true, days: 14 }, { trades: 5, sum: -1.2, late: false, days: 14 }];
+  const rows: unknown[] = [];
+  setups.forEach(({ s, i }, k) => {
+    const row = (u: NonNullable<typeof s.setup>) => ({ ...setupRow(u, s, m15[i], METERS[k % 3]), why: describeSetup(u, m15[i]).why });
+    rows.push(row(s.setup!));
+    const late = i + 1 < m15.length ? lateEntry(s.setup!, [m15[i + 1]]) : null;
+    if (late) rows.push(row(late));
+  });
+  const hash = crypto.createHash("sha256").update(JSON.stringify(rows)).digest("hex");
+  check("the stored row of every seeded setup, on time and found late, is exactly what was stored before the note changed", rows.length === 691 && hash === "d28bdd2cc1d3c5461f9e0aa96e7b438106a263df18eec6ddbfc0d83491b5f09e", `${rows.length} rows, ${hash}`);
+
+  const px = (n: number) => n.toFixed(2);
+  const says = (n: SetupNote, text: string) =>
+    text.includes("POTENTIAL SETUP") && text.includes("A flag for your own analysis, not a trade") && text.includes(px(n.wrongLevel)) && text.includes(px(n.targetLevel)) && text.includes(px(n.close)) && n.confirmations.length === 6 && n.confirmations.every((c) => text.includes(c.label)) && text.includes("Not checked") && text.includes("Followed silently for 5 hours the way the backtest does; the result goes in the feed as if taken");
+  const buy = noteOf(setups.find((x) => x.s.setup!.direction === "long")!.i)!;
+  const sell = noteOf(setups.find((x) => x.s.setup!.direction === "short")!.i)!;
+  check("a buy note says POTENTIAL SETUP, not a trade, the close and both reference prices to 2 decimals, the six confirmations by name, and what was not checked", says(buy, setupMessage(buy)) && setupMessage(buy).includes("buy side") && setupMessage(buy).includes("✓"));
+  check("…and so does a sell note", says(sell, setupMessage(sell)) && setupMessage(sell).includes("sell side"));
+  check("neither tells the reader to place or manage an order: no \"signal\", \"at market\", \"stop loss\", \"take profit\", \"size:\", \"close the trade\", \"move the stop\", \"execute\"", [buy, sell].every((n) => !ORDER_WORDS.test(setupMessage(n)) && !ORDER_WORDS.test(setupMessage(n, true))) && ORDER_WORDS.test("🚨 SIGNAL") && ORDER_WORDS.test("Size: 1 oz") && ORDER_WORDS.test("review and execute manually") && !ORDER_WORDS.test("this candle is 1.4 ATR long"));
+  check("a note fits one Telegram message (under 4,096 characters)", [buy, sell].every((n) => setupMessage(n).length < 4096));
+  check("the plain-text version has no formatting marks left, and says the same", [buy, sell].every((n) => !MARKS.test(setupMessage(n, true)) && MARKS.test(setupMessage(n)) && says(n, setupMessage(n, true))));
+  const all = setups.flatMap((x) => [noteOf(x.i)!, noteOf(x.i, true)]).filter((n): n is SetupNote => n != null);
+  check(
+    "every seeded setup, on time and found late, gives such a note",
+    all.length > setups.length && all.every((n) => { const md = setupMessage(n); const plain = setupMessage(n, true); return says(n, md) && says(n, plain) && !ORDER_WORDS.test(md) && !ORDER_WORDS.test(plain) && md.length < 4096 && !MARKS.test(plain); }),
+    `${all.length} notes, the longest ${Math.max(...all.map((n) => setupMessage(n).length))} characters`
+  );
+  const lateAt = setups.find((x) => noteOf(x.i, true) != null)!;
+  const late = noteOf(lateAt.i, true)!;
+  check(
+    "a note found late says how late, the price now, and measures the levels from there",
+    setupMessage(late).includes("FOUND LATE") && setupMessage(late, true).includes("Found 17 minutes late") && setupMessage(late, true).includes(`Price now ${px(m15[lateAt.i + 1].close)}`) && setupMessage(late, true).includes(`(${px(Math.abs(late.targetLevel - m15[lateAt.i + 1].close))} away, measured from the price now)`) && late.close === m15[lateAt.i].close && !setupMessage(buy).includes("late")
+  );
+  // a level set at the system's minimum or maximum distance is not where the structure says the idea is wrong
+  const far = setups.find((x) => x.s.setup!.stopBasis === "furthest")!;
+  const farNote = setupMessage(noteOf(far.i)!, true);
+  const nearNote = setupMessage({ ...noteOf(far.i)!, stopBasis: "nearest" }, true);
+  const structural = setups.filter((x) => x.s.setup!.stopBasis === "swing" || x.s.setup!.stopBasis === "zone");
+  check(
+    "a level set at the system's minimum or maximum distance is said to be that, with the structure level named separately — never \"the idea is wrong\"",
+    !/idea is wrong/i.test(farNote) && farNote.includes(`maximum distance (${TREND_MAX_RISK_ATR} ATR), not a structure level`) && farNote.includes(`(${px(far.s.setup!.swing)}) is further than that`) && !/idea is wrong/i.test(nearNote) && nearNote.includes(`minimum distance (${TREND_MIN_RISK_ATR} ATR), not a structure level`) && nearNote.includes("is closer than that") &&
+      setups.every((x) => /idea is wrong/i.test(setupMessage(noteOf(x.i)!, true)) === (x.s.setup!.stopBasis === "swing" || x.s.setup!.stopBasis === "zone")) &&
+      structural.length > 0 && structural.every((x) => setupMessage(noteOf(x.i)!, true).includes(`The idea is wrong ${x.s.setup!.direction === "long" ? "below" : "above"} ${px(x.s.setup!.stopLoss)}`))
+  );
+  // zones: only what lies between the price and the 1:3 level is "in the way"
+  const up = { ...buy, zones: [{ low: buy.close + 1, high: buy.close + 2, touches: 3 }, { low: buy.targetLevel + 5, high: buy.targetLevel + 6, touches: 4 }, { low: buy.close - 9, high: buy.close - 8, touches: 5 }], sdZones: [{ kind: "demand" as const, proximal: buy.close - 3, distal: buy.close - 4 }, { kind: "supply" as const, proximal: buy.close + 3, distal: buy.close + 4 }] };
+  const upText = setupMessage(up, true);
+  check(
+    "\"in the way\" lists the support/resistance zones between the price and the 1:3 level, with how far; fresh supply and demand are listed with their side",
+    upText.includes(`In the way: resistance zone ${px(buy.close + 1)}–${px(buy.close + 2)} (3 touches), 1.00 above.`) && !upText.includes("4 touches") && !upText.includes("5 touches") &&
+      upText.includes(`Fresh 1-hour supply and demand: supply ${px(buy.close + 3)}–${px(buy.close + 4)} (3.00 above, before the 1:3 level); demand ${px(buy.close - 4)}–${px(buy.close - 3)} (3.00 below).`) &&
+      setupMessage({ ...buy, zones: [], sdZones: [] }, true).includes("In the way: no support/resistance zone before the 1:3 level.") && setupMessage({ ...buy, zones: [], sdZones: [] }, true).includes("Fresh 1-hour supply and demand: none.") &&
+      setupMessage({ ...sell, zones: [{ low: sell.close - 2, high: sell.close - 1, touches: 3 }], sdZones: [] }, true).includes(`In the way: support zone ${px(sell.close - 2)}–${px(sell.close - 1)} (3 touches), 1.00 below.`)
+  );
+  check("the note gives the range position, the 1-hour ADX and the candle's size in ATR", /Also: \d+% of the way up the last 24 hours' range; 1-hour ADX \d+; this candle is \d+\.\d ATR long\./.test(setupMessage(buy, true)) && /% of the way down the last 24 hours' range/.test(setupMessage(sell, true)));
+
+  // the chart link: the live site's own address, and the chart as it stood when the candle closed
+  check(
+    "the link in a note is the live site's address — one constant, never a preview deployment's — and opens the chart as it stood at the candle's close",
+    /^https:\/\/[a-z0-9.-]+$/.test(SITE_URL) && buy.chartUrl === `${SITE_URL}${chartPath(buy.closedAt)}` && Date.parse(new URL(buy.chartUrl!).searchParams.get("asOf")!) === buy.closedAt * 1000 && !MARKS.test(buy.chartUrl!) && setupMessage(buy, true).endsWith(`Chart as it stood at the close: ${buy.chartUrl}`) && setupMessage(buy).endsWith(`[Chart as it stood at the close](${buy.chartUrl})`) &&
+      ["lib/telegram.ts", "lib/push.ts", "lib/site.ts", "lib/engine/scanner.ts"].every((f) => sourceOf(f).length > 0 && !sourceOf(f).includes("VERCEL_URL")) && mentioning(/vercel\.app/).filter((f) => f.startsWith("lib/") && !f.startsWith("lib/vision/")).join() === "lib/site.ts"
+  );
+  // a past chart is read from the candles that had closed by then — the 1-hour and daily candles still forming are dropped
+  {
+    const at = setups.find((x) => (m15[x.i].time + M15) % H1 !== 0 && (m15[x.i].time + M15 - 22 * H1) % DAY !== 0 && m15[x.i].time >= h1[1100].time)!;
+    const end = m15[at.i].time + M15;
+    // what the data feed returns when asked for that moment: every candle that had OPENED by then, as it ended up
+    const feed = { m15: m15.filter((c) => c.time < end).slice(-500), h1: h1.filter((c) => c.time < end).slice(-1000), daily: daily.filter((c) => c.time < end).slice(-150), h4: aggregate(m15, 4 * H1, M15).filter((c) => c.time < end) };
+    const read = pastRead(feed, end);
+    const then = trendStateAt(buildTrendSeries(read.data), read.data.m15.length - 1).setup;
+    const b = states[at.i].setup!;
+    check(
+      "a chart opened at a past moment reads only the candles that had closed by then, and shows the setup the scan saw",
+      read.data.h1.length === feed.h1.length - 1 && read.data.daily.length === feed.daily.length - 1 && read.h4.length === feed.h4.length - 1 && read.data.m15.length === feed.m15.length && read.data.h1[read.data.h1.length - 1].time + H1 <= end && read.data.daily[read.data.daily.length - 1].time + DAY <= end &&
+        !!then && then.direction === b.direction && then.trigger === b.trigger && near(then.stopLoss, b.stopLoss, 0.01) && then.key === b.key &&
+        pastRead(feed, null).data.h1 === feed.h1 && closedCandles(feed.h1, H1, end).length === read.data.h1.length &&
+        sourceOf("app/api/analysis/route.ts").includes("pastRead({ ...fetched, h4: h4All }, to ? toMs / 1000 : null)")
+    );
+  }
+
+  // the phone: one calm notice
+  const id = "00000000-0000-4000-8000-000000000002";
+  const notice = setupNotice({ id, direction: "short", close: 4000.5, closedAt: Date.UTC(2026, 11, 7, 14, 15) / 1000, trigger: "break of structure" });
+  check(
+    "the phone notice of a setup is one calm push: its own kind, nothing to acknowledge, no repeat count, and it opens the chart as it stood",
+    notice.kind === "setup" && notice.signalId === undefined && notice.n === undefined && notice.of === undefined && notice.title === "Potential setup — gold, sell side" && notice.body === "Break of structure. Candle closed 14:15 UTC at 4000.50. A flag for your own analysis, not a trade." && !ORDER_WORDS.test(`${notice.title} ${notice.body}`) && !/trade open|alarm/i.test(`${notice.title} ${notice.body}`) && notice.tag === `setup-${id}` && notice.url === "/?asOf=2026-12-07T14:15:00Z" &&
+      setupNotice({ id, direction: "long", close: 1, closedAt: 0, trigger: "momentum candle" }).title.includes("buy side")
+  );
+
+  // the feed shows how each followed setup ended, not one "won" number
+  {
+    const row = { direction: "long" as const, stop_loss: 90, take_profit: 130, trail_stop: null as number | null };
+    check(
+      "a followed setup's end is read from its row: the 1:3 level, the profit lock, the first level or the clock — a win at the moved stop is not \"reached 1:3\"",
+      recordEnd({ ...row, outcome: null, outcome_price: null }) === null &&
+        recordEnd({ ...row, outcome: "win", outcome_price: 130 }) === "target" && recordEnd({ ...row, trail_stop: 103, outcome: "win", outcome_price: 130 }) === "target" &&
+        recordEnd({ ...row, trail_stop: 103, outcome: "win", outcome_price: 103 }) === "lock" && recordEnd({ ...row, trail_stop: 103, outcome: "loss", outcome_price: 99 }) === "lock" &&
+        recordEnd({ ...row, outcome: "loss", outcome_price: 90 }) === "level" && recordEnd({ ...row, outcome: "loss", outcome_price: 85 }) === "level" && recordEnd({ ...row, trail_stop: 103, outcome: "loss", outcome_price: 90 }) === "level" && recordEnd({ ...row, trail_stop: 103, outcome: "loss", outcome_price: 92 }) === "lock" &&
+        recordEnd({ direction: "short", stop_loss: 110, take_profit: 70, trail_stop: 97, outcome: "loss", outcome_price: 106 }) === "lock" && recordEnd({ direction: "short", stop_loss: 110, take_profit: 70, trail_stop: 97, outcome: "loss", outcome_price: 110 }) === "level" &&
+        recordEnd({ ...row, outcome: "expired", outcome_price: 104 }) === "time" && recordEnd({ ...row, trail_stop: 103, outcome: "expired", outcome_price: 110 }) === "time" &&
+        Object.keys(RECORD_END_WORDS).join() === "target,lock,level,time"
+    );
+    // every closed trade of the generated market, stored the way the live system stores it, is read back as the backtest ended it
+    const stored = trades.filter((t) => t.outcome !== "open").map((t) => {
+      const d = t.direction === "long" ? 1 : -1;
+      const risk = Math.abs(t.entry - t.stopLoss);
+      return { t, end: recordEnd({ direction: t.direction, outcome: t.outcome === "time" ? "expired" : d * (t.exitPrice - t.entry) > 0 ? "win" : "loss", outcome_price: t.exitPrice, stop_loss: t.stopLoss, take_profit: t.takeProfit, trail_stop: t.outcome === "lock" ? t.entry + d * TREND_LOCK_TO_R * risk : null }) };
+    });
+    const want = { target: "target", lock: "lock", stop: "level", time: "time" } as const;
+    check("…and every closed backtest trade is read back the way it ended", stored.length > 100 && stored.every((x) => x.end === want[x.t.outcome as keyof typeof want]), `${stored.filter((x) => x.end !== want[x.t.outcome as keyof typeof want]).length} differ of ${stored.length}`);
+    check(
+      "the page no longer speaks of a trade alarm or of signals to place: the feed shows the split, the phone button says setup notices",
+      sourceOf("components/SignalFeed.tsx").includes("reached 1:3 ·") && !/ won ·|Signal feed/.test(sourceOf("components/SignalFeed.tsx")) && sourceOf("components/AlarmCenter.tsx").includes("Turn setup notices on") && !/Turn the trade alarm on|● Alarm on/.test(sourceOf("components/AlarmCenter.tsx")) && !/Gold Signals|gold signals|trade signals/.test(sourceOf("app/layout.tsx") + sourceOf("app/manifest.ts"))
+    );
+  }
+
+  // nothing can reach an order, and nothing sends the old messages
+  check("auto-execution cannot be reached: no file but its own and this one mentions it", mentioning(/autotrade/i).join() === "lib/autotrade.ts,scripts/verify-trend.ts", mentioning(/autotrade/i).join());
+  check(
+    "the old trade message, the \"move your stop\" message and the repeating alarm are still in their files, and nothing calls them",
+    mentioning(/\b(sendTrendSignal|sendStopMoved)\b/).join() === "lib/telegram.ts,scripts/verify-trend.ts" && mentioning(/\b(tradeAlarm|repeatTradeAlarms)\b/).join() === "lib/push.ts,scripts/verify-trend.ts" && !/MOVE YOUR STOP|pushAll|sendTelegram/.test(sourceOf("lib/engine/outcomes.ts")) && !sourceOf("app/api/watch/route.ts").includes("@/lib/push"),
+    `${mentioning(/\b(sendTrendSignal|sendStopMoved)\b/).join()} / ${mentioning(/\b(tradeAlarm|repeatTradeAlarms)\b/).join()}`
+  );
+  check(
+    "the open app rings only for an alarm of the old kind, never for a setup notice or from the feed, and the Test button sends a sample setup notice",
+    sourceOf("components/AlarmCenter.tsx").includes('m?.type === "dts-alarm" && m.data?.kind === "trade"') && !sourceOf("components/AlarmCenter.tsx").includes("/api/signals") && (sourceOf("components/AlarmCenter.tsx").match(/\bring\(/g) ?? []).length === 1 && /SAMPLE_NOTICE: AlarmPayload = \{ kind: "setup"/.test(sourceOf("app/api/push/test/route.ts"))
+  );
+}
+
+// ───────────── the checks that have to wait for something: the service worker and the Telegram fallback ─────────────
+void (async () => {
+  // the service worker (public/sw.js), run here with a stand-in for the browser
+  {
+    type Shown = { title: string; opts: { requireInteraction: boolean; renotify: boolean; vibrate: number[]; tag: string } };
+    type Win = { postMessage: (m: unknown) => void; navigate?: (url: string) => Promise<unknown>; focus: () => Promise<unknown> };
+    const shown: Shown[] = [];
+    const posted: { type: string; url?: string }[] = [];
+    const navigated: string[] = [];
+    const opened: string[] = [];
+    const acked: string[] = [];
+    let windows: Win[] = [];
+    const win = (canNavigate: boolean): Win => {
+      const w: Win = { postMessage: (m) => posted.push(m as { type: string }), navigate: (url) => (canNavigate ? (navigated.push(url), Promise.resolve(w)) : Promise.reject(new Error("not controlled"))), focus: () => Promise.resolve(w) };
+      return w;
+    };
+    const handlers: Record<string, (e: unknown) => void> = {};
+    const worker = {
+      addEventListener: (type: string, f: (e: unknown) => void) => (handlers[type] = f),
+      skipWaiting: () => undefined,
+      clients: { claim: () => Promise.resolve(), matchAll: () => Promise.resolve(windows), openWindow: (url: string) => (opened.push(url), Promise.resolve(null)) },
+      registration: { showNotification: (title: string, opts: Shown["opts"]) => (shown.push({ title, opts }), Promise.resolve()), pushManager: { getSubscription: () => Promise.resolve({ endpoint: "https://push.example.com/x" }) } },
+    };
+    new Function("self", "fetch", sourceOf("public/sw.js"))(worker, (url: string) => (acked.push(url), Promise.resolve({ ok: true })));
+    const fire = async (type: string, event: object) => {
+      const waits: Promise<unknown>[] = [];
+      handlers[type]({ ...event, waitUntil: (p: Promise<unknown>) => waits.push(p) });
+      await Promise.all(waits);
+    };
+    const pushOf = (payload: object) => ({ data: { json: () => payload } });
+    const clickOf = (payload: object) => ({ notification: { data: payload, close: () => undefined } });
+    const setup = setupNotice({ id: "s1", direction: "long", close: 4000, closedAt: Date.UTC(2026, 11, 7, 14, 15) / 1000, trigger: "break of structure" });
+    const old = tradeAlarm({ id: "t1", direction: "short", entry: 4000, stop_loss: 4010, take_profit: 3970 }, 2);
+
+    windows = [win(true)];
+    await fire("push", pushOf(setup));
+    check("on the phone a setup notice is not sticky, buzzes once, and does not start the alarm in the open app", shown.length === 1 && shown[0].title === setup.title && shown[0].opts.requireInteraction === false && shown[0].opts.renotify === false && shown[0].opts.vibrate.length === 1 && shown[0].opts.tag === "setup-s1" && posted.length === 1 && posted[0].type === "dts-notice");
+    await fire("push", pushOf(old));
+    check("an alarm of the old kind still arrives as it did: sticky, a long buzz, and the open app rings (going back one deployment works)", shown.length === 2 && shown[1].opts.requireInteraction === true && shown[1].opts.renotify === true && shown[1].opts.vibrate.length === 16 && posted.length === 2 && posted[1].type === "dts-alarm");
+
+    posted.length = 0;
+    await fire("notificationclick", clickOf(setup));
+    check("tapping a setup notice takes the window that is already open to the notice's chart", navigated.join() === setup.url && opened.length === 0 && acked.length === 0 && posted.length === 0);
+    windows = [win(false)];
+    await fire("notificationclick", clickOf(setup));
+    check("…a window the worker may not navigate is asked to go there itself", navigated.length === 1 && posted.length === 1 && posted[0].type === "dts-open" && posted[0].url === setup.url && opened.length === 0);
+    windows = [];
+    await fire("notificationclick", clickOf(setup));
+    check("…and with no window open, one is opened on that chart", opened.join() === setup.url);
+    windows = [win(true)];
+    posted.length = 0;
+    await fire("notificationclick", clickOf(old));
+    check("tapping an alarm of the old kind still acknowledges it and brings the app forward without moving it", acked.join() === "/api/push/ack" && posted.length === 1 && posted[0].type === "dts-ack" && navigated.length === 1 && opened.length === 1);
+  }
+
+  // Telegram refuses the formatting: the same note goes out again as plain text
+  {
+    const note = noteOf(setups[0].i)!;
+    const realFetch = globalThis.fetch;
+    const env = { token: process.env.TELEGRAM_BOT_TOKEN, chat: process.env.TELEGRAM_CHAT_ID };
+    process.env.TELEGRAM_BOT_TOKEN = "check";
+    process.env.TELEGRAM_CHAT_ID = "1";
+    const sent: { text: string; parse_mode?: string }[] = [];
+    const answer = (statuses: number[]) => {
+      sent.length = 0;
+      globalThis.fetch = ((_url: unknown, init?: { body?: unknown }) => {
+        sent.push(JSON.parse(String(init?.body)) as { text: string; parse_mode?: string });
+        const status = statuses[sent.length - 1] ?? 200;
+        return Promise.resolve({ ok: status === 200, status, text: () => Promise.resolve("Bad Request: can't parse entities") });
+      }) as typeof fetch;
+    };
+    try {
+      answer([200]);
+      await sendSetupAlert(note);
+      check("a note is sent once, formatted", sent.length === 1 && sent[0].parse_mode === "Markdown" && sent[0].text === setupMessage(note));
+      answer([400, 200]);
+      await sendSetupAlert(note);
+      check("when Telegram refuses the formatting, the same note is sent again as plain text", sent.length === 2 && sent[0].parse_mode === "Markdown" && sent[1].parse_mode === undefined && sent[1].text === setupMessage(note, true) && !MARKS.test(sent[1].text));
+      answer([500]);
+      const failedSend = await sendSetupAlert(note).then(() => null, (e: Error) => e.message);
+      check("any other failure is reported, not sent twice", sent.length === 1 && !!failedSend?.startsWith("Telegram 500"));
+    } finally {
+      globalThis.fetch = realFetch;
+      if (env.token === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+      else process.env.TELEGRAM_BOT_TOKEN = env.token;
+      if (env.chat === undefined) delete process.env.TELEGRAM_CHAT_ID;
+      else process.env.TELEGRAM_CHAT_ID = env.chat;
+    }
+  }
+
+  if (PREVIEW) {
+    // three notes as they would be sent, from the generated market (its prices and dates are made up)
+    const rich = (x: (typeof setups)[number]) => { const t = setupMessage(noteOf(x.i)!, true); return !t.includes("no support/resistance zone before") && !t.includes("supply and demand: none"); };
+    const structural = (x: (typeof setups)[number]) => x.s.setup!.stopBasis === "swing" || x.s.setup!.stopBasis === "zone";
+    const longs = setups.filter((x) => x.s.setup!.direction === "long" && structural(x));
+    const shorts = setups.filter((x) => x.s.setup!.direction === "short");
+    const buyAt = longs.find(rich) ?? longs[0];
+    const sellAt = shorts.find((x) => x.s.setup!.stopBasis === "furthest") ?? shorts[0];
+    const lateAt = setups.find((x) => structural(x) && x.i !== buyAt.i && noteOf(x.i, true) != null)!;
+    const line = "─".repeat(60);
+    say("Three setup notes from the generated test market (prices and dates are made up).");
+    say("Shown as plain text; in Telegram the headings are bold and the prices can be tapped to copy.\n");
+    say(`${line}\n1. A buy-side setup\n${line}\n${setupMessage(noteOf(buyAt.i)!, true)}\n`);
+    say(`${line}\n2. A sell-side setup whose level was set at the system's maximum distance\n${line}\n${setupMessage(noteOf(sellAt.i)!, true)}\n`);
+    say(`${line}\n3. A setup found late\n${line}\n${setupMessage(noteOf(lateAt.i, true)!, true)}\n`);
+    say(`${line}\n(${passed} checks passed, ${failed} failed)`);
+  } else {
+    console.log(`\n${passed} passed, ${failed} failed`);
+  }
+  if (failed > 0) process.exit(1);
+})();

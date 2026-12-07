@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { isLiveSignal, type Signal } from "@/lib/types";
+import { RECORD_END_WORDS, recordEnd, type RecordEnd } from "@/lib/analysis/record";
 
 const fmtTime = (iso: string) =>
   new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
@@ -10,17 +11,24 @@ const signedR = (r: number | null) => (r == null ? "" : `${r >= 0 ? "+" : "−"}
 
 const strategyName = (s: Signal) => (isLiveSignal(s) ? "Trend scalp" : `${s.strategy} (removed strategy)`);
 
-/** Closed trades of the live rules: how many, how many won, and the total in R. */
+/**
+ * Setups of the live rules whose silent record has ended, as if each had been
+ * taken: how many, how each ended, and the total in R. The split is shown
+ * instead of one "won" number, because a setup that only reached the profit
+ * lock counts as won in its row.
+ */
 function record(signals: Signal[]) {
   const closed = signals.filter((s) => isLiveSignal(s) && s.outcome != null && s.outcome_r != null);
   if (closed.length === 0) return null;
-  const won = closed.filter((s) => (s.outcome_r ?? 0) > 0).length;
+  const ends: Record<RecordEnd, number> = { target: 0, lock: 0, level: 0, time: 0 };
+  for (const s of closed) ends[recordEnd(s) ?? "time"]++;
   const total = closed.reduce((sum, s) => sum + (s.outcome_r ?? 0), 0);
-  return { closed: closed.length, won, total };
+  return { closed: closed.length, ends, total };
 }
 
 /**
- * Signal feed. Reads the signals written by the scanner via /api/signals
+ * The feed of potential setups and how each went when followed silently, as
+ * if taken. Reads the rows written by the scanner via /api/signals
  * (service role server-side; the anon key never sees them). Signals from the
  * strategies that were removed stay in the list, marked as such, until they
  * drop off the end.
@@ -54,32 +62,41 @@ export default function SignalFeed() {
   return (
     <div className="rounded-lg border border-neutral-800 bg-neutral-900 p-4">
       <div className="mb-3 flex items-baseline justify-between">
-        <h2 className="text-sm font-semibold text-neutral-100">Signal feed</h2>
+        <h2 className="text-sm font-semibold text-neutral-100">Potential setups</h2>
         {stats && (
-          <span className="text-[10px] text-neutral-400">
-            {stats.won}/{stats.closed} won · {signedR(stats.total)}
+          <span className="text-right text-[10px] text-neutral-400">
+            {stats.closed} followed as if taken: {stats.ends.target} reached 1:3 · {stats.ends.lock} profit lock · {stats.ends.level} hit the level · {stats.ends.time} ran out of time · {signedR(stats.total)}
           </span>
         )}
       </div>
       {error && <p className="text-xs text-amber-400">{error}</p>}
-      {!error && signals?.length === 0 && <p className="text-xs text-neutral-500">No signals yet.</p>}
+      {!error && signals?.length === 0 && <p className="text-xs text-neutral-500">No setups yet.</p>}
       <ul className="space-y-2">
         {signals?.map((s) => {
           const live = isLiveSignal(s);
           const hasLevels = s.stop_loss > 0;
           const risk = Math.abs(s.entry - s.stop_loss);
+          const end = recordEnd(s);
           return (
             <li key={s.id} className={`rounded border border-neutral-800 bg-neutral-950 p-2 text-xs ${live ? "" : "opacity-60"}`}>
               <div className="flex justify-between gap-2">
                 <span className="font-medium text-neutral-200">
                   {s.pair.replace("_", "/")}{" "}
-                  <span className={s.direction === "long" ? "text-teal-400" : "text-red-400"}>{s.direction === "long" ? "BUY" : "SELL"}</span>
+                  <span className={s.direction === "long" ? "text-teal-400" : "text-red-400"}>{live ? (s.direction === "long" ? "buy side" : "sell side") : s.direction === "long" ? "BUY" : "SELL"}</span>
                 </span>
                 <span className="text-right text-neutral-500">
                   {fmtTime(s.created_at)} · {strategyName(s)}
                 </span>
               </div>
-              {hasLevels && (
+              {hasLevels && live && (
+                <div className="mt-1 font-mono text-neutral-400">
+                  From {px(s.entry)} · level {px(s.stop_loss)} ({px(risk)} away)
+                  {s.take_profit > 0 ? ` · 1:${s.r_multiple != null ? s.r_multiple.toFixed(0) : "3"} level ${px(s.take_profit)}` : ""}
+                </div>
+              )}
+              {/* a setup's stored target text is the silent record's own rule (other code reads it), so only where the level comes from is shown */}
+              {live && s.sl_basis && <div className="mt-0.5 text-neutral-500">Level: {s.sl_basis}</div>}
+              {hasLevels && !live && (
                 <div className="mt-1 font-mono text-neutral-400">
                   E {px(s.entry)} · SL {px(s.stop_loss)}
                   {s.take_profit > 0 ? ` · TP ${px(s.take_profit)}` : ""}
@@ -87,24 +104,19 @@ export default function SignalFeed() {
                   {s.trail_distance != null && !s.outcome && s.trail_stop != null && ` · stop now ${px(s.trail_stop)}`}
                 </div>
               )}
-              {hasLevels && s.take_profit > 0 && (
-                <div className="mt-0.5 text-neutral-300">
-                  Risk ${px(risk)} per ounce → make ${px(Math.abs(s.take_profit - s.entry))}
-                </div>
-              )}
-              {(s.sl_basis || s.tp_basis) && (
+              {!live && (s.sl_basis || s.tp_basis) && (
                 <div className="mt-0.5 text-neutral-500">
                   Stop {s.sl_basis ?? "—"} · target {s.tp_basis ?? "—"}
                 </div>
               )}
               {s.outcome ? (
                 <div className={`mt-1 font-medium ${(s.outcome_r ?? 0) > 0 ? "text-teal-400" : (s.outcome_r ?? 0) < 0 ? "text-red-400" : "text-neutral-500"}`}>
-                  ↳ {s.outcome === "win" ? "Closed in profit" : s.outcome === "loss" ? "Stopped out" : "Closed at the time limit"}
+                  ↳ {live && end ? `As if taken: ${RECORD_END_WORDS[end]}` : s.outcome === "win" ? "Closed in profit" : s.outcome === "loss" ? "Stopped out" : "Closed at the time limit"}
                   {s.outcome_price != null ? ` at ${px(s.outcome_price)}` : ""} · {signedR(s.outcome_r)}
                   {s.outcome_at && ` · ${fmtTime(s.outcome_at)}`}
                 </div>
               ) : (
-                hasLevels && <div className="mt-1 text-neutral-600">↳ open</div>
+                hasLevels && <div className="mt-1 text-neutral-600">↳ {live ? "being followed silently" : "open"}</div>
               )}
             </li>
           );

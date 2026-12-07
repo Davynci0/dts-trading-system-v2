@@ -1,5 +1,13 @@
 # DTS — Gold Trading System
 
+> **Since 7 December 2026 DTS flags potential setups; it does not send trade signals.** The owner's
+> words: "It tells me there is a potential setup here, sends it to me, and I analyse it myself or use
+> AI. It's not a system to take the trades." See
+> [Setup alerts, not trade signals](#setup-alerts-not-trade-signals-7-december-2026). The rules that
+> find a setup are unchanged, and the sections below still describe them; where they say a signal is
+> "sent", a stop "is moved" or a trade "is closed", read: the setup is flagged, and then followed
+> silently, as if taken, so its result can be counted.
+
 Signal-only gold (XAU/USD) trading system: a **market-structure scalp on the 15-minute chart**
 ("the trend scalp"). One trade at a time, a **1:3** target with a **profit lock**, every trade
 closed within **five hours**, with **support and resistance zones** deciding where not to enter
@@ -29,6 +37,55 @@ The owner's standing requirements for the system and for how it is tested are in
 
 **Stack:** Next.js (App Router, single deployable on Vercel) · OANDA v20 (data) ·
 Supabase (auth + persistence) · Telegram Bot API (alerts).
+
+## Setup alerts, not trade signals (7 December 2026)
+
+**What is sent.** When a 15-minute candle completes a setup, one note goes to Telegram and one calm
+notice to the phone. The note says "POTENTIAL SETUP … a flag for your own analysis, not a trade",
+then: what happened, the candle's close and time, the trend, the six confirmations by name (met or
+not), the level where the idea is wrong, a 1:3 reference level, support/resistance zones in the way,
+fresh 1-hour supply and demand, range position, 1-hour ADX, the candle's size, what was **not**
+checked (news, the dollar, other markets), and a link to the chart as it stood. It gives no position
+size and nothing to do afterwards. When the first level was set at the system's minimum or maximum
+distance instead of at a structure level, the note says so and names the structure level separately.
+Three sample notes: `npx tsx --tsconfig tsconfig.json scripts/verify-trend.ts --preview`.
+
+**What is no longer sent or done.** No "move your stop now" message, no five-minute alarm, no red
+full-screen alarm in the app, and no auto-execution: nothing outside `lib/autotrade.ts` and the
+checks refers to it any more (a check holds that). The old message, alarm and order code are still
+in their files, unused, so that going back one deployment works.
+
+**The silent record.** Each flagged setup is still stored and followed for five hours exactly as the
+backtest follows a trade, profit lock included, and its result goes in the feed "as if taken". The
+feed shows how each one ended — reached 1:3 / closed at the profit lock / hit the first level / ran
+out of time — instead of one "won" number, because a setup that only reached the profit lock counts
+as won in its row.
+
+**How good the setups are** (`scripts/setup-quality.ts`, then `python3 scripts/setup-quality.py`;
+as if live, to 4 December 2026, the usual 15-minute chart, flat costs in the record):
+
+| window | setups | a trading day | reached 1:3 | profit lock | first level | out of time | counted won | record |
+|---|---|---|---|---|---|---|---|---|
+| 5 years | 729 | 0.56 | 10% | 44% | 26% | 20% | 69% | +218.2R |
+| 1 year | 348 | 1.33 | 12% | 43% | 28% | 17% | 69% | +114.2R |
+| 3 months | 86 | 1.32 | 12% | 45% | 24% | 19% | 70% | +34.3R |
+| 2 weeks | 14 | 1.40 | 2 of 14 | 4 | 5 | 3 | 9 of 14 | +4.7R |
+| 1 week | 8 | 1.60 | 1 of 8 | 2 | 4 | 1 | 4 of 8 | −0.3R |
+
+With no stop moved at all (the bare path, which is what matters to someone who decides for
+themselves): over five years 54% of setups reached +1R before the first level, 15% reached the 1:3
+level, and for 34% the level came first; the longest run of "level first" setups in a row was 7. On
+the two charts that start 5 and 10 minutes later the same rules do worse: 50% reached +1R first, 12 to
+13% reached 1:3, 38% level first, and the record is +81.3R and +82.8R, not +218.2R.
+
+**A grade was looked for and not found.** Two tests, each written down before its result was read,
+asked whether anything the note says — confirmations, where the level comes from, zones in the way,
+range position, ADX, candle size, which entry, the hours, the side — tells the setups that work from
+the ones that fail. In both, the reading (or a points score of readings) was chosen every three months
+from the three years before, on all three charts. Grade A did not beat grade B: −12, −3 and −7 points
+on the three charts in the first test, +5, −5 and −7 in the second. This agrees with the studies of 2
+December 2026 (45 readings, three learned models). So the note carries **no grade**: one would be
+noise. The numbers above are what a flag is worth; the judgement is the owner's.
 
 ## Setup
 
@@ -790,6 +847,9 @@ sent before 11:00 UTC that day are no longer shown in the feed (`lib/fresh.ts`).
 deleted; the scanner's own rules still read them.
 
 ## Auto-execution on TradeLocker — off unless switched on (1 December 2026)
+
+> **Not reachable since 7 December 2026.** The scanner and the settlement no longer call this code,
+> whatever is set in the hosting environment. The section is kept as the record of what it did.
 
 By default the system only sends signals and the owner places the trades. `lib/autotrade.ts` can
 place them on a TradeLocker account instead: the order goes out with the signal (market, with

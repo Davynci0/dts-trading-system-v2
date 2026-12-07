@@ -3,14 +3,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 /**
- * The trade alarm in the app.
+ * The phone notices in the app.
  *
- *  - "Alarm on" asks for notifications and registers this device, so a new
- *    trade is pushed to it also when the app is closed (lib/push.ts): at once,
- *    and again every minute for five minutes until the notification is tapped.
- *  - While the app is OPEN it also sounds its own alarm: a tone that starts
- *    quiet and gets louder and faster over five minutes, with the trade on
- *    screen, until "I'm on it" is pressed.
+ *  - "Turn setup notices on" asks for notifications and registers this device, so a
+ *    potential setup is pushed to it also when the app is closed (lib/push.ts).
+ *    Since 7 December 2026 that is ONE calm notice: nothing repeats, and the
+ *    open app does not ring — it shows the notice as a line of text.
+ *  - The red full-screen alarm with its rising tone is still here for a
+ *    "trade" push, which only a server from before that date sends (going back
+ *    one deployment still works). Nothing sends one now, and the app no longer
+ *    starts the alarm by itself from the feed.
  *
  * A web app cannot override Do Not Disturb or the silent switch, and cannot
  * set the phone's volume. The tone here is played as media, so with the app
@@ -156,28 +158,21 @@ export default function AlarmCenter() {
       .catch(() => setReady(false))
       .finally(device);
     const onMessage = (e: MessageEvent) => {
-      const m = e.data as { type?: string; data?: { kind?: string; title?: string; body?: string; signalId?: string } } | null;
-      if (m?.type === "dts-alarm" && m.data && m.data.kind !== "stop") ring({ title: m.data.title ?? "Trade open", body: m.data.body ?? "", signalId: m.data.signalId, startedAt: Date.now() });
+      const m = e.data as { type?: string; url?: string; data?: { kind?: string; title?: string; body?: string; signalId?: string } } | null;
+      // only the alarm of a server from before 7 December 2026 rings; a setup notice never does
+      if (m?.type === "dts-alarm" && m.data?.kind === "trade") ring({ title: m.data.title ?? "Trade open", body: m.data.body ?? "", signalId: m.data.signalId, startedAt: Date.now() });
+      // a setup notice that arrives while the app is open: a line of text, no sound
+      if (m?.type === "dts-notice" && m.data) setNote([m.data.title, m.data.body].filter(Boolean).join(" — "));
+      // the notice was tapped and the service worker could not take this window to its chart itself
+      if (m?.type === "dts-open" && typeof m.url === "string" && /^\/(?!\/)/.test(m.url)) window.location.assign(m.url);
       if (m?.type === "dts-ack") {
         silence();
         setAlarm(null);
       }
     };
     navigator.serviceWorker.addEventListener("message", onMessage);
-    // the open app also finds a new trade by itself, in case the push is late or was never allowed
-    const look = () =>
-      fetch("/api/signals")
-        .then((r) => r.json())
-        .then((j: { signals?: { id: string; created_at: string; direction: string; entry: number; stop_loss: number; take_profit: number; outcome: string | null; status: string }[] }) => {
-          const s = (j.signals ?? []).find((x) => x.status === "active" && !x.outcome && Date.now() - Date.parse(x.created_at) < ALARM_MS);
-          if (s && !cancelled) ring({ title: `🚨 TRADE OPEN — ${s.direction === "long" ? "BUY" : "SELL"} GOLD`, body: `Entry ${s.entry.toFixed(2)} · Stop ${s.stop_loss.toFixed(2)} · Target ${s.take_profit.toFixed(2)}`, signalId: s.id, startedAt: Date.parse(s.created_at) });
-        })
-        .catch(() => undefined);
-    look();
-    const poll = setInterval(look, 20_000);
     return () => {
       cancelled = true;
-      clearInterval(poll);
       navigator.serviceWorker.removeEventListener("message", onMessage);
       silence();
     };
@@ -197,7 +192,7 @@ export default function AlarmCenter() {
     setNote(null);
     unlock();
     try {
-      if (!publicKey.current) throw new Error("the alarm is not set up on the server yet");
+      if (!publicKey.current) throw new Error("notices are not set up on the server yet");
       const permission = await Notification.requestPermission();
       if (permission !== "granted") throw new Error("notifications are blocked for this app — allow them in the phone's settings");
       const reg = await navigator.serviceWorker.ready;
@@ -205,7 +200,7 @@ export default function AlarmCenter() {
       const res = await fetch("/api/push", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ subscription: sub.toJSON() }) });
       if (!res.ok) throw new Error("this device could not be registered");
       setOn(true);
-      setNote("Alarm on. Press Test to hear it.");
+      setNote("On. Press Test to see a sample setup notice.");
     } catch (e) {
       setNote((e as Error).message);
     }
@@ -222,21 +217,25 @@ export default function AlarmCenter() {
         await sub.unsubscribe();
       }
       setOn(false);
-      setNote("Alarm off on this device.");
+      setNote("Notices off on this device.");
     } catch {
-      setNote("could not turn the alarm off");
+      setNote("could not turn the notices off");
     }
     setBusy(false);
   };
 
   const test = async () => {
-    unlock();
     setNote(null);
     const reg = await navigator.serviceWorker.getRegistration();
     const sub = await reg?.pushManager.getSubscription();
-    // the tone starts here at once; the notification follows from the server
-    ring({ title: "🔔 TEST ALARM", body: "This is how a trade alarm sounds while the app is open. It gets louder each minute.", startedAt: Date.now() });
-    if (sub) await fetch("/api/push/test", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ endpoint: sub.endpoint }) }).catch(() => undefined);
+    // a sample setup notice from the server: it arrives once and nothing rings
+    if (!sub) {
+      setNote("This device is not registered — turn it off and on again.");
+      return;
+    }
+    const res = await fetch("/api/push/test", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ endpoint: sub.endpoint }) }).catch(() => null);
+    const sent = res ? ((await res.json().catch(() => null)) as { ok?: boolean } | null)?.ok === true : false;
+    setNote(sent ? "Test notice sent — it arrives once, like a setup notice, and nothing rings." : "The test notice could not be sent.");
   };
 
   const btn = "rounded border px-2 py-0.5 text-xs disabled:opacity-50";
@@ -244,17 +243,17 @@ export default function AlarmCenter() {
     <>
       <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-400">
         {!supported ? (
-          <span>{ios && !standalone ? "For alarms: Share → Add to Home Screen, then open the app from there" : "This browser cannot receive alarms"}</span>
+          <span>{ios && !standalone ? "For notices: Share → Add to Home Screen, then open the app from there" : "This browser cannot receive notices"}</span>
         ) : ready === false ? (
-          <span>Alarm not set up on the server yet</span>
+          <span>Notices not set up on the server yet</span>
         ) : on ? (
           <>
-            <span className="text-emerald-400">● Alarm on</span>
+            <span className="text-emerald-400">● Setup notices on</span>
             <button className={`${btn} border-neutral-700 hover:bg-neutral-800`} onClick={test}>Test</button>
             <button className={`${btn} border-neutral-800 text-neutral-500 hover:bg-neutral-900`} onClick={turnOff} disabled={busy}>Turn off</button>
           </>
         ) : (
-          <button className={`${btn} border-amber-500 text-amber-300 hover:bg-amber-500/10`} onClick={turnOn} disabled={busy || ready === null}>🔔 Turn the trade alarm on</button>
+          <button className={`${btn} border-amber-500 text-amber-300 hover:bg-amber-500/10`} onClick={turnOn} disabled={busy || ready === null}>🔔 Turn setup notices on</button>
         )}
         {supported && !standalone && <span className="text-neutral-500">{ios ? "Install: Share → Add to Home Screen" : "Install: browser menu → Add to Home screen"}</span>}
         {note && <span className="text-neutral-300">{note}</span>}

@@ -53,7 +53,7 @@ export default function AskAIButton() {
       {open && (
         <div className="absolute right-4 top-14 z-20 w-96 rounded-lg border border-neutral-700 bg-neutral-900 p-4 shadow-xl">
           <div className="mb-2 flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-neutral-100">Gemini 3 Flash · chart read</h3>
+            <h3 className="text-sm font-semibold text-neutral-100">AI chart read</h3>
             <button
               onClick={() => setOpen(false)}
               className="text-neutral-400 hover:text-neutral-200"

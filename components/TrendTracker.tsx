@@ -64,8 +64,9 @@ const shape = (t: number) => (t === 1 ? "bullish" : t === -1 ? "bearish" : "not 
 
 /**
  * The system at a glance: what it is waiting for in one sentence, the
- * conditions that are still missing, and the open trade with the time it has
- * left. The conditions already met, the levels and the rules are folded away.
+ * conditions that are still missing, and the setup it is following silently
+ * ("as if taken") with the time that record has left. The conditions already
+ * met, the levels and the rules are folded away.
  */
 export default function TrendTracker({ trend, signals, price, digits = 2 }: { trend: TrendSummary | null; signals: Signal[]; price: number | null; digits?: number }) {
   const px = (n: number) => n.toFixed(digits);
@@ -75,12 +76,12 @@ export default function TrendTracker({ trend, signals, price, digits = 2 }: { tr
   const headline = !trend
     ? null
     : open
-      ? { text: "A trade is open — no new signal until it closes", tone: "text-sky-300" }
+      ? { text: "A setup is being followed silently — no new flag until its record ends", tone: "text-sky-300" }
       : trend.setup
-        ? { text: `${trend.setup.direction === "long" ? "Buy" : "Sell"} signal on the last 15-minute candle (${trend.setup.trigger})`, tone: trend.setup.direction === "long" ? "text-emerald-400" : "text-rose-400" }
+        ? { text: `Potential ${trend.setup.direction === "long" ? "buy" : "sell"} setup on the last 15-minute candle (${trend.setup.trigger}) — a flag for your own analysis, not a trade`, tone: trend.setup.direction === "long" ? "text-emerald-400" : "text-rose-400" }
         : trend.blocked
-          ? { text: `No trade right now: ${trend.blocked}.`, tone: "text-amber-400" }
-          : { text: `Ready — waiting for a ${trend.side === "long" ? "buy" : "sell"} entry on a 15-minute candle.`, tone: "text-emerald-300" };
+          ? { text: `Nothing to flag right now: ${trend.blocked}.`, tone: "text-amber-400" }
+          : { text: `Ready — waiting for a ${trend.side === "long" ? "buy" : "sell"}-side setup candle on the 15-minute chart.`, tone: "text-emerald-300" };
   const up = trend?.dailyTrend === 1;
   // the level a new trade's stop would go beyond: the low (buy) / high (sell) of the last two candles
   const stopSwing = trend?.stopLevel ?? null;
@@ -133,25 +134,26 @@ export default function TrendTracker({ trend, signals, price, digits = 2 }: { tr
             <div className="mb-3 rounded border border-sky-900/60 bg-sky-950/30 p-2 text-xs">
               <div className="flex items-baseline justify-between">
                 <span className={`font-medium ${open.direction === "long" ? "text-emerald-400" : "text-rose-400"}`}>
-                  {open.direction === "long" ? "BUY" : "SELL"} open at {px(open.entry)}
+                  {open.direction === "long" ? "Buy" : "Sell"}-side setup, followed from {px(open.entry)}
                 </span>
                 <span className="text-[10px] text-neutral-500">since {when(open.created_at)}</span>
               </div>
               <div className="mt-1 font-mono text-neutral-300">
-                SL {px(open.trail_stop ?? open.stop_loss)} · TP {px(open.take_profit)}
+                Level {open.direction === "long" ? "below" : "above"} {px(open.trail_stop ?? open.stop_loss)} · 1:{trend.targetR} level {px(open.take_profit)}
               </div>
               {open.trail_stop != null ? (
-                <div className="mt-0.5 font-mono text-emerald-300">Stop moved from {px(open.stop_loss)} — profit locked</div>
+                <div className="mt-0.5 font-mono text-emerald-300">The record&apos;s level moved from {px(open.stop_loss)} — it now ends in profit</div>
               ) : (
                 <div className="mt-0.5 text-[10px] text-neutral-400">
-                  At {px(open.entry + (open.direction === "long" ? 1 : -1) * lockOf(open.tp_basis).at * Math.abs(open.entry - open.stop_loss))} the stop moves to{" "}
-                  {px(open.entry + (open.direction === "long" ? 1 : -1) * lockOf(open.tp_basis).to * Math.abs(open.entry - open.stop_loss))}
+                  At {px(open.entry + (open.direction === "long" ? 1 : -1) * lockOf(open.tp_basis).at * Math.abs(open.entry - open.stop_loss))} the record moves its level to{" "}
+                  {px(open.entry + (open.direction === "long" ? 1 : -1) * lockOf(open.tp_basis).to * Math.abs(open.entry - open.stop_loss))}, the way the backtest does
                 </div>
               )}
               <div className="mt-0.5 text-[10px] text-neutral-400">
                 {price != null && `Now ${px(price)} · ${(((open.direction === "long" ? 1 : -1) * (price - open.entry)) / Math.abs(open.entry - open.stop_loss)).toFixed(2)}R · `}
-                closes at market by {clock(new Date(open.created_at).getTime() + trend.holdHours * 3600_000)} if neither is hit
+                the record ends by {clock(new Date(open.created_at).getTime() + trend.holdHours * 3600_000)} if neither level is reached
               </div>
+              <div className="mt-0.5 text-[10px] text-neutral-500">Followed silently, as if taken — a flag for your own analysis, not a trade.</div>
             </div>
           )}
 

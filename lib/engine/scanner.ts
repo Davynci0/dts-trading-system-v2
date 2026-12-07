@@ -2,12 +2,11 @@ import type { Candle, Pair, SignalDirection, StrategyId } from "@/lib/types";
 import { STRATEGY_IDS, strategyOf, TREND_KEY_PREFIX, TREND_STRATEGY } from "@/lib/types";
 import { fetchCandles } from "@/lib/oanda";
 import { readMeter } from "@/lib/engine/meter";
-import { pushAll, tradeAlarm } from "@/lib/push";
-import { autoOpen } from "@/lib/autotrade";
-import { lockOf } from "@/lib/analysis/lock";
+import { pushAll, setupNotice } from "@/lib/push";
 import { LATE_LOCK, LIVE_LOCK, lockSentence } from "@/lib/engine/outcomes";
 import type { MeterReading } from "@/lib/analysis/meter";
-import { EXECUTION_BAR_SECONDS, EXECUTION_TIMEFRAME, SCAN_HISTORY } from "@/lib/analysis/execution";
+import { describeSetup } from "@/lib/analysis/describe";
+import { closedCandles, EXECUTION_BAR_SECONDS, EXECUTION_TIMEFRAME, SCAN_HISTORY } from "@/lib/analysis/execution";
 import {
   buildTrendSeries,
   trendStateAt,
@@ -23,9 +22,11 @@ import {
   reentryBlock,
   type LastEntry,
   type TrendSetup,
+  type TrendState,
 } from "@/lib/analysis/trend";
 import { scoreOpenSignals } from "@/lib/engine/outcomes";
-import { sendTrendSignal } from "@/lib/telegram";
+import { sendSetupAlert, type SetupNote } from "@/lib/telegram";
+import { chartPath, SITE_URL } from "@/lib/site";
 import { createAdminClient } from "@/lib/supabase/admin";
 
 export interface ScanEvent {
@@ -41,22 +42,6 @@ export interface ScanSummary {
   units: number;
   events: ScanEvent[];
 }
-
-/** Share of the account one trade risks. One trade is open at a time; the
- *  five-year backtest's worst drawdown was about 5 times the risk of one trade
- *  and its longest losing run 3 trades, so the default is half a percent.
- *  Override with RISK_PCT (e.g. 0.01 for one percent); the older name
- *  FIB_RISK_PCT is still read. */
-export const RISK_PCT = (() => {
-  const raw = Number(process.env.RISK_PCT ?? process.env.FIB_RISK_PCT);
-  return Number.isFinite(raw) && raw > 0 && raw <= 0.05 ? raw : 0.005;
-})();
-
-/** Account size the position size in a signal is worked out from. Override with ACCOUNT_BALANCE. */
-export const ACCOUNT_BALANCE = (() => {
-  const raw = Number(process.env.ACCOUNT_BALANCE);
-  return Number.isFinite(raw) && raw > 0 ? raw : 500;
-})();
 
 /** A signal is entered at the close of its candle. A scan that runs later than
  *  this many minutes after that close (missed runs, the weekend) must not send
@@ -178,11 +163,78 @@ interface Candidate {
   signal: { key: string; direction: SignalDirection; time: number; entry: number };
   /** found on the candle before the newest: its own scan did not send it */
   late: boolean;
+  /** which entry the candle was */
+  trigger: string;
   /** the columns of the stored trade */
   row: { entry: number; stop_loss: number; take_profit: number } & Record<string, unknown>;
   /** the trade in a line, for the scan log */
   describe: string;
   announce: () => Promise<void>;
+}
+
+/**
+ * The columns stored for a setup. `setup` is the setup as the silent record
+ * follows it (re-worked from the latest close when it was found late), `state`
+ * the read of its candle, `candle` that candle, and `meter` the reading that
+ * decides which profit lock the record is followed with (null = it could not
+ * be read: the fast stop). Pure, and unchanged by the move to setup notes — a
+ * check in scripts/verify-trend.ts holds it to what was stored before.
+ */
+export function setupRow(setup: TrendSetup, state: Pick<TrendState, "checks">, candle: { high: number; low: number }, meter: MeterReading | null): { entry: number; stop_loss: number; take_profit: number; r_multiple: number; sl_basis: string; tp_basis: string; confidence: number; confirmations: Record<string, boolean> } {
+  const lock = meter?.late ? LATE_LOCK : LIVE_LOCK;
+  const dirSign = setup.direction === "long" ? 1 : -1;
+  const tradeRisk = Math.abs(setup.entry - setup.stopLoss);
+  const lockTrigger = setup.entry + dirSign * lock.at * tradeRisk;
+  const meterNote = meter
+    ? `${meter.late ? "Later stop" : "Fast stop"}: over the last ${meter.days} days the rules made ${meter.sum >= 0 ? "+" : ""}${meter.sum.toFixed(1)}R on ${meter.trades} closed trades (three 15-minute charts)${meter.late ? " — wins are let run" : " — wins are banked early"}.`
+    : "Fast stop: the meter could not be read.";
+  const holdHours = (TREND_MAX_HOLD_BARS * EXECUTION_BAR_SECONDS) / 3600;
+  return {
+    entry: setup.entry,
+    stop_loss: setup.stopLoss,
+    take_profit: setup.takeProfit,
+    r_multiple: TREND_TARGET_R,
+    sl_basis: describeSetup(setup, candle).stopWhy,
+    tp_basis: `${TREND_TARGET_R} × the risk; ${lockSentence(lock)} (${lockTrigger.toFixed(2)}) — ${meterNote.replace(/\.$/, "")}; closed at market after ${holdHours} hours if neither is hit`,
+    confidence: state.checks.filter((x) => x.met).length,
+    confirmations: { ...Object.fromEntries(state.checks.map((x) => [x.label, x.met])), [`Entry: ${setup.trigger}`]: true },
+  };
+}
+
+/**
+ * The note of a setup (lib/telegram.ts), from the read of its candle: `signal`
+ * is the setup as that candle gave it, `setup` the same — or, found
+ * `lateMinutes` late, re-worked from the latest close, which is where the
+ * silent record starts. Pure.
+ */
+export function setupNoteOf(pair: string, signal: TrendSetup, setup: TrendSetup, state: TrendState, candle: { high: number; low: number }, lateMinutes?: number): SetupNote {
+  const words = describeSetup(setup, candle);
+  return {
+    pair,
+    direction: setup.direction,
+    trigger: setup.trigger,
+    why: words.why,
+    close: signal.entry,
+    closedAt: signal.time,
+    wrongLevel: setup.stopLoss,
+    targetLevel: setup.takeProfit,
+    targetR: TREND_TARGET_R,
+    stopBasis: setup.stopBasis,
+    stopWhy: words.stopWhy,
+    swingName: words.swingName,
+    minRiskAtr: TREND_MIN_RISK_ATR,
+    maxRiskAtr: TREND_MAX_RISK_ATR,
+    trendDays: TREND_DAYS,
+    confirmations: state.confirmations,
+    zones: state.zones,
+    sdZones: state.sdZones,
+    rangePosition: state.rangePosition,
+    adx: state.adx,
+    candleAtr: state.candleAtr,
+    holdHours: (TREND_MAX_HOLD_BARS * EXECUTION_BAR_SECONDS) / 3600,
+    late: lateMinutes == null ? undefined : { minutes: lateMinutes, price: setup.entry },
+    chartUrl: `${SITE_URL}${chartPath(signal.time)}`,
+  };
 }
 
 /**
@@ -196,19 +248,18 @@ interface Candidate {
  */
 export async function runScan(opts: {
   pairs: Pair[];
-  accountBalance?: number;
   sendTelegrams?: boolean;
   now?: number;
   source?: "schedule" | "manual";
   /** read the charts as they stood at `now` and say what would be sent — nothing is stored, settled, logged or sent */
   dryRun?: boolean;
 }): Promise<ScanSummary> {
-  const { pairs, accountBalance = ACCOUNT_BALANCE, sendTelegrams = true, source = "manual", dryRun = false } = opts;
+  const { pairs, sendTelegrams = true, source = "manual", dryRun = false } = opts;
   const now = opts.now ?? Date.now();
   /** a dry run reads the candles that had closed by `now` */
   const to = dryRun && opts.now != null ? new Date(now).toISOString() : undefined;
   // asked for a past moment, the data feed also returns the candle that was still forming then — as it ended up
-  const closedBy = (candles: Candle[], seconds: number) => (to ? candles.filter((c) => c.time + seconds <= now / 1000) : candles);
+  const closedBy = (candles: Candle[], seconds: number) => (to ? closedCandles(candles, seconds, now / 1000) : candles);
   const supabase = createAdminClient();
   const events: ScanEvent[] = [];
   let units = 0;
@@ -309,77 +360,17 @@ export async function runScan(opts: {
           push("error", `the meter could not be read (${(e as Error).message.slice(0, 80)}) — this trade gets the fast stop`);
         }
       }
-      const lock = meter?.late ? LATE_LOCK : LIVE_LOCK;
-      const dirSign = up ? 1 : -1;
-      const tradeRisk = Math.abs(setup.entry - setup.stopLoss);
-      const lockTrigger = setup.entry + dirSign * lock.at * tradeRisk;
-      const lockStop = setup.entry + dirSign * lock.to * tradeRisk;
-      const meterNote = meter
-        ? `${meter.late ? "Later stop" : "Fast stop"}: over the last ${meter.days} days the rules made ${meter.sum >= 0 ? "+" : ""}${meter.sum.toFixed(1)}R on ${meter.trades} closed trades (three 15-minute charts)${meter.late ? " — wins are let run" : " — wins are banked early"}.`
-        : "Fast stop: the meter could not be read.";
-      const hoursOf = (bars: number) => (bars * EXECUTION_BAR_SECONDS) / 3600;
-      const why =
-        setup.trigger === "pullback to the broken level" && setup.level != null
-          ? `price came back to the swing ${up ? "high" : "low"} it broke (${setup.level.toFixed(2)}) and closed back ${up ? "above" : "below"} it — the pullback, not the ${up ? "high" : "low"}`
-          : setup.trigger === "break of structure"
-          ? `the pullback ended — a 15-minute close ${up ? "above the last swing high" : "below the last swing low"}`
-          : [
-              setup.breakoutBars != null ? `a 15-minute close ${up ? "above" : "below"} the ${up ? "high" : "low"} of the last ${hoursOf(setup.breakoutBars)} hours` : null,
-              setup.trigger !== "breakout" ? `a ${up ? "rising" : "falling"} candle ${((c.high - c.low) / setup.atr).toFixed(1)} ATR long` : null,
-            ]
-              .filter(Boolean)
-              .join(", and ");
-      // where the stop comes from, in words
-      const swingName = setup.trigger === "pullback to the broken level" ? `the ${up ? "low" : "high"} of the pullback (${setup.swing.toFixed(2)})` : `the ${up ? "low" : "high"} of the last two candles (${setup.swing.toFixed(2)})`;
-      const stopWhy =
-        setup.stopBasis === "zone" && setup.zone
-          ? `just beyond the ${up ? "support" : "resistance"} zone at ${setup.zone.low.toFixed(2)}–${setup.zone.high.toFixed(2)} (${setup.zone.touches} touches on the 1-hour chart)`
-          : setup.stopBasis === "swing"
-          ? `just beyond ${swingName}`
-          : setup.stopBasis === "nearest"
-            ? `${TREND_MIN_RISK_ATR} ATR away — ${swingName} is closer than that`
-            : `${TREND_MAX_RISK_ATR} ATR away — ${swingName} is further than that`;
-      const holdHours = hoursOf(TREND_MAX_HOLD_BARS);
       const lateMinutes = late ? Math.round((now / 1000 - signal.time) / 60) : undefined;
       // the send rules are applied to the signal itself; what is stored and sent is the trade as it can be entered now
       candidates.push({
         strategy: "trend",
         signal,
         late,
-        row: {
-          entry: setup.entry,
-          stop_loss: setup.stopLoss,
-          take_profit: setup.takeProfit,
-          r_multiple: TREND_TARGET_R,
-          sl_basis: stopWhy,
-          tp_basis: `${TREND_TARGET_R} × the risk; ${lockSentence(lock)} (${lockTrigger.toFixed(2)}) — ${meterNote.replace(/\.$/, "")}; closed at market after ${holdHours} hours if neither is hit`,
-          confidence: state.checks.filter((x) => x.met).length,
-          confirmations: { ...Object.fromEntries(state.checks.map((x) => [x.label, x.met])), [`Entry: ${setup.trigger}`]: true },
-        },
+        trigger: setup.trigger,
+        row: setupRow(setup, state, c, meter),
         describe: `${late ? "recovered late: " : ""}${up ? "buy" : "sell"} at ${setup.entry.toFixed(2)}, stop ${setup.stopLoss.toFixed(2)}, target ${setup.takeProfit.toFixed(2)} (${TREND_TARGET_R}R) — ${setup.trigger}`,
-        announce: () =>
-          sendTrendSignal({
-            pair,
-            direction: setup.direction,
-            entry: setup.entry,
-            stopLoss: setup.stopLoss,
-            takeProfit: setup.takeProfit,
-            trigger: setup.trigger,
-            why,
-            stopWhy,
-            targetR: TREND_TARGET_R,
-            lockTrigger,
-            lockStop,
-            lockAtR: lock.at,
-            lockToR: lock.to,
-            meterNote,
-            holdHours,
-            trendDays: TREND_DAYS,
-            confirmed: setup.confirmed,
-            accountBalance,
-            riskPct: RISK_PCT,
-            lateMinutes,
-          }),
+        // the note: a potential setup with the read behind it — nothing to place, nothing to do afterwards
+        announce: () => sendSetupAlert(setupNoteOf(pair, signal, setup, state, c, lateMinutes)),
       });
       }
     } catch (e) {
@@ -415,13 +406,10 @@ export async function runScan(opts: {
           }
           (known as StoredSignal[] | null)?.unshift({ strategy: c.strategy, variant: c.signal.key, direction: c.signal.direction, status: "active", outcome: null, outcome_at: null, entry: c.row.entry, stop_loss: c.row.stop_loss });
           if (sendTelegrams) await c.announce().catch((e) => push("error", `the trade was recorded but Telegram failed: ${(e as Error).message.slice(0, 120)}`, c.strategy));
-          // the phone alarm: the first of its pushes; the one-minute check repeats it for five minutes
+          // the phone: one calm notice, with no repeats
           if (sendTelegrams && stored?.id) {
-            const rung = await pushAll(supabase!, tradeAlarm({ id: stored.id as string, direction: c.signal.direction, entry: c.row.entry, stop_loss: c.row.stop_loss, take_profit: c.row.take_profit, tp_basis: c.row.tp_basis as string | null }, 1));
-            if (rung.devices) push("watching", `phone alarm sent to ${rung.sent} of ${rung.devices} device${rung.devices === 1 ? "" : "s"}`, c.strategy);
-            // auto-execution on TradeLocker — does nothing unless the owner has switched it on (lib/autotrade.ts)
-            const placed = await autoOpen(supabase!, { id: stored.id as string, direction: c.signal.direction, entry: c.row.entry, stop_loss: c.row.stop_loss, take_profit: c.row.take_profit }, lockOf(c.row.tp_basis as string | null).to);
-            if (placed) push("watching", placed, c.strategy);
+            const told = await pushAll(supabase!, setupNotice({ id: stored.id as string, direction: c.signal.direction, close: c.signal.entry, closedAt: c.signal.time, trigger: c.trigger }));
+            if (told.devices) push("watching", `phone notice sent to ${told.sent} of ${told.devices} device${told.devices === 1 ? "" : "s"}`, c.strategy);
           }
           push("signal", c.describe, c.strategy);
         }

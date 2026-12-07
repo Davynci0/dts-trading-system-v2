@@ -17,3 +17,27 @@ export const EXECUTION_CANDLES = 500;
  * candles behind the 50-day average.
  */
 export const SCAN_HISTORY = { m15: 500, h1: 1000, daily: 300 } as const;
+
+/**
+ * The candles of `seconds` length that had CLOSED by `at` (epoch seconds).
+ * Asked for a past moment, the data feed also returns the candle that was
+ * still forming then — as it ended up; a read of that moment must not see it.
+ */
+export function closedCandles<T extends { time: number }>(candles: T[], seconds: number, at: number): T[] {
+  return candles.filter((c) => c.time + seconds <= at);
+}
+
+/**
+ * The candles of a read at a past moment `at` (epoch seconds; null = now,
+ * nothing is dropped): those of each timeframe that had closed by then — the
+ * rule of the scanner's dry run, used by /api/analysis?to= so that a past
+ * chart shows the read that was made then, not one helped by the 1-hour and
+ * daily candles that were still forming.
+ */
+export function pastRead<T extends { time: number }>(c: { m15: T[]; h1: T[]; daily: T[]; h4: T[] }, at: number | null): { data: { m15: T[]; h1: T[]; daily: T[] }; h4: T[] } {
+  if (at == null) return { data: { m15: c.m15, h1: c.h1, daily: c.daily }, h4: c.h4 };
+  return {
+    data: { m15: closedCandles(c.m15, EXECUTION_BAR_SECONDS, at), h1: closedCandles(c.h1, 3600, at), daily: closedCandles(c.daily, 86_400, at) },
+    h4: closedCandles(c.h4, 4 * 3600, at),
+  };
+}

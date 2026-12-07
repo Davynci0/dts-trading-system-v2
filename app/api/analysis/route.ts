@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { EXECUTION_CANDLES, EXECUTION_TIMEFRAME, SCAN_HISTORY } from "@/lib/analysis/execution";
+import { EXECUTION_CANDLES, EXECUTION_TIMEFRAME, pastRead, SCAN_HISTORY } from "@/lib/analysis/execution";
 import { buildTrendSeries, emaOf, structureMarks, trendStateAt, TREND_QUIET_HOURS_UTC, TREND_LOCK_AT_R, TREND_LOCK_TO_R, TREND_LATE_LOCK_AT_R, TREND_LATE_LOCK_TO_R, TREND_METER_DAYS, TREND_MAX_HOLD_BARS, TREND_MAX_OPEN, TREND_MAX_RISK_ATR, TREND_MIN_CANDLES, TREND_MIN_H1_CANDLES, TREND_MIN_RISK_ATR, TREND_REENTRY_MINUTES, TREND_REENTRY_R, TREND_SR_DAYS, TREND_SR_TOUCHES, TREND_TARGET_R, TREND_MAX_CANDLE_ATR, TREND_SD_AHEAD_R } from "@/lib/analysis/trend";
 import { fetchScanCandles } from "@/lib/engine/scanner";
 import { fetchCandles } from "@/lib/oanda";
@@ -13,7 +13,8 @@ export const maxDuration = 60;
  * 15-minute candles and the system's read of the last closed one — the daily
  * trend, the 1-hour and 15-minute structure, the last swings, the levels an
  * entry has to close beyond, and the trade when one has just fired. `to`
- * returns the read as it stood at that moment, for reviewing a past setup.
+ * returns the read as it stood at that moment, for reviewing a past setup:
+ * only candles that had CLOSED by then are read, as on the scan that ran then.
  */
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
@@ -39,11 +40,14 @@ export async function GET(req: NextRequest) {
 
   try {
     // the read always uses the scanner's own window, however few candles the chart asked for
-    const [data, h4] = await Promise.all([
+    const [fetched, h4All] = await Promise.all([
       fetchScanCandles(instrument, to, Math.max(count, SCAN_HISTORY.m15)),
       // the 4-hour chart is only shown, never read
       view === "H4" ? fetchCandles({ instrument, granularity: "H4", count: 500, to }).catch(() => [] as Candle[]) : Promise.resolve([] as Candle[]),
     ]);
+    // asked for a past moment, the data feed also returns the 1-hour and daily candles that were still forming then —
+    // as they ended up. The scan that ran at that moment did not have them, so the read of it must not either.
+    const { data, h4 } = pastRead({ ...fetched, h4: h4All }, to ? toMs / 1000 : null);
     const shown = view === "H1" ? data.h1 : view === "H4" ? h4 : data.m15;
     const candles = shown.slice(-count);
     let trend = null;

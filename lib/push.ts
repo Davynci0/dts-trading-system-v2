@@ -1,15 +1,17 @@
 import crypto from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { isLiveSignal } from "@/lib/types";
+import { chartPath, SITE_URL } from "@/lib/site";
 
 /**
- * The trade alarm on the phone: Web Push to every device that installed the
- * app and turned alarms on.
+ * The phone notice: Web Push to every device that installed the app and
+ * turned notices on.
  *
- * A new trade is announced at once and again every minute for five minutes,
- * until the notification is tapped on that device (ALARM_REPEATS pushes in
- * all: the scan sends the first, the one-minute check the others). Each push
- * replaces the one before it and alerts again.
+ * Since 7 December 2026 a potential setup is announced ONCE, calmly
+ * (setupNotice): no repeats, nothing to tap to stop. Until then a new trade
+ * was announced at once and again every minute for five minutes (tradeAlarm,
+ * repeatTradeAlarms — still in this file, no longer called, so that going
+ * back one deployment still works).
  *
  * What a web app cannot do, and this does not pretend to: override Do Not
  * Disturb or the silent switch, or set the phone's volume. The notification
@@ -26,7 +28,7 @@ import { isLiveSignal } from "@/lib/types";
 export const ALARM_REPEATS = 5;
 export const ALARM_MINUTES = 5;
 /** Who a push service may contact about these messages (a VAPID "sub" must be a URL or a mailto). */
-const SUBJECT = "https://dts-trading-system-v2.vercel.app";
+const SUBJECT = SITE_URL;
 
 const b64u = (b: Buffer) => b.toString("base64url");
 const un64 = (s: string) => Buffer.from(s, "base64url");
@@ -43,7 +45,8 @@ export interface VapidKeys {
 }
 /** What the service worker receives (public/sw.js). */
 export interface AlarmPayload {
-  kind: "trade" | "stop" | "test";
+  /** "setup" is the calm notice; "trade" and "stop" are the alarms sent until 7 December 2026 */
+  kind: "setup" | "trade" | "stop" | "test";
   title: string;
   body: string;
   tag: string;
@@ -157,7 +160,23 @@ export async function pushAll(supabase: SupabaseClient, payload: AlarmPayload): 
 
 const px = (n: number) => n.toFixed(2);
 
-/** The alarm text of a trade. */
+/**
+ * The notice of a potential setup: one push, not sticky, no repeats. Tapping
+ * it opens the chart as it stood when the candle closed (`closedAt`, epoch
+ * seconds). It carries no `signalId`: there is nothing to acknowledge.
+ */
+export function setupNotice(s: { id: string; direction: "long" | "short"; close: number; closedAt: number; trigger: string }): AlarmPayload {
+  const at = new Date(s.closedAt * 1000).toISOString().slice(11, 16);
+  return {
+    kind: "setup",
+    title: `Potential setup — gold, ${s.direction === "long" ? "buy" : "sell"} side`,
+    body: `${s.trigger[0].toUpperCase()}${s.trigger.slice(1)}. Candle closed ${at} UTC at ${px(s.close)}. A flag for your own analysis, not a trade.`,
+    tag: `setup-${s.id}`,
+    url: chartPath(s.closedAt),
+  };
+}
+
+/** The alarm text of a trade (not sent since 7 December 2026). */
 export function tradeAlarm(s: { id: string; direction: "long" | "short"; entry: number; stop_loss: number; take_profit: number; tp_basis?: string | null }, n: number): AlarmPayload {
   const later = /touches \+1R/.test(s.tp_basis ?? "");
   return {
