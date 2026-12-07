@@ -83,8 +83,8 @@ export const CHART_COLORS = {
   ema50: "251,146,60", // orange — the 50-EMA
   ema200: "232,121,249", // magenta — the 200-EMA
   ink: "229,231,235",
-  win: "38,166,154",
-  loss: "239,83,80",
+  win: "8,153,129", // TradingView's green and red, as the candles
+  loss: "242,54,69",
 } as const;
 
 const rgba = (rgb: string, alpha: number) => `rgba(${rgb},${alpha})`;
@@ -355,7 +355,7 @@ class OverlayPaneView implements IPrimitivePaneView {
               if (top < 0 || top + H > mediaSize.height) continue;
               if (placed.some((p) => left < p.x1 + 2 && left + w > p.x0 - 2 && top < p.y1 + 1 && top + H > p.y0 - 1)) continue;
               placed.push({ x0: left, y0: top, x1: left + w, y1: top + H });
-              ctx.fillStyle = "rgba(11,14,17,0.88)";
+              ctx.fillStyle = "rgba(19,23,34,0.88)";
               ctx.fillRect(left, top, w, H);
               if (!l.small) {
                 // strategy tags carry their colour as a bar; context tags stay plain

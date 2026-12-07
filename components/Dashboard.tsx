@@ -6,6 +6,7 @@ import SignalFeed from "@/components/SignalFeed";
 import TrendTracker, { type TrendSummary } from "@/components/TrendTracker";
 import AskAIButton from "@/components/AskAIButton";
 import MarketSwitch from "@/components/MarketSwitch";
+import IndicatorsMenu from "@/components/IndicatorsMenu";
 import { strategyOf, PAIRS, type Candle, type Pair, type Signal, type Timeframe } from "@/lib/types";
 import { CHART_COLORS, type OverlayData } from "@/components/chartOverlay";
 
@@ -15,14 +16,16 @@ import { CHART_COLORS, type OverlayData } from "@/components/chartOverlay";
  * is one click away, and the choice is remembered in this browser.
  */
 const LAYERS = [
-  { id: "trend", label: "Next entry", title: "The level the next trade is entered at, and where its stop would go", color: CHART_COLORS.trend, on: true },
-  { id: "position", label: "Open trade", title: "The open trade: entry, stop and target", color: null, on: true },
-  { id: "history", label: "Closed trades", title: "The trades that have closed, with their results", color: null, on: true },
-  { id: "structure", label: "Structure", title: "Market structure: swing highs and lows, breaks of structure", color: CHART_COLORS.ink, on: false },
-  { id: "zones", label: "Support/resistance", title: "Support and resistance zones", color: CHART_COLORS.zone, on: false },
-  { id: "sd", label: "Supply/demand", title: "Fresh 1-hour supply and demand zones", color: CHART_COLORS.demand, on: false },
-  { id: "emas", label: "Averages", title: "Moving averages (20, 50, 200)", color: CHART_COLORS.ema50, on: false },
-  { id: "context", label: "Day levels", title: "Yesterday's high and low, and the no-trade hours", color: CHART_COLORS.muted, on: false },
+  { id: "trend", group: "The system", label: "Next entry", title: "The level the next trade is entered at, and where its stop would go", color: CHART_COLORS.trend, on: true },
+  { id: "position", group: "The system", label: "Open trade", title: "The open trade: entry, stop and target", color: CHART_COLORS.ink, on: true },
+  { id: "history", group: "The system", label: "Closed trades", title: "The trades that have closed, with their results", color: CHART_COLORS.win, on: true },
+  { id: "structure", group: "Indicators", label: "Structure", title: "Market structure: swing highs and lows, breaks of structure", color: CHART_COLORS.ink, on: false },
+  { id: "zones", group: "Indicators", label: "Support/resistance", title: "Support and resistance zones", color: CHART_COLORS.zone, on: false },
+  { id: "sd", group: "Indicators", label: "Supply/demand", title: "Fresh 1-hour supply and demand zones", color: CHART_COLORS.demand, on: false },
+  { id: "emas", group: "Indicators", label: "EMA 20 · 50 · 200", title: "Moving averages (20, 50, 200)", color: CHART_COLORS.ema50, on: false },
+  { id: "context", group: "Indicators", label: "Day levels", title: "Yesterday's high and low", color: CHART_COLORS.muted, on: false },
+  { id: "quiet", group: "Indicators", label: "Quiet hours", title: "The hours in which no new trade is taken", color: CHART_COLORS.muted, on: false },
+  { id: "volume", group: "Chart", label: "Volume", title: "Tick volume from OANDA, along the bottom", color: null, on: true },
 ] as const;
 type LayerId = (typeof LAYERS)[number]["id"];
 const LAYER_DEFAULTS = Object.fromEntries(LAYERS.map((l) => [l.id, l.on])) as Record<LayerId, boolean>;
@@ -58,6 +61,8 @@ function parseLayers(raw: string): Record<LayerId, boolean> {
   try {
     const saved = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
     for (const l of LAYERS) if (typeof saved[l.id] === "boolean") out[l.id] = saved[l.id] as boolean;
+    // "Day levels" used to switch the quiet hours too: a choice saved before they were split keeps both
+    if (typeof saved.quiet !== "boolean" && typeof saved.context === "boolean") out.quiet = saved.context;
   } catch {
     // an unreadable choice: the defaults
   }
@@ -160,7 +165,7 @@ export default function Dashboard() {
     // the stretches of candles that close inside the no-trade hours
     const quiet: NonNullable<OverlayData["quiet"]> = [];
     // (not on the 4-hour chart: its candles are wider than the hours themselves)
-    if (layers.context && marks && view !== "H4") {
+    if (layers.quiet && marks && view !== "H4") {
       const [qa, qb] = marks.quietHoursUtc;
       const two = (h: number) => `${String(h).padStart(2, "0")}:00`;
       let run: { from: number; to: number; bars: number } | null = null;
@@ -327,52 +332,17 @@ export default function Dashboard() {
   }
 
   const price = liveCandle?.close ?? candles[candles.length - 1]?.close ?? null;
+  /** the layers that are on, listed in the chart's legend where each can be hidden */
+  const legendLayers = LAYERS.filter((l) => l.id !== "volume" && layers[l.id]).map((l) => ({
+    id: l.id,
+    label: l.label,
+    color: l.color,
+    onHide: () => writeLayers({ ...layers, [l.id]: false }),
+  }));
 
   return (
     <div className="relative flex h-full flex-col gap-4 p-4 lg:flex-row">
       <div className="flex min-w-0 flex-1 flex-col gap-3">
-        {/* toolbar */}
-        <div className="flex flex-wrap items-center gap-2">
-          <MarketSwitch active="gold" />
-          <div className="flex overflow-hidden rounded border border-neutral-700" role="group" aria-label="Chart timeframe">
-            {VIEWS.map((v) => (
-              <button
-                key={v.id}
-                type="button"
-                onClick={() => changeView(v.id)}
-                aria-pressed={view === v.id}
-                title={v.id === "M15" ? "15-minute chart — the entries are read here" : `${v.label} chart — context`}
-                className={`px-2.5 py-1.5 text-sm transition-colors ${view === v.id ? "bg-neutral-700 text-white" : "bg-neutral-900 text-neutral-400 hover:text-neutral-200"}`}
-              >
-                {v.label}
-              </button>
-            ))}
-          </div>
-          <div className="flex overflow-hidden rounded border border-neutral-700">
-            {LAYERS.map((l) => (
-              <button
-                key={l.id}
-                onClick={() => writeLayers({ ...layers, [l.id]: !layers[l.id] })}
-                aria-pressed={layers[l.id]}
-                title={l.title}
-                className={`flex items-center gap-1.5 px-2 py-1.5 text-xs ${layers[l.id] ? "bg-neutral-800 text-neutral-100" : "bg-neutral-900 text-neutral-600"}`}
-              >
-                {l.color && <span className="inline-block h-2 w-2 rounded-sm" style={{ backgroundColor: `rgb(${l.color})`, opacity: layers[l.id] ? 1 : 0.3 }} />}
-                {l.label}
-              </button>
-            ))}
-          </div>
-          <div className="ml-auto flex items-center gap-2">
-            <button onClick={scanNow} className="rounded border border-neutral-700 bg-neutral-900 px-3 py-1.5 text-sm text-neutral-200 hover:bg-neutral-800">
-              Scan now
-            </button>
-            <button onClick={testTelegram} className="rounded border border-neutral-700 bg-neutral-900 px-3 py-1.5 text-sm text-neutral-200 hover:bg-neutral-800">
-              Test Telegram
-            </button>
-            <AskAIButton />
-          </div>
-        </div>
-
         {asOf && (
           <p className="rounded border border-amber-900/70 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">
             Reviewing the chart as it stood at {new Date(asOf).toUTCString().slice(5, 22)} UTC — live updates are paused.{" "}
@@ -402,13 +372,55 @@ export default function Dashboard() {
         {(telegramStatus || scanStatus) && <p className="font-mono text-xs text-neutral-400">{[telegramStatus, scanStatus].filter(Boolean).join("  ·  ")}</p>}
         {error && <p className="rounded border border-red-900 bg-red-950 px-3 py-2 text-sm text-red-300">{error}</p>}
 
-        {/* chart — takes ~2/3 of the viewport height */}
-        <div className="h-[50vh] min-h-[320px] shrink-0 rounded-lg border border-neutral-800 bg-[#0b0e11] lg:h-[67vh]">
-          {loading && candles.length === 0 ? (
-            <div className="flex h-full items-center justify-center text-sm text-neutral-500">Loading candles…</div>
-          ) : (
-            <Chart candles={candles} overlay={shownOverlay} timeframe={timeframe} liveCandle={liveCandle} viewKey={`${pair}:${view}`} digits={DIGITS} />
-          )}
+        {/* the chart, framed as on TradingView: its toolbar on top — takes ~2/3 of the viewport height */}
+        <div className="flex shrink-0 flex-col rounded-md border border-[#2a2e39] bg-[#131722]">
+          <div className="flex min-h-11 flex-wrap items-center gap-1 border-b border-[#2a2e39] px-1.5 py-1 text-[#d1d4dc]">
+            <MarketSwitch active="gold" variant="toolbar" />
+            <span className="mx-1 h-5 w-px bg-[#2a2e39]" aria-hidden />
+            <div className="flex items-center gap-0.5" role="group" aria-label="Chart timeframe">
+              {VIEWS.map((v) => (
+                <button
+                  key={v.id}
+                  type="button"
+                  onClick={() => changeView(v.id)}
+                  aria-pressed={view === v.id}
+                  title={v.id === "M15" ? "15-minute chart — the entries are read here" : `${v.label} chart — context`}
+                  className={`h-8 rounded px-2 text-sm font-medium transition-colors ${view === v.id ? "bg-[#2a2e39] text-[#2962ff]" : "text-[#d1d4dc] hover:bg-[#2a2e39]"}`}
+                >
+                  {v.label}
+                </button>
+              ))}
+            </div>
+            <span className="mx-1 h-5 w-px bg-[#2a2e39]" aria-hidden />
+            <IndicatorsMenu layers={LAYERS} on={layers} onToggle={(id) => writeLayers({ ...layers, [id]: !layers[id] })} />
+            <div className="ml-auto flex items-center gap-1">
+              <button onClick={scanNow} className="h-8 rounded px-2.5 text-sm text-[#d1d4dc] transition-colors hover:bg-[#2a2e39]">
+                Scan now
+              </button>
+              <button onClick={testTelegram} className="h-8 rounded px-2.5 text-sm text-[#d1d4dc] transition-colors hover:bg-[#2a2e39]">
+                Test Telegram
+              </button>
+              <AskAIButton />
+            </div>
+          </div>
+          {/* the chart keeps its own height however many rows the toolbar wraps to on a phone */}
+          <div className="h-[50vh] min-h-[320px] overflow-hidden rounded-b-md lg:h-[67vh]">
+            {loading && candles.length === 0 ? (
+              <div className="flex h-full items-center justify-center text-sm text-[#787b86]">Loading candles…</div>
+            ) : (
+              <Chart
+                candles={candles}
+                overlay={shownOverlay}
+                timeframe={timeframe}
+                liveCandle={liveCandle}
+                viewKey={`${pair}:${view}`}
+                digits={DIGITS}
+                symbol="XAUUSD"
+                showVolume={layers.volume}
+                layers={legendLayers}
+              />
+            )}
+          </div>
         </div>
       </div>
 

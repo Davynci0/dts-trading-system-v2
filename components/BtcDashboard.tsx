@@ -123,15 +123,19 @@ export default function BtcDashboard() {
   const rules = data?.rules ?? null;
   const price = live?.close ?? data?.price ?? null;
 
-  /** the 4-hour candle still forming, moved by the price now */
+  /** the 4-hour candle still forming, moved by the price now. Its volume is unknown (NaN, drawn
+   *  as no bar): the closed hours leave out the hour now forming, and the live candle is only
+   *  the last 15 minutes. */
   const liveCandle = useMemo<Candle | null>(() => {
     const last = candles[candles.length - 1];
     if (!live || !last || !rules) return null;
     const bucket = Math.floor(live.time / rules.chartSeconds) * rules.chartSeconds;
-    if (bucket === last.time) return { ...last, high: Math.max(last.high, live.high), low: Math.min(last.low, live.low), close: live.close };
-    if (bucket > last.time) return { time: bucket, open: live.open, high: live.high, low: live.low, close: live.close, volume: live.volume };
+    // The bar had closed when these candles were loaded: they hold its final values.
+    if (bucket === last.time && updatedAt != null && bucket + rules.chartSeconds <= updatedAt / 1000) return null;
+    if (bucket === last.time) return { ...last, high: Math.max(last.high, live.high), low: Math.min(last.low, live.low), close: live.close, volume: Number.NaN };
+    if (bucket > last.time) return { time: bucket, open: live.open, high: live.high, low: live.low, close: live.close, volume: Number.NaN };
     return null;
-  }, [live, candles, rules]);
+  }, [live, candles, rules, updatedAt]);
 
   const open = data?.trades.find((t) => t.outcome === "open") ?? null;
 
@@ -210,11 +214,11 @@ export default function BtcDashboard() {
         )}
         {error && <p className="rounded border border-red-900 bg-red-950 px-3 py-2 text-sm text-red-300">{error}</p>}
 
-        <div className="h-[50vh] min-h-[320px] shrink-0 rounded-lg border border-neutral-800 bg-[#0b0e11] lg:h-[67vh]">
+        <div className="h-[50vh] min-h-[320px] shrink-0 overflow-hidden rounded-md border border-[#2a2e39] bg-[#131722] lg:h-[67vh]">
           {candles.length === 0 ? (
             <div className="flex h-full items-center justify-center text-sm text-neutral-500">{error ? "No candles" : "Loading candles…"}</div>
           ) : (
-            <Chart candles={candles} overlay={overlay} timeframe="H4" liveCandle={liveCandle} viewKey={`${PAIR}:H4`} digits={0} />
+            <Chart candles={candles} overlay={overlay} timeframe="H4" liveCandle={liveCandle} viewKey={`${PAIR}:H4`} digits={0} symbol="BTCUSD" />
           )}
         </div>
       </div>

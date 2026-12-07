@@ -40,7 +40,7 @@ export default function AskAIButton() {
   }
 
   return (
-    <>
+    <div className="relative">
       <button
         onClick={() => {
           setOpen(true);
@@ -51,7 +51,7 @@ export default function AskAIButton() {
         Ask AI
       </button>
       {open && (
-        <div className="absolute right-4 top-14 z-20 w-96 rounded-lg border border-neutral-700 bg-neutral-900 p-4 shadow-xl">
+        <div className="absolute right-0 top-full z-30 mt-1 w-96 max-w-[calc(100vw-1.5rem)] rounded-lg border border-neutral-700 bg-neutral-900 p-4 shadow-xl">
           <div className="mb-2 flex items-center justify-between">
             <h3 className="text-sm font-semibold text-neutral-100">AI chart read</h3>
             <button
@@ -83,6 +83,6 @@ export default function AskAIButton() {
           </div>
         </div>
       )}
-    </>
+    </div>
   );
 }
