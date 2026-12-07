@@ -30,7 +30,8 @@ const HISTORY = { h1: 5000, m15: 5000, daily: 120 } as const;
  * Everything the Bitcoin page shows, from the code the backtest runs: the
  * 4-hour candles, the system's read of the last closed one, the trades the
  * rules would have taken over the last weeks, and the stored five-year
- * results. Nothing is sent or stored — this system does not send signals.
+ * results. Nothing is sent or stored here; the trades go to Telegram from
+ * lib/engine/btcNotices.ts, which runs the same code on the same candles.
  */
 export async function GET(req: NextRequest) {
   const toParam = req.nextUrl.searchParams.get("to");

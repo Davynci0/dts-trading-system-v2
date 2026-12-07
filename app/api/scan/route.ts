@@ -1,5 +1,7 @@
 import { after, NextRequest, NextResponse } from "next/server";
 import { runScan } from "@/lib/engine/scanner";
+import { runBtcNotices } from "@/lib/engine/btcNotices";
+import { createAdminClient } from "@/lib/supabase/admin";
 import { isAuthorizedMutation } from "@/lib/apiGuard";
 import { PAIRS, type Pair } from "@/lib/types";
 
@@ -11,13 +13,22 @@ function parsePairs(req: NextRequest, body: Record<string, unknown> | null): Pai
 }
 
 async function handle(req: NextRequest, body: Record<string, unknown> | null, source: "schedule" | "manual") {
+  const started = Date.now();
   // the scheduler sends Authorization: Bearer $CRON_SECRET
   const secret = process.env.CRON_SECRET;
   if (secret && req.headers.get("authorization") !== `Bearer ${secret}` && !body) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
   // the AI's review of a flagged setup runs after the response has gone out, so the scheduler is not kept waiting
-  return NextResponse.json(await runScan({ pairs: parsePairs(req, body), source, defer: (work) => after(work) }));
+  const summary = await runScan({ pairs: parsePairs(req, body), source, defer: (work) => after(work) });
+  // a back-up for the one-minute check: the Bitcoin trades on Telegram, after the response, each message once
+  if (source === "schedule") {
+    after(async () => {
+      const btc = await runBtcNotices(createAdminClient(), { deadline: started + maxDuration * 1000 - 4000 }).catch((e: Error) => [`btc error: ${e.message.slice(0, 160)}`]);
+      if (btc.length) console.log(`[btc-telegram] ${btc.join(" | ")}`);
+    });
+  }
+  return NextResponse.json(summary);
 }
 
 /** GET — the scheduler's entry point, every 15 minutes. */

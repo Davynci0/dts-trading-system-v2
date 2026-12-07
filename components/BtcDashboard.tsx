@@ -186,7 +186,7 @@ export default function BtcDashboard() {
         <div className="flex flex-wrap items-center gap-2">
           <MarketSwitch active="btc" />
           <span className="rounded border border-neutral-800 px-2.5 py-1.5 text-sm text-neutral-400">4-hour chart</span>
-          <span className="ml-auto rounded border border-amber-900/60 bg-amber-950/30 px-2.5 py-1.5 text-xs text-amber-200">Not sending signals — the rules are read here only</span>
+          <span className="ml-auto rounded border border-amber-900/60 bg-amber-950/30 px-2.5 py-1.5 text-xs text-amber-200">Trades go to Telegram — rules only, your call</span>
         </div>
 
         {data?.asOf && (

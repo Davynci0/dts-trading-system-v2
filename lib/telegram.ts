@@ -2,11 +2,12 @@
  * Telegram is the system's communication channel. Since 7 December 2026 it
  * carries a NOTE, not a trade signal: "potential setup", with the read behind
  * it, for the owner's own analysis (setupMessage / sendSetupAlert below).
+ * The Bitcoin system's trades are sent too (lib/engine/btcNotices.ts).
  * Everything else stays in the dashboard feed.
  * Credentials come from TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID env vars only.
  * `parseMode` null sends the text as it is, with no formatting.
  */
-export async function sendTelegramMessage(text: string, parseMode: "Markdown" | null = "Markdown"): Promise<void> {
+export async function sendTelegramMessage(text: string, parseMode: "Markdown" | null = "Markdown", opts: { signal?: AbortSignal } = {}): Promise<void> {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   const chatId = process.env.TELEGRAM_CHAT_ID;
   if (!token || !chatId) {
@@ -22,6 +23,7 @@ export async function sendTelegramMessage(text: string, parseMode: "Markdown" | 
       ...(parseMode ? { parse_mode: parseMode } : {}),
       disable_web_page_preview: true,
     }),
+    signal: opts.signal,
   });
   if (!res.ok) {
     throw new Error(`Telegram ${res.status}: ${await res.text()}`);

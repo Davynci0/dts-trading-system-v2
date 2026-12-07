@@ -29,8 +29,8 @@ check follows it and sends "move your stop now" as soon as price touches the lev
 reviews each signal and executes manually. The system places no trades unless the owner
 switches [auto-execution](#auto-execution-on-tradelocker--off-unless-switched-on-1-december-2026) on.
 
-A second, separate system for **Bitcoin** is shown on its own page and does not send signals
-([Bitcoin](#bitcoin-btcusd-a-separate-system-shown-on-its-own-page)).
+A second, separate system for **Bitcoin** is shown on its own page; since 7 December 2026 its
+trades are sent to Telegram ([Bitcoin](#bitcoin-btcusd-a-separate-system-shown-on-its-own-page)).
 
 The owner's standing requirements for the system and for how it is tested are in
 [SOUL.md](SOUL.md). **Read [the backtest results](#backtesting) before trusting it.**
@@ -629,9 +629,18 @@ is in the git history (`lib/analysis/trendline.ts`, `lib/analysis/zones.ts`, `li
 ## Bitcoin (BTC/USD): a separate system, shown on its own page
 
 The **Bitcoin** page (`/btc`, also the BTC/USD button on the dashboard) shows a second system
-with its own rules. **It does not send signals**: the page reads the rules on live candles and
-shows what they are waiting for, the trades they would have taken over the last weeks, and the
-backtest.
+with its own rules: the page reads the rules on live candles and shows what they are waiting
+for, the trades they would have taken over the last weeks, and the backtest.
+
+**Its trades on Telegram (since 7 December 2026).** The same trades, from the same code, are sent
+to Telegram as they happen (`lib/engine/btcNotices.ts`): a message when a trade starts (direction,
+entry, stop, target, the stop move to come), "move your stop" when the profit lock is reached
+(+0.6R → stop to +0.2R), and one when it closes, with the result in R. The one-minute check
+(`/api/watch`) runs it, and the 15-minute scan as a back-up; market data is read only in the ten
+minutes after a 4-hour close or while a trade is open. Each message is claimed in `market_state`
+(pair `BTC_USD`, timeframe `H4`) before it is sent, so none goes out twice; a trade that started
+before this went live, or that is found more than four hours late or already over, is not sent.
+`BTC_TELEGRAM=off` switches it off.
 
 **Why it is a different system.** The gold rules lose on Bitcoin (five years: −7.9R from 120 trades
 at a $45 spread, −70.6R from 552 at $20). So do the usual intraday methods with the scalp's

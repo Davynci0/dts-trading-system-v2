@@ -1,8 +1,10 @@
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
 import { scoreOpenSignals } from "@/lib/engine/outcomes";
+import { runBtcNotices } from "@/lib/engine/btcNotices";
 import { createAdminClient } from "@/lib/supabase/admin";
 
-export const maxDuration = 30;
+/** the Hobby plan's cap: the gold check takes seconds; the rest is room for the Bitcoin messages after the response */
+export const maxDuration = 60;
 
 /**
  * GET /api/watch — the one-minute check of the open trade.
@@ -18,8 +20,14 @@ export const maxDuration = 30;
  * The scheduler calls it every minute with `Authorization: Bearer $CRON_SECRET`,
  * like the scan. Without that job the same check still runs on every scan, so
  * the record is then up to 15 minutes behind.
+ *
+ * It also sends the Bitcoin trades to Telegram (lib/engine/btcNotices.ts): a
+ * new trade, the stop move and the close, each once. That runs after the
+ * response has gone out, within this function's time, and reads market data
+ * only after a 4-hour close or while a Bitcoin trade is open.
  */
 export async function GET(req: NextRequest) {
+  const started = Date.now();
   const secret = process.env.CRON_SECRET;
   if (secret && req.headers.get("authorization") !== `Bearer ${secret}`) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
@@ -28,6 +36,11 @@ export async function GET(req: NextRequest) {
   if (!supabase) return NextResponse.json({ ok: false, error: "the database is not configured" }, { status: 503 });
   try {
     const settled = await scoreOpenSignals(supabase, { force: true, fast: true });
+    // the Bitcoin trades never hold up or fail the gold check: after the response, inside this function's time
+    after(async () => {
+      const btc = await runBtcNotices(supabase, { deadline: started + maxDuration * 1000 - 4000 }).catch((e: Error) => [`btc error: ${e.message.slice(0, 160)}`]);
+      if (btc.length) console.log(`[btc-telegram] ${btc.join(" | ")}`);
+    });
     return NextResponse.json({ ok: true, settled, at: new Date().toISOString() });
   } catch (e) {
     return NextResponse.json({ ok: false, error: (e as Error).message.slice(0, 160) }, { status: 500 });

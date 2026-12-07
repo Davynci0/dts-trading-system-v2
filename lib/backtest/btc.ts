@@ -24,6 +24,10 @@ export interface BtcTrade {
   bars: number;
   /** stop = the first stop · lock = the stop after the profit lock moved it · time = closed at market at the time limit */
   outcome: "target" | "stop" | "lock" | "time" | "open";
+  /** when the profit lock moved the stop: the close of the 15-minute candle that reached +0.6R (epoch seconds) */
+  lockTime?: number;
+  /** the stop after the profit lock moved it */
+  lockStop?: number;
 }
 
 export function runBtcBacktest(opts: {
@@ -56,6 +60,7 @@ export function runBtcBacktest(opts: {
     let stop = setup.stopLoss;
     let exitPrice = NaN;
     let outcome: BtcTrade["outcome"] = "open";
+    let lockTime: number | undefined;
     let k = e;
     for (; k < m15.length; k++) {
       const cd = m15[k];
@@ -72,7 +77,10 @@ export function runBtcBacktest(opts: {
       }
       if (dir === 1 ? cd.high >= setup.entry + BTC_LOCK_AT_R * setup.risk : cd.low <= setup.entry - BTC_LOCK_AT_R * setup.risk) {
         const locked = setup.entry + dir * BTC_LOCK_TO_R * setup.risk;
-        if (dir === 1 ? locked > stop : locked < stop) stop = locked;
+        if (dir === 1 ? locked > stop : locked < stop) {
+          stop = locked;
+          lockTime ??= cd.time + 900;
+        }
       }
       if (k - e + 1 >= BTC_MAX_HOLD_BARS) {
         exitPrice = cd.close;
@@ -95,6 +103,7 @@ export function runBtcBacktest(opts: {
       rAchieved: (dir * (exitPrice - setup.entry) - cost) / setup.risk,
       bars: k - e + 1,
       outcome,
+      ...(lockTime != null ? { lockTime, lockStop: stop } : {}),
     });
     free = outcome === "open" ? Infinity : k + 1;
   }
