@@ -12,7 +12,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import crypto from "node:crypto";
 import { ALARM_REPEATS, encryptPayload, generateVapidKeys, setupNotice, tradeAlarm, vapidHeader } from "../lib/push";
-import { sendSetupAlert, setupMessage, type SetupNote } from "../lib/telegram";
+import { SEND_ATTEMPTS, SEND_TIMEOUT_MS, sendSetupAlert, setupMessage, type SetupNote } from "../lib/telegram";
 import { describeSetup } from "../lib/analysis/describe";
 import { closedCandles, pastRead } from "../lib/analysis/execution";
 import { chartPath, SITE_URL } from "../lib/site";
@@ -21,6 +21,7 @@ import { confirmedOfRow, GRADE_A_CONFIRMATIONS, GRADE_TEST, gradeOfRow, gradeRat
 import { askReview, parseReview, REVIEW_MODEL_DEFAULT, REVIEW_SYSTEM, reviewAvailable, reviewMessage, reviewNote, reviewPrompt, reviewSetup, type ReviewResult } from "../lib/ai/review";
 import type { MeterReading } from "../lib/analysis/meter";
 import { FEED_START } from "../lib/fresh";
+import { BTC_NOTICES_FROM, btcStopNow, btcTradeSent } from "../components/btcTrade";
 import { autoConfig, levelsFrom, lostToday, lotsFor, newYorkDayStart, readPosition, strategyIdOf } from "../lib/autotrade";
 import {
   buildTrendSeries,
@@ -78,8 +79,9 @@ import { entryTypeOf, runTrendBacktest, trendSetupWindows, TREND_ENTRY_TYPES } f
 import { followTrade, followTradeMinutes, LATE_LOCK, LIVE_LOCK, lockOf, lockSentence, settleSignal } from "../lib/engine/outcomes";
 import { chartFromFive, meterOf } from "../lib/analysis/meter";
 import { FAST_LOCK } from "../lib/analysis/lock";
-import { lastEntryOf, scanLogKey, sendBlock, setupNoteOf, setupRow, type EarlierSignal } from "../lib/engine/scanner";
+import { deliverNote, lastEntryOf, noteClaimKey, scanLogKey, sendBlock, setupNoteOf, setupRow, type EarlierSignal } from "../lib/engine/scanner";
 import { isLiveSignal, strategyOf, TREND_STRATEGY, type Candle } from "../lib/types";
+import { enteredAt, entryLines, isSwingLevel, nextCandleEntries, QUIET_BAND_LABEL, rowEntryType, rowRead, setupsAt } from "../lib/display/gold";
 
 /** --preview: the checks run silently and three notes are printed at the end */
 const PREVIEW = process.argv.includes("--preview");
@@ -94,6 +96,17 @@ function check(name: string, ok: boolean, detail = "") {
   console.log(`${ok ? "  ok " : "FAIL "} ${name}${!ok && detail ? ` — ${detail}` : ""}`);
 }
 const near = (a: number, b: number, eps = 1e-9) => Math.abs(a - b) <= eps;
+/** Runs `work` with what it prints to the hosting logs (console.log / console.error) caught instead of shown. */
+async function quiet<T>(work: () => Promise<T>): Promise<{ value: T; lines: string[] }> {
+  const lines: string[] = [];
+  const [log, error] = [console.log, console.error];
+  console.log = console.error = (...args: unknown[]) => void lines.push(args.map(String).join(" "));
+  try {
+    return { value: await work(), lines };
+  } finally {
+    [console.log, console.error] = [log, error];
+  }
+}
 
 const M15 = 900;
 const H1 = 3600;
@@ -1280,6 +1293,96 @@ console.log("\nthe target, picked each quarter");
   );
 }
 
+// ───────────── the gold chart and panel (8 December 2026): the strategy drawn as the rules are, the confirmations in view ─────────────
+console.log("\nthe gold chart and panel");
+{
+  // the "BUY/SELL if a 15-min candle closes beyond X" line is drawn only at the last swing: a close beyond it is an entry.
+  // On the generated market: every break-of-structure setup closed beyond the last swing of the candle before, and a
+  // setup on a candle that closed beyond a 3/6/12/24-hour level but not beyond the swing is never an ordinary-candle breakout.
+  let bos = 0;
+  let bosBeyond = 0;
+  let channelOnly = 0;
+  let channelOnlyPlain = 0;
+  for (const { s, i } of setups) {
+    if (i < 1 || s.setup!.trigger === "pullback to the broken level") continue;
+    const before = states[i - 1];
+    const up = s.setup!.direction === "long";
+    const beyond = (p: number) => (up ? m15[i].close > p : m15[i].close < p);
+    const swing = before.levels.find((l) => isSwingLevel(l.label));
+    if (s.setup!.trigger === "break of structure") {
+      bos++;
+      if (swing && beyond(swing.price)) bosBeyond++;
+    } else if (before.levels.some((l) => !isSwingLevel(l.label) && l.armed && beyond(l.price)) && !(swing && beyond(swing.price))) {
+      channelOnly++;
+      if (!["momentum candle", "breakout and momentum candle"].includes(s.setup!.trigger)) channelOnlyPlain++;
+    }
+  }
+  check(
+    "a break-of-structure setup is a close beyond the last swing the chart draws its entry line at; a close beyond only a 3/6/12/24-hour level is an entry only on a momentum candle",
+    bos > 0 && bosBeyond === bos && channelOnly > 0 && channelOnlyPlain === 0,
+    `${bosBeyond} of ${bos} beyond the swing; ${channelOnlyPlain} of ${channelOnly} channel-only setups without a momentum candle`
+  );
+  const overlay = sourceOf("components/chartOverlay.ts");
+  const dash = sourceOf("components/Dashboard.tsx");
+  check(
+    "the chart promises an entry only at a level a close beyond is an entry at; a 3/6/12/24-hour level says it counts only on a momentum candle, the tag names the momentum candle, and nothing is drawn while a setup is open",
+    overlay.includes('nearest(armed.filter((l) => (l.kind ?? "close") === "close"))') && overlay.includes("counts only on") && overlay.includes('entry: any ${up ? "rising" : "falling"}') &&
+      dash.includes('kind: isSwingLevel(l.label) ? "close" : "momentum"') && dash.includes("momentumAtr: TREND_MOMENTUM_ATR") && dash.includes("trend.dailyTrend !== 0 && positions.length === 0")
+  );
+  const lines = entryLines(false, { levels: [{ label: "last swing low", price: 100, armed: true }, { label: "3-hour low", price: 101, armed: true }], pullback: { level: 105 }, atr: 2 });
+  check(
+    "the panel spells out the four entries in words, with the rules' own numbers: the swing, the momentum candle, the breakouts only on it, the pullback",
+    lines.map((l) => l.name).join() === "Break of structure,Momentum candle,Breakout,Pullback" && lines[0].text.includes("below the last swing low (100.00)") && lines[1].text.includes(`${TREND_MOMENTUM_ATR} ATR or more`) && lines[1].text.includes("(2.40 now)") &&
+      lines[2].text.includes("3, 6, 12 or 24 hours") && lines[2].text.includes("only on such a momentum candle") && lines[3].text.includes("(105.00)") && lines[3].text.includes("07:00–14:00 UTC") && !/title=\{c\.label\}/.test(sourceOf("components/TrendTracker.tsx"))
+  );
+  const layer = (id: string) => new RegExp(`\\{ id: "${id}",[^}]*on: (true|false) \\}`).exec(dash)?.[1];
+  check(
+    "the layers the rules are built on are on by default — structure, both zones, the EMAs, the quiet hours; yesterday's levels are off; the choice is kept under a new key, so every browser gets them once",
+    ["trend", "position", "history", "structure", "zones", "sd", "emas", "quiet", "volume"].every((id) => layer(id) === "true") && layer("context") === "false" && dash.includes('"dts.chartLayers.v2"') && dash.includes("KEPT_FROM_V1")
+  );
+  check(
+    "the quiet-hours band says only the pullback is taken then, not that nothing is",
+    QUIET_BAND_LABEL === "pullback entries only (07:00–14:00 UTC)" && dash.includes("label: QUIET_BAND_LABEL") && !/no new trades/.test(dash + overlay)
+  );
+  const tracker = sourceOf("components/TrendTracker.tsx");
+  check(
+    "the six confirmations are always in view in the panel, outside the folds, each with its ✓ or ✗; the folded list holds the other conditions",
+    tracker.indexOf("trend.confirmations.map((x)") > 0 && tracker.indexOf("trend.confirmations.map((x)") < tracker.indexOf("<details") && tracker.includes("!ownBlock(c.label)")
+  );
+  // a stored row keeps the count and the entry type: the feed card shows both
+  const seeded = setups.slice(0, 50).map(({ s, i }) => ({ s, row: setupRow(s.setup!, s, m15[i], null) }));
+  check(
+    "a feed card shows the stored count of confirmations and the entry type next to the grade, read from the row as the scanner writes it",
+    seeded.length > 0 && seeded.every(({ s, row }) => rowRead(row.confirmations)?.met === s.confirmed && rowRead(row.confirmations)?.of === 6 && rowEntryType(row.confirmations) === s.setup!.trigger) &&
+      rowRead({ "RSI under 30": true }) === null && rowEntryType(null) === null && sourceOf("components/SignalFeed.tsx").includes("rowRead(s.confirmations)") && sourceOf("components/SignalFeed.tsx").includes("rowEntryType(s.confirmations)")
+  );
+  // a note's chart link (?asOf=): only the setups entered by then, the reviewed one drawn with its own levels, no later results
+  const at = Date.UTC(2026, 11, 1, 2) / 1000;
+  const iso = (t: number) => new Date(t * 1000).toISOString();
+  const row = (id: string, key: number, outcomeAt: number | null) => ({ id, strategy: "trend", variant: `trend:${key}`, created_at: iso(key + 900 + 12), status: outcomeAt ? ("closed" as const) : ("active" as const), outcome: outcomeAt ? ("loss" as const) : null, outcome_at: outcomeAt ? iso(outcomeAt) : null, outcome_price: outcomeAt ? 1 : null });
+  const review = setupsAt([row("earlier", at - 3 * 3600, at - 3600), row("this", at - 900, at + 3600), row("later", at + 2 * DAY, at + 2 * DAY + 3600), row("still open then", at - 1800, at + 600)], at);
+  check(
+    "a chart of a past moment draws the setups entered by then: the reviewed one and any still open as open setups, an earlier one ended by then as a result, nothing later",
+    review.open.map((r) => r.id).join() === "this,still open then" && review.closed.map((r) => r.id).join() === "earlier" && enteredAt(row("this", at - 900, null)) === at &&
+      dash.includes("reviewed ? reviewed.open :") && dash.includes("reviewed ? reviewed.closed : pairSignals") && dash.includes('"THIS SETUP"')
+  );
+  // the lines are for the next candle, whose close decides the quiet hours: the 06:45 read promises only the pullback for 07:00,
+  // the 13:45 read (stopped by the quiet hours alone) every entry for 14:00; any other stop draws nothing
+  const read = (h: number, m: number) => Date.UTC(2026, 11, 8, h, m) / 1000;
+  const quietStop = "the London morning and the US data hour (07:00–14:00 UTC) — only a pullback to a broken level is traded";
+  check(
+    "the chart's entry lines follow the quiet hours of the next candle: only the pullback before 07:00, every entry again before 14:00, nothing while another rule stops trades",
+    nextCandleEntries(null, read(6, 30)) === "all" && nextCandleEntries(null, read(6, 45)) === "pullback" && nextCandleEntries(quietStop, read(13, 30)) === "pullback" && nextCandleEntries(quietStop, read(13, 45)) === "all" &&
+      nextCandleEntries("only 3 of 6 trend confirmations — a trade needs 4", read(10, 0)) === "none" && nextCandleEntries("only 3 of 6 trend confirmations — a trade needs 4", read(6, 45)) === "none" &&
+      // the rules' own quiet-hours stop is the one the page recognises
+      sourceOf("lib/analysis/trend.ts").includes("— only a pullback to a broken level is traded`") && dash.includes('nextCandleEntries(trend.blocked, trend.readAt) === "all"') && dash.includes('nextCandleEntries(trend.blocked, trend.readAt) === "pullback"')
+  );
+  check(
+    "the panel says 'this candle is an entry' only for a flagged setup; an entry candle the rules stopped says what stopped it",
+    tracker.includes("? `This candle is an entry (${trend.setup.trigger})`") && !tracker.includes("entryCheck.met ? `This candle is an entry") && tracker.includes("This candle would be an entry, but: ${trend.blocked}")
+  );
+}
+
 // ───────────── the checks that have to wait for something: the service worker and the Telegram fallback ─────────────
 void (async () => {
   // the service worker (public/sw.js), run here with a stand-in for the browser
@@ -1347,7 +1450,7 @@ void (async () => {
     check(
       "the AI is given the note and only candles that had closed, and is told to judge from them alone, not to trade, and not to guess about news",
       prompt.includes("POTENTIAL SETUP") && prompt.includes("15-minute, last 64:") && prompt.includes("1-hour, last 72:") && prompt.includes("Daily, last 20:") && lastRow.includes(`C ${m15[at.i].close.toFixed(2)}`) && lastRow.startsWith(new Date(m15[at.i].time * 1000).toISOString().slice(0, 16).replace("T", " ")) && !prompt.includes(m15[at.i + 1].close.toFixed(2) + "\n") &&
-        REVIEW_SYSTEM.includes("nobody is told to trade") && REVIEW_SYSTEM.includes("do not guess about them") && REVIEW_SYSTEM.includes("When you are unsure, do not approve") && REVIEW_SYSTEM.includes('"approve": true or false') && !ORDER_WORDS.test(REVIEW_SYSTEM) && REVIEW_MODEL_DEFAULT === "anthropic/claude-opus-5.5"
+        REVIEW_SYSTEM.includes("nobody is told to trade") && REVIEW_SYSTEM.includes("do not guess about them") && REVIEW_SYSTEM.includes("When you are unsure, do not approve") && REVIEW_SYSTEM.includes('"approve": true or false') && !ORDER_WORDS.test(REVIEW_SYSTEM) && REVIEW_MODEL_DEFAULT === "anthropic/claude-sonnet-5.5"
     );
     const yes = '{"approve": true, "for": ["Clean higher lows on the 1-hour chart.", "Pullback held above 3769.00."], "against": ["Resistance at 3781.00 is close."], "risk": "A rejection at 3781.00."}';
     check(
@@ -1401,7 +1504,7 @@ void (async () => {
       answer(() => completion(yes));
       const ok = await askReview(text, candles);
       const sent = calls[0];
-      check("the AI is asked once, on OpenRouter, with the model chosen, the note and the candles", calls.length === 1 && sent.url === "https://openrouter.ai/api/v1/chat/completions" && sent.auth === "Bearer check-key" && sent.body.model === "anthropic/claude-opus-5.5" && JSON.stringify(sent.body.messages).includes("POTENTIAL SETUP") && ok.verdict === "supports" && ok.review?.approve === true && ok.costUsd === 0.0312);
+      check("the AI is asked once, on OpenRouter, with the model chosen, the note and the candles", calls.length === 1 && sent.url === "https://openrouter.ai/api/v1/chat/completions" && sent.auth === "Bearer check-key" && sent.body.model === "anthropic/claude-sonnet-5.5" && JSON.stringify(sent.body.messages).includes("POTENTIAL SETUP") && ok.verdict === "supports" && ok.review?.approve === true && ok.costUsd === 0.0312);
       answer(() => completion("I would rather not say."));
       const unread = await askReview(text, candles);
       answer(() => ({ status: 402 }));
@@ -1422,6 +1525,22 @@ void (async () => {
       updates.length = 0;
       await reviewSetup(db, "row-2", five, text, candles, { send: false });
       check("when the AI fails the row says so and the grade stays B; nothing is sent when messages are off", updates[0].vision_verdict === "error" && calls.filter((c) => c.url.includes("api.telegram.org")).length === 0 && gradeOfRow({ "Trend confirmations: 5 of 6 (at least 1)": true }, "error") === "B");
+
+      // a note Telegram refused every time gets no follow-up: the review is stored on the row, and nothing more is sent
+      let tgCalls = 0;
+      globalThis.fetch = ((url: unknown) => {
+        if (String(url).includes("api.telegram.org")) return (tgCalls++, Promise.resolve({ ok: false, status: 503, text: () => Promise.resolve("Service Unavailable") }));
+        return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(""), json: () => Promise.resolve(completion(yes).json) });
+      }) as typeof fetch;
+      updates.length = 0;
+      const refusedNote = await quiet(() => deliverNote("XAU_USD buy side, candle closed 2026-12-08T08:15:00.000Z", () => sendSetupAlert(note, { sleep: async () => undefined })));
+      const notesTried = tgCalls;
+      await reviewSetup(db, "row-3", five, text, candles, { send: refusedNote.value.status === "sent" });
+      check(
+        "a note Telegram refused gets no AI follow-up: the review is stored on the row and nothing more goes to Telegram",
+        refusedNote.value.status === "refused" && notesTried === SEND_ATTEMPTS && tgCalls === notesTried && updates.length === 1 && updates[0].vision_verdict === "supports" &&
+          sourceOf("lib/engine/scanner.ts").includes("send: sendTelegrams && delivered }") && sourceOf("lib/engine/scanner.ts").includes('delivered = outcome.status === "sent"') && sourceOf("lib/engine/scanner.ts").includes("aiFollows: aiOn && delivered")
+      );
     } finally {
       globalThis.fetch = realFetch;
       for (const [name, value] of [["OPENROUTER_API_KEY", saved.key], ["OPENROUTER_REVIEW_MODEL", saved.model], ["TELEGRAM_BOT_TOKEN", saved.token], ["TELEGRAM_CHAT_ID", saved.chat]] as const) {
@@ -1431,36 +1550,107 @@ void (async () => {
     }
     check(
       "the review runs after the note and the response have gone, and never holds a flag back",
-      sourceOf("app/api/scan/route.ts").includes("defer: (work) => after(work)") && sourceOf("lib/engine/scanner.ts").indexOf("await c.announce()") < sourceOf("lib/engine/scanner.ts").indexOf("reviewSetup(supabase!") && sourceOf("lib/engine/scanner.ts").includes("if (opts.defer) opts.defer(work);")
+      sourceOf("app/api/scan/route.ts").includes("defer: (work) => after(work)") && sourceOf("lib/engine/scanner.ts").indexOf("await deliverNote(label, c.announce)") > 0 && sourceOf("lib/engine/scanner.ts").indexOf("await deliverNote(label, c.announce)") < sourceOf("lib/engine/scanner.ts").indexOf("reviewSetup(supabase!") && sourceOf("lib/engine/scanner.ts").includes("if (opts.defer) opts.defer(work);")
     );
   }
 
-  // Telegram refuses the formatting: the same note goes out again as plain text
+  // Telegram refuses the formatting: the same note goes out again as plain text.
+  // Telegram refuses the note for a passing reason: it is asked again, and the note arrives once. No answer: never asked again.
   {
     const note = noteOf(setups[0].i)!;
     const realFetch = globalThis.fetch;
     const env = { token: process.env.TELEGRAM_BOT_TOKEN, chat: process.env.TELEGRAM_CHAT_ID };
-    process.env.TELEGRAM_BOT_TOKEN = "check";
+    const KEY = "123:check-bot-key";
+    process.env.TELEGRAM_BOT_TOKEN = KEY;
     process.env.TELEGRAM_CHAT_ID = "1";
     const sent: { text: string; parse_mode?: string }[] = [];
-    const answer = (statuses: number[]) => {
+    const signals: unknown[] = [];
+    /** Telegram's answer to each call in turn: a status (with its body), or a failure before any answer; then 200 */
+    type Reply = number | { status: number; body: string } | { throws: Error };
+    const answer = (replies: Reply[]) => {
       sent.length = 0;
-      globalThis.fetch = ((_url: unknown, init?: { body?: unknown }) => {
+      signals.length = 0;
+      globalThis.fetch = ((_url: unknown, init?: { body?: unknown; signal?: unknown }) => {
         sent.push(JSON.parse(String(init?.body)) as { text: string; parse_mode?: string });
-        const status = statuses[sent.length - 1] ?? 200;
-        return Promise.resolve({ ok: status === 200, status, text: () => Promise.resolve("Bad Request: can't parse entities") });
+        signals.push(init?.signal);
+        const r = replies[sent.length - 1] ?? 200;
+        if (typeof r === "object" && "throws" in r) return Promise.reject(r.throws);
+        const status = typeof r === "number" ? r : r.status;
+        const body = typeof r === "number" ? (status === 400 ? "Bad Request: can't parse entities" : `{"ok":false,"error_code":${status}}`) : r.body;
+        return Promise.resolve({ ok: status === 200, status, text: () => Promise.resolve(body) });
       }) as typeof fetch;
     };
+    const waits: number[] = [];
+    const sleep = async (ms: number) => void waits.push(ms);
+    /** sends the note the way the scan does; returns what became of it, how often Telegram was called, the waits and the log lines */
+    const deliver = async (replies: Reply[], deadline?: number) => {
+      answer(replies);
+      waits.length = 0;
+      const { value, lines } = await quiet(() => deliverNote("XAU_USD sell side, candle closed 2026-12-08T08:15:00.000Z", () => sendSetupAlert(note, { sleep, deadline })));
+      return { outcome: value, calls: sent.length, waits: [...waits], lines };
+    };
+    const delivered = (sentNotes: { text: string; parse_mode?: string }[], replies: Reply[]) => sentNotes.filter((_, i) => (replies[i] ?? 200) === 200).length;
+    const timeout = () => ({ throws: new DOMException("The operation was aborted due to timeout", "TimeoutError") });
+    const netError = (code: string) => ({ throws: new TypeError("fetch failed", { cause: Object.assign(new Error(code), { code }) }) });
     try {
       answer([200]);
       await sendSetupAlert(note);
-      check("a note is sent once, formatted", sent.length === 1 && sent[0].parse_mode === "Markdown" && sent[0].text === setupMessage(note));
+      check("a note is sent once, formatted, with a time limit on the call", sent.length === 1 && sent[0].parse_mode === "Markdown" && sent[0].text === setupMessage(note) && signals[0] instanceof AbortSignal && SEND_TIMEOUT_MS <= 10_000);
       answer([400, 200]);
       await sendSetupAlert(note);
       check("when Telegram refuses the formatting, the same note is sent again as plain text", sent.length === 2 && sent[0].parse_mode === "Markdown" && sent[1].parse_mode === undefined && sent[1].text === setupMessage(note, true) && !MARKS.test(sent[1].text));
-      answer([500]);
-      const failedSend = await sendSetupAlert(note).then(() => null, (e: Error) => e.message);
-      check("any other failure is reported, not sent twice", sent.length === 1 && !!failedSend?.startsWith("Telegram 500"));
+      const plainToo = await deliver([400, 400]);
+      check("a note refused as plain text as well is not asked again (it would be refused again)", plainToo.calls === 2 && plainToo.outcome.status === "refused" && plainToo.waits.length === 0);
+
+      const busy: Reply[] = [{ status: 429, body: '{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 3","parameters":{"retry_after":3}}' }, 200];
+      const r429 = await deliver(busy);
+      check(
+        "Telegram busy (429): asked again after the wait it gives, and the note arrives once",
+        r429.outcome.status === "sent" && r429.outcome.attempts === 2 && r429.calls === 2 && delivered(sent, busy) === 1 && r429.waits.join() === "3000" && sent.every((s) => s.text === setupMessage(note))
+      );
+      const down: Reply[] = [500, 503, 200];
+      const r5xx = await deliver(down);
+      check("Telegram at fault (500, 503): asked again a moment later, and the note arrives once", r5xx.outcome.status === "sent" && r5xx.outcome.attempts === 3 && r5xx.calls === 3 && delivered(sent, down) === 1 && r5xx.waits.join() === "1000,2000");
+      const g502 = await deliver([502, 200]);
+      const g504 = await deliver([504, 200]);
+      check(
+        "a gateway error (502, 504) is never asked again — Telegram's server behind it may have sent the note — and is reported as maybe not arrived",
+        g502.calls === 1 && g502.outcome.status === "unknown" && g502.waits.length === 0 && g504.calls === 1 && g504.outcome.status === "unknown" && g504.lines[0].includes("MAY NOT HAVE ARRIVED")
+      );
+      const unreached = await deliver([netError("ECONNREFUSED"), 200]);
+      check("Telegram not reached (connection refused, before anything was sent): asked again, and the note arrives once", unreached.outcome.status === "sent" && unreached.calls === 2);
+      const allDown = await deliver([500, 500, 500, 500]);
+      check(
+        `refused every time: tried ${SEND_ATTEMPTS} times in all, then reported as not sent — on an error line in the logs that names the pair, side and candle, not the note or the key`,
+        allDown.outcome.status === "refused" && allDown.calls === SEND_ATTEMPTS && allDown.lines.length === 1 && allDown.lines[0].includes("[setup-note] XAU_USD sell side, candle closed 2026-12-08T08:15") && allDown.lines[0].includes("NOT SENT") && allDown.lines[0].includes("Telegram 500") && !allDown.lines[0].includes(KEY) && !allDown.lines[0].includes(note.why)
+      );
+      const ok = await deliver([200]);
+      check("a note that went out leaves one line in the logs: the pair, side and candle, nothing else", ok.outcome.status === "sent" && ok.lines.length === 1 && ok.lines[0] === "[setup-note] XAU_USD sell side, candle closed 2026-12-08T08:15:00.000Z: sent");
+
+      const slow = await deliver([timeout(), 200]);
+      check("no answer in time: never asked again (the note may have arrived) — reported as maybe not arrived", slow.outcome.status === "unknown" && slow.calls === 1 && slow.waits.length === 0 && slow.lines[0].includes("MAY NOT HAVE ARRIVED"));
+      const dropped = await deliver([netError("ECONNRESET"), 200]);
+      check("a connection dropped after the note left: never asked again", dropped.outcome.status === "unknown" && dropped.calls === 1);
+      const refusedForGood = await deliver([401, 200]);
+      const longWait = await deliver([{ status: 429, body: '{"ok":false,"error_code":429,"parameters":{"retry_after":30}}' }, 200]);
+      check("a refusal that would come again (401), or a wait longer than the scan has (429, 30 s), is not asked again", refusedForGood.calls === 1 && refusedForGood.outcome.status === "refused" && longWait.calls === 1 && longWait.waits.length === 0);
+      const late = await deliver([500, 200], Date.now() + SEND_TIMEOUT_MS);
+      check("nothing is tried again that could run past the function's time", late.calls === 1 && late.outcome.status === "refused");
+      const leaky = await deliver([{ throws: new TypeError(`Failed to parse URL from https://api.telegram.org/bot${KEY}/sendMessage`) }]);
+      check("an error that quotes the address never carries the bot key into the logs", leaky.outcome.status === "unknown" && !leaky.lines.join().includes(KEY) && leaky.lines[0].includes("<bot key>"));
+      check(
+        "two scans at the same moment send a note once: each claims it in market_state (unique key) before recording it, and gives the claim back when the record fails",
+        noteClaimKey("trend:1796716800") === "note:trend:1796716800" &&
+          sourceOf("lib/engine/scanner.ts").indexOf('from("market_state").insert({ ...claim') < sourceOf("lib/engine/scanner.ts").indexOf('from("signals").insert(') &&
+          sourceOf("lib/engine/scanner.ts").includes("if (claimError?.code === UNIQUE_VIOLATION) {") &&
+          // the setup the other scan claimed counts as open here too, so this scan sends no second setup beside it
+          ((src) => {
+            const lost = src.slice(src.indexOf("if (claimError?.code === UNIQUE_VIOLATION) {"));
+            return lost.slice(0, lost.indexOf("continue;")).includes("known as StoredSignal[] | null)?.unshift({ strategy: c.strategy, variant: c.signal.key");
+          })(sourceOf("lib/engine/scanner.ts")) &&
+          sourceOf("lib/engine/scanner.ts").includes('if (!claimError) await supabase!.from("market_state").delete().match(claim)') &&
+          sourceOf("app/api/scan/route.ts").includes("deadline: started + maxDuration * 1000 - 4000")
+      );
     } finally {
       globalThis.fetch = realFetch;
       if (env.token === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
@@ -1468,6 +1658,23 @@ void (async () => {
       if (env.chat === undefined) delete process.env.TELEGRAM_CHAT_ID;
       else process.env.TELEGRAM_CHAT_ID = env.chat;
     }
+  }
+
+  // the Bitcoin page: the open trade's moved stop, and whether a trade went to Telegram (8 December 2026)
+  {
+    // the open sell of 4 December 2026, as /api/btc gives it: the profit lock moved its stop at 20:15 UTC
+    const sell = { direction: "short" as const, entryTime: Date.UTC(2026, 11, 4, 8) / 1000, entry: 50523, stopLoss: 53906.21, takeProfit: 40373.38, lockTime: 1796415300, lockStop: 49846.36 };
+    const page = sourceOf("components/BtcDashboard.tsx");
+    check(
+      "the Bitcoin page draws and prints the moved stop, the one the Telegram note gives, and keeps the first stop as the first",
+      btcStopNow(sell) === 49846.36 && btcStopNow({ ...sell, lockTime: undefined, lockStop: undefined }) === null && btcStopNow({ ...sell, lockStop: sell.stopLoss }) === null &&
+        page.includes("stopNow: openStopNow") && page.includes("Stop now ${usd(openStopNow)}") && page.includes("Moved from {usd(open.stopLoss)}")
+    );
+    check(
+      "the Bitcoin page says a trade went to Telegram only when it could have: not the 4 Dec sell, every trade from 7 Dec on",
+      BTC_NOTICES_FROM === Date.UTC(2026, 11, 7, 7, 6) / 1000 && !btcTradeSent(sell) && btcTradeSent({ entryTime: Date.UTC(2026, 11, 7, 8) / 1000 }) && btcTradeSent({ entryTime: Date.UTC(2026, 11, 8, 12) / 1000 }) &&
+        !/Simulated, not a sent signal|simulated, not sent signals|\(simulated\)/.test(page) && page.includes("btcTradeSent(open)")
+    );
   }
 
   if (PREVIEW) {

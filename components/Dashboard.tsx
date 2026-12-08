@@ -7,36 +7,55 @@ import TrendTracker, { type TrendSummary } from "@/components/TrendTracker";
 import AskAIButton from "@/components/AskAIButton";
 import MarketSwitch from "@/components/MarketSwitch";
 import IndicatorsMenu from "@/components/IndicatorsMenu";
+import AISuggestionsCard, { outcomeWords, type AiSuggestionsData } from "@/components/AISuggestionsCard";
 import { strategyOf, PAIRS, type Candle, type Pair, type Signal, type Timeframe } from "@/lib/types";
 import { CHART_COLORS, type OverlayData } from "@/components/chartOverlay";
+import { enteredAt, isSwingLevel, nextCandleEntries, QUIET_BAND_LABEL, setupsAt } from "@/lib/display/gold";
+import { TREND_MOMENTUM_ATR } from "@/lib/analysis/trend";
 
 /**
- * What the chart can show on top of the candles. Only what a trade needs is on
- * to begin with — the next entry, the open trade and the closed ones; the rest
- * is one click away, and the choice is remembered in this browser.
+ * What the chart can show on top of the candles. On to begin with: what a
+ * trade needs (the next entry, the open trade, the closed ones) and what the
+ * rules are built on (structure, the two kinds of zone, the EMAs the
+ * confirmations read, the quiet hours). Yesterday's high and low are off: no
+ * gold rule reads them. The choice is remembered in this browser.
  */
 const LAYERS = [
-  { id: "trend", group: "The system", label: "Next entry", title: "The level the next trade is entered at, and where its stop would go", color: CHART_COLORS.trend, on: true },
+  { id: "trend", group: "The system", label: "Next entry", title: "The level a 15-minute close beyond is an entry at, and where its stop would go", color: CHART_COLORS.trend, on: true },
   { id: "position", group: "The system", label: "Open trade", title: "The open trade: entry, stop and target", color: CHART_COLORS.ink, on: true },
   { id: "history", group: "The system", label: "Closed trades", title: "The trades that have closed, with their results", color: CHART_COLORS.win, on: true },
-  { id: "structure", group: "Indicators", label: "Structure", title: "Market structure: swing highs and lows, breaks of structure", color: CHART_COLORS.ink, on: false },
-  { id: "zones", group: "Indicators", label: "Support/resistance", title: "Support and resistance zones", color: CHART_COLORS.zone, on: false },
-  { id: "sd", group: "Indicators", label: "Supply/demand", title: "Fresh 1-hour supply and demand zones", color: CHART_COLORS.demand, on: false },
-  { id: "emas", group: "Indicators", label: "EMA 20 · 50 · 200", title: "Moving averages (20, 50, 200)", color: CHART_COLORS.ema50, on: false },
-  { id: "context", group: "Indicators", label: "Day levels", title: "Yesterday's high and low", color: CHART_COLORS.muted, on: false },
-  { id: "quiet", group: "Indicators", label: "Quiet hours", title: "The hours in which no new trade is taken", color: CHART_COLORS.muted, on: false },
+  // a new layer needs no new storage key: a saved choice without it gets its default
+  { id: "ai", group: "The system", label: "AI suggestions", title: "The AI's own setup ideas, dashed purple — an opinion, not the tested rules", color: CHART_COLORS.ai, on: true },
+  { id: "structure", group: "Indicators", label: "Structure", title: "Market structure: swing highs and lows, breaks of structure", color: CHART_COLORS.ink, on: true },
+  { id: "zones", group: "Indicators", label: "Support/resistance", title: "Support and resistance zones", color: CHART_COLORS.zone, on: true },
+  { id: "sd", group: "Indicators", label: "Supply/demand", title: "Fresh 1-hour supply and demand zones", color: CHART_COLORS.demand, on: true },
+  { id: "emas", group: "Indicators", label: "EMA 20 · 50 · 200", title: "Moving averages (20, 50, 200)", color: CHART_COLORS.ema50, on: true },
+  { id: "context", group: "Indicators", label: "Day levels", title: "Yesterday's high and low (no gold rule reads them)", color: CHART_COLORS.muted, on: false },
+  { id: "quiet", group: "Indicators", label: "Quiet hours", title: "The hours in which only the pullback entry is taken", color: CHART_COLORS.muted, on: true },
   { id: "volume", group: "Chart", label: "Volume", title: "Tick volume from OANDA, along the bottom", color: null, on: true },
 ] as const;
 type LayerId = (typeof LAYERS)[number]["id"];
 const LAYER_DEFAULTS = Object.fromEntries(LAYERS.map((l) => [l.id, l.on])) as Record<LayerId, boolean>;
 
-/** The chosen layers, kept in this browser. Without storage the defaults are used and a choice lasts until the page is reloaded. */
-const LAYERS_KEY = "dts.chartLayers.v1";
+/**
+ * The chosen layers, kept in this browser. Without storage the defaults are used and a choice lasts until the page is reloaded.
+ * v2 (8 Dec 2026): structure, the zones, the EMAs and the quiet hours are on by default. A browser that kept the v1
+ * choice gets the new defaults once; of its old choice only the layers whose default did not change are kept.
+ */
+const LAYERS_KEY = "dts.chartLayers.v2";
+const OLD_LAYERS_KEY = "dts.chartLayers.v1";
+const KEPT_FROM_V1: readonly string[] = ["trend", "position", "history", "context", "volume"];
 const layerListeners = new Set<() => void>();
 let layersFallback = "";
 function readLayers(): string {
   try {
-    return localStorage.getItem(LAYERS_KEY) ?? layersFallback;
+    const saved = localStorage.getItem(LAYERS_KEY);
+    if (saved != null) return saved;
+    const old = localStorage.getItem(OLD_LAYERS_KEY);
+    if (old == null) return layersFallback;
+    // a string built the same way each time, so the store sees no change between two reads
+    const v1 = JSON.parse(old) as Record<string, unknown>;
+    return JSON.stringify(Object.fromEntries(KEPT_FROM_V1.filter((id) => typeof v1[id] === "boolean").map((id) => [id, v1[id]])));
   } catch {
     return layersFallback;
   }
@@ -60,21 +79,24 @@ function parseLayers(raw: string): Record<LayerId, boolean> {
   const out = { ...LAYER_DEFAULTS };
   try {
     const saved = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    // (v1 had a rule for a choice saved before "Day levels" and the quiet hours were split; v2 starts from the new defaults)
     for (const l of LAYERS) if (typeof saved[l.id] === "boolean") out[l.id] = saved[l.id] as boolean;
-    // "Day levels" used to switch the quiet hours too: a choice saved before they were split keeps both
-    if (typeof saved.quiet !== "boolean" && typeof saved.context === "boolean") out.quiet = saved.context;
   } catch {
     // an unreadable choice: the defaults
   }
   return out;
 }
 
-/** The charts on offer: the 15-minute chart the entries are read on, and the two above it for context. */
+/**
+ * The charts on offer: the 15-minute chart the entries are read on, and the two above it for context.
+ * `warm`: the EMAs come with enough candles before the first one shown (the 1-hour chart's do); without them
+ * an EMA is still settling on the left, so it is drawn only from its own length on.
+ */
 const VIEWS = [
-  { id: "M15", label: "15m", minutes: 15, note: null },
-  { id: "H1", label: "1h", minutes: 60, note: "1-hour chart: the structure marked is the 1-hour structure the system takes its trend from. Signals still come from 15-minute candles." },
-  { id: "H4", label: "4h", minutes: 240, note: "4-hour chart: context only. Signals still come from 15-minute candles." },
-] as const satisfies readonly { id: Timeframe; label: string; minutes: number; note: string | null }[];
+  { id: "M15", label: "15m", minutes: 15, warm: false, note: null },
+  { id: "H1", label: "1h", minutes: 60, warm: true, note: "1-hour chart: the structure marked is the 1-hour structure the system takes its trend from. Signals still come from 15-minute candles." },
+  { id: "H4", label: "4h", minutes: 240, warm: false, note: "4-hour chart: context only — its swings, breaks and EMAs are not read by the rules. Signals still come from 15-minute candles." },
+] as const satisfies readonly { id: Timeframe; label: string; minutes: number; warm: boolean; note: string | null }[];
 type View = (typeof VIEWS)[number]["id"];
 const DIGITS = 2;
 /** A local clock time, e.g. "13:30" or "13:30:05". */
@@ -105,6 +127,25 @@ export default function Dashboard() {
   /** set when the chart shows a past moment (?asOf=…) instead of the live market */
   const [asOf, setAsOf] = useState<string | null>(null);
   const analysisSigRef = useRef<string>("");
+  /** the AI's own suggestions (an opinion, not the rules), for its card and its chart layer */
+  const [aiData, setAiData] = useState<AiSuggestionsData | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = () =>
+      fetch("/api/ai-suggestions")
+        .then((r) => r.json())
+        .then((j: AiSuggestionsData) => {
+          if (!cancelled && Array.isArray(j.items)) setAiData(j);
+        })
+        .catch(() => undefined);
+    load();
+    const id = setInterval(load, 60_000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, []);
 
   // this pair's signals: the open one is drawn as a trade plan, closed ones as results
   useEffect(() => {
@@ -126,21 +167,36 @@ export default function Dashboard() {
     };
   }, [pair]);
 
+  /** the review moment of a note's chart link (epoch seconds), or null on the live chart */
+  const reviewAt = asOf ? Math.floor(Date.parse(asOf) / 1000) : null;
+  /** the stored setups as they stood then: a chart of a past moment shows neither later setups nor later results */
+  const reviewed = useMemo(() => (reviewAt != null && Number.isFinite(reviewAt) ? setupsAt(pairSignals, reviewAt) : null), [pairSignals, reviewAt]);
+  /** the panel's setups: on a past moment, one entered before it and still open then is shown as being followed (the reviewed one is the panel's headline) */
+  const panelSignals = useMemo<Signal[]>(
+    () =>
+      reviewed && reviewAt != null
+        ? reviewed.open.filter((s) => enteredAt(s) < reviewAt).map((s) => ({ ...s, outcome: null, outcome_r: null, outcome_at: null, outcome_price: null, status: "active" as const, trail_stop: null }))
+        : pairSignals,
+    [reviewed, reviewAt, pairSignals]
+  );
+
   const shownOverlay = useMemo<OverlayData>(() => {
     const barAt = (epochSec: number) => [...candles].reverse().find((c) => c.time <= epochSec) ?? candles[0];
     // one trade is open at a time
     const positions: NonNullable<OverlayData["positions"]> = [];
     if (candles.length > 0) {
-      for (const open of pairSignals.filter((s) => strategyOf(s) !== null && !s.outcome && s.status === "active")) {
+      const openRows = reviewed ? reviewed.open : pairSignals.filter((s) => strategyOf(s) !== null && !s.outcome && s.status === "active");
+      for (const open of openRows) {
         positions.push({
-          label: "TREND SCALP",
+          // on a note's chart link, the setup of that very candle
+          label: reviewed && reviewAt != null && enteredAt(open) === reviewAt ? "THIS SETUP" : "TREND SCALP",
           direction: open.direction,
           entry: open.entry,
           stopLoss: open.stop_loss,
           takeProfit: open.take_profit,
-          // where the profit lock has moved the stop to, once it has
-          stopNow: open.trail_stop ?? null,
-          startTime: barAt(Math.floor(new Date(open.created_at).getTime() / 1000)).time,
+          // where the profit lock has moved the stop to, once it has — not known for a past moment (the row keeps no time of the move)
+          stopNow: reviewed ? null : (open.trail_stop ?? null),
+          startTime: barAt(reviewed ? enteredAt(open) : Math.floor(new Date(open.created_at).getTime() / 1000)).time,
           rMultiple: open.r_multiple ?? Math.abs(open.take_profit - open.entry) / Math.abs(open.entry - open.stop_loss),
         });
       }
@@ -149,7 +205,7 @@ export default function Dashboard() {
     const history: NonNullable<OverlayData["history"]> = [];
     if (candles.length > 0) {
       const first = candles[0].time;
-      const closed = pairSignals
+      const closed = (reviewed ? reviewed.closed : pairSignals)
         .filter((s) => s.outcome != null && s.outcome_at && s.outcome_price != null)
         .sort((a, b) => new Date(b.outcome_at!).getTime() - new Date(a.outcome_at!).getTime())
         .slice(0, 20);
@@ -162,12 +218,11 @@ export default function Dashboard() {
       }
     }
 
-    // the stretches of candles that close inside the no-trade hours
+    // the stretches of candles that close inside the quiet hours, when only the pullback entry is taken
     const quiet: NonNullable<OverlayData["quiet"]> = [];
     // (not on the 4-hour chart: its candles are wider than the hours themselves)
     if (layers.quiet && marks && view !== "H4") {
       const [qa, qb] = marks.quietHoursUtc;
-      const two = (h: number) => `${String(h).padStart(2, "0")}:00`;
       let run: { from: number; to: number; bars: number } | null = null;
       for (const c of candles) {
         // a 15-minute candle counts by its close, as in the rules; a 1-hour candle by the hour it covers
@@ -178,26 +233,58 @@ export default function Dashboard() {
             run.bars++;
           } else run = { from: c.time, to: c.time, bars: 1 };
         } else if (run) {
-          quiet.push({ ...run, label: `no new trades (${two(qa)}–${two(qb)} UTC)` });
+          quiet.push({ ...run, label: QUIET_BAND_LABEL });
           run = null;
         }
       }
-      if (run) quiet.push({ ...run, label: `no new trades (${two(qa)}–${two(qb)} UTC)` });
+      if (run) quiet.push({ ...run, label: QUIET_BAND_LABEL });
+    }
+
+    // the AI's suggestions on the live chart: the ones still waiting or running, and the last few that ended in view
+    const ai: NonNullable<OverlayData["ai"]> = [];
+    if (layers.ai && !reviewed && aiData && candles.length > 0) {
+      const first = candles[0].time;
+      for (const it of aiData.items) {
+        if (ai.length >= 3) break;
+        const o = it.outcome;
+        const live = o.state === "waiting" || o.state === "entered";
+        const end = o.state === "missed" ? it.hour + 3600 : o.exitTime;
+        if (!live && (end == null || end < first)) continue;
+        const s = it.suggestion;
+        ai.push({
+          side: s.side,
+          entry: s.entry,
+          stop: s.stop,
+          target: s.target,
+          entryType: s.entryType,
+          startTime: barAt(it.hour).time,
+          endTime: live || end == null ? null : barAt(end).time,
+          ratio: s.ratio,
+          state: outcomeWords(o, s.entryType === "limit" ? it.hour + 3600 : null),
+        });
+      }
     }
 
     return {
+      ai,
       structure: layers.structure && marks ? marks.structure : null,
-      emas: layers.emas ? emas : [],
+      // an EMA settles over its own length: without candles before the first one shown, it is drawn from there on
+      emas: layers.emas ? (VIEWS.find((v) => v.id === view)?.warm ? emas : emas.map((e) => ({ ...e, points: e.points.slice(e.period) }))) : [],
       dayLevels: layers.context && marks && marks.prevDayHigh != null && marks.prevDayLow != null ? { high: marks.prevDayHigh, low: marks.prevDayLow } : null,
       quiet,
+      // while a setup is open nothing new is flagged until its record ends, so no next entry is drawn
       trend:
-        layers.trend && trend && trend.levels.length > 0 && trend.dailyTrend !== 0
+        layers.trend && trend && trend.levels.length > 0 && trend.dailyTrend !== 0 && positions.length === 0
           ? {
               direction: trend.dailyTrend === 1 ? "long" : "short",
-              levels: trend.levels,
+              // a close beyond the last swing is an entry; beyond a 3/6/12/24-hour level only on a momentum candle
+              levels: trend.levels.map((l) => ({ ...l, kind: isSwingLevel(l.label) ? "close" : "momentum" })),
+              momentumAtr: TREND_MOMENTUM_ATR,
+              momentumMaxAtr: trend.maxCandleAtr,
               pullback: trend.pullback && !trend.pullback.entry ? { level: trend.pullback.level, touched: trend.pullback.touched } : null,
-              ready: !trend.blocked,
-              pullbackOnly: !!trend.blocked?.includes("only a pullback"),
+              // the lines are for the next candle: in the quiet hours (by its close) only the pullback is drawn
+              ready: nextCandleEntries(trend.blocked, trend.readAt) === "all",
+              pullbackOnly: nextCandleEntries(trend.blocked, trend.readAt) === "pullback",
               // the level a new trade's stop would go beyond
               stopSwing: trend.stopLevel,
             }
@@ -208,7 +295,7 @@ export default function Dashboard() {
       sdZones: layers.sd && trend && candles.length > 0 ? trend.sdZones.map((z) => ({ ...z, from: barAt(z.known - 1).time })) : [],
       digits: DIGITS,
     };
-  }, [trend, marks, emas, layers, pairSignals, candles, view]);
+  }, [trend, marks, emas, layers, pairSignals, candles, view, reviewed, reviewAt, aiData]);
 
   /** In plain words: which side is traded and why. What it is waiting for right now is the panel's first line. */
   const trendLine = useMemo(() => {
@@ -426,8 +513,9 @@ export default function Dashboard() {
 
       {/* side panels */}
       <aside className="flex w-full shrink-0 flex-col gap-4 overflow-y-auto lg:w-80">
-        <TrendTracker trend={trend} signals={pairSignals} price={price} digits={DIGITS} />
+        <TrendTracker trend={trend} signals={panelSignals} price={price} digits={DIGITS} />
         <SignalFeed />
+        <AISuggestionsCard data={aiData} />
       </aside>
     </div>
   );

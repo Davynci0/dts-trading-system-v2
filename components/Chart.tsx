@@ -214,6 +214,8 @@ export default function Chart({
   /** the candle under the crosshair (its open time), or null for the last one */
   const [hoverTime, setHoverTime] = useState<number | null>(null);
   const [tool, setTool] = useState<DrawTool>("cursor");
+  /** the layer list under the OHLC line: folded to one line, so it does not cover the chart's top left */
+  const [legendOpen, setLegendOpen] = useState(false);
   /** the first point of a trend line being drawn, and where the pointer is now */
   const [pending, setPending] = useState<{ a: { time: number; price: number }; b: { time: number; price: number } | null } | null>(null);
   const drawingsKey = `dts.chartDrawings.v1.${viewKey.split(":")[0]}`;
@@ -532,6 +534,17 @@ export default function Chart({
   const change = bar && prev ? bar.close - prev.close : null;
   /** an average's value at the candle shown — for a candle still forming, its value at the last closed one */
   const emaAt = (points: { time: number; value: number }[]) => (bar ? points.findLast((p) => p.time <= bar.time)?.value : undefined);
+  /** the EMA values at the candle shown, in each line's colour */
+  const emaValues = () =>
+    (overlay.emas ?? []).map((e) => {
+      const v = emaAt(e.points);
+      const rgb = e.period === 20 ? CHART_COLORS.ema20 : e.period === 50 ? CHART_COLORS.ema50 : CHART_COLORS.ema200;
+      return v == null || !Number.isFinite(v) ? null : (
+        <span key={e.period} className="tabular-nums" style={{ color: `rgb(${rgb})` }}>
+          {e.period} {f(v)}
+        </span>
+      );
+    });
 
   const pickTool = (t: DrawTool) => {
     const next = tool === t ? "cursor" : t;
@@ -604,20 +617,30 @@ export default function Chart({
               Vol <span style={{ color: tone }}>{Number.isFinite(bar.volume) ? shortVolume(bar.volume) : "—"}</span>
             </div>
           )}
-          {layers.map((l) => (
+          {layers.length > 0 && (
+            <div className="pointer-events-auto hidden w-fit items-center gap-1.5 text-xs sm:flex" style={{ color: TV.text }}>
+              <button
+                type="button"
+                onClick={() => setLegendOpen((o) => !o)}
+                aria-expanded={legendOpen}
+                title={legendOpen ? "Fold the list of layers" : "List the layers drawn, each with a button to hide it"}
+                className="-mx-1 flex items-center gap-1.5 rounded px-1 hover:bg-[#2a2e39]/70"
+              >
+                <svg viewBox="0 0 10 10" width="9" height="9" fill="currentColor" aria-hidden className={legendOpen ? "rotate-90" : ""}>
+                  <path d="M3 1.5l4 3.5-4 3.5z" />
+                </svg>
+                {!legendOpen && layers.map((l) => <span key={l.id} className="inline-block h-2 w-2 rounded-sm" style={{ backgroundColor: `rgb(${l.color ?? CHART_COLORS.ink})` }} />)}
+                <span>{layers.length} layers</span>
+              </button>
+              {/* folded, the EMA values stay in view: the confirmations read them */}
+              {!legendOpen && layers.some((l) => l.id === "emas") && emaValues()}
+            </div>
+          )}
+          {legendOpen && layers.map((l) => (
             <div key={l.id} className="group pointer-events-auto hidden w-fit items-center gap-1.5 rounded px-1 -mx-1 text-xs hover:bg-[#2a2e39]/70 sm:flex" style={{ color: TV.text }}>
               <span className="inline-block h-2 w-2 rounded-sm" style={{ backgroundColor: `rgb(${l.color ?? CHART_COLORS.ink})` }} />
               <span>{l.label}</span>
-              {l.id === "emas" &&
-                (overlay.emas ?? []).map((e) => {
-                  const v = emaAt(e.points);
-                  const rgb = e.period === 20 ? CHART_COLORS.ema20 : e.period === 50 ? CHART_COLORS.ema50 : CHART_COLORS.ema200;
-                  return v == null || !Number.isFinite(v) ? null : (
-                    <span key={e.period} className="tabular-nums" style={{ color: `rgb(${rgb})` }}>
-                      {e.period} {f(v)}
-                    </span>
-                  );
-                })}
+              {l.id === "emas" && emaValues()}
               <button type="button" onClick={l.onHide} title={`Hide ${l.label.toLowerCase()}`} aria-label={`Hide ${l.label.toLowerCase()}`} className="ml-0.5 opacity-40 hover:text-white group-hover:opacity-100">
                 <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.2" aria-hidden>
                   <path d="M1.5 9S4.5 3.5 9 3.5 16.5 9 16.5 9 13.5 14.5 9 14.5 1.5 9 1.5 9z" />

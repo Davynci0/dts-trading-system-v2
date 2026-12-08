@@ -14,20 +14,174 @@ export async function sendTelegramMessage(text: string, parseMode: "Markdown" | 
     throw new Error("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID are not set");
   }
 
-  const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      chat_id: chatId,
-      text,
-      ...(parseMode ? { parse_mode: parseMode } : {}),
-      disable_web_page_preview: true,
-    }),
-    signal: opts.signal,
-  });
-  if (!res.ok) {
-    throw new Error(`Telegram ${res.status}: ${await res.text()}`);
+  let res: Response;
+  try {
+    res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text,
+        ...(parseMode ? { parse_mode: parseMode } : {}),
+        disable_web_page_preview: true,
+      }),
+      // a hung call must never hold the scan, whose function has 60 seconds in all
+      signal: opts.signal ?? AbortSignal.timeout(SEND_TIMEOUT_MS),
+    });
+  } catch (e) {
+    throw withoutKey(e, token);
   }
+  if (!res.ok) throw await refusal(res);
+}
+
+/** The error may end up in the logs: it must never carry the bot key (a bad address is quoted whole). */
+function withoutKey(e: unknown, token: string): unknown {
+  if (e instanceof Error && e.message.includes(token)) e.message = e.message.split(token).join("<bot key>");
+  return e;
+}
+
+/** Telegram's refusal as an error "Telegram <status>: <body>", with the status and, when it gives one, how long to wait (refusedSend and retryWait read both). */
+async function refusal(res: Response): Promise<Error> {
+  const body = await res.text();
+  // asked too often (429), Telegram says how long to wait: {"parameters":{"retry_after":5}}
+  let retryAfter: number | undefined;
+  try {
+    const n = Number((JSON.parse(body) as { parameters?: { retry_after?: unknown } }).parameters?.retry_after);
+    if (Number.isFinite(n) && n >= 0) retryAfter = n;
+  } catch {
+    /* not JSON: no wait given */
+  }
+  return Object.assign(new Error(`Telegram ${res.status}: ${body}`), { status: res.status, retryAfter });
+}
+
+/** Telegram cuts a photo's caption at this many characters; a longer one is refused. */
+export const CAPTION_LIMIT = 1024;
+/** How long one photo upload may take before it is given up: a little longer than a text, the picture is ~150 KB. */
+export const PHOTO_TIMEOUT_MS = 10_000;
+
+/**
+ * A caption Telegram accepts: at most CAPTION_LIMIT characters, cut at the end
+ * with "…" when longer. Counted the way Telegram counts (UTF-16 units: an
+ * emoji is two), never cutting an emoji in half.
+ */
+export function fitCaption(caption: string): string {
+  if (caption.length <= CAPTION_LIMIT) return caption;
+  let cut = CAPTION_LIMIT - 1;
+  // do not end on the first half of a surrogate pair
+  const code = caption.charCodeAt(cut - 1);
+  if (code >= 0xd800 && code <= 0xdbff) cut--;
+  return `${caption.slice(0, cut)}…`;
+}
+
+/**
+ * Sends a picture (the chart, lib/chart-image) with a short caption, as an
+ * upload (multipart/form-data), so the owner sees exactly the picture the AI
+ * was shown, not one drawn again a moment later. The same rules as
+ * sendTelegramMessage: the same credentials, a time limit (PHOTO_TIMEOUT_MS
+ * unless `signal` is given), the bot key never in an error, and a refusal
+ * thrown as "Telegram <status>: …" so refusedSend tells whether it may have
+ * arrived. `parseMode` null (the default) sends the caption as it is.
+ */
+export async function sendTelegramPhoto(
+  png: Uint8Array,
+  caption: string,
+  opts: { parseMode?: "Markdown" | null; signal?: AbortSignal; filename?: string } = {}
+): Promise<void> {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  const chatId = process.env.TELEGRAM_CHAT_ID;
+  if (!token || !chatId) {
+    throw new Error("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID are not set");
+  }
+  const form = new FormData();
+  form.append("chat_id", chatId);
+  if (caption) form.append("caption", fitCaption(caption));
+  if (opts.parseMode) form.append("parse_mode", opts.parseMode);
+  // a copy into a plain ArrayBuffer: a Node Buffer may be a view into a larger shared one
+  const bytes = new Uint8Array(png.byteLength);
+  bytes.set(png);
+  form.append("photo", new Blob([bytes.buffer], { type: "image/png" }), opts.filename ?? "chart.png");
+
+  let res: Response;
+  try {
+    // no Content-Type header: fetch sets multipart/form-data with its boundary itself
+    res = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, { method: "POST", body: form, signal: opts.signal ?? AbortSignal.timeout(PHOTO_TIMEOUT_MS) });
+  } catch (e) {
+    throw withoutKey(e, token);
+  }
+  if (!res.ok) throw await refusal(res);
+}
+
+/**
+ * Sends a picture with a formatted caption, and the plain caption when
+ * Telegram refuses the formatting (HTTP 400). Retried like the setup note
+ * (sendSetupAlert): only when it certainly did not arrive and may work a
+ * moment later, up to SEND_ATTEMPTS times, and nothing is started that could
+ * run past `deadline` (wall-clock ms). Returns the attempt it went out on;
+ * throws the last error.
+ */
+export async function sendPhotoAlert(
+  png: Uint8Array,
+  caption: { formatted: string; plain: string },
+  opts: { deadline?: number; sleep?: (ms: number) => Promise<void> } = {}
+): Promise<number> {
+  const deadline = opts.deadline ?? Infinity;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  for (let attempt = 1; ; attempt++) {
+    try {
+      try {
+        await sendTelegramPhoto(png, caption.formatted, { parseMode: "Markdown" });
+      } catch (e) {
+        if (!/^Telegram 400\b/.test((e as Error).message)) throw e;
+        await sendTelegramPhoto(png, caption.plain, { parseMode: null });
+      }
+      return attempt;
+    } catch (e) {
+      const wait = retryWait(e, attempt);
+      if (wait == null || attempt >= SEND_ATTEMPTS || Date.now() + wait + 2 * PHOTO_TIMEOUT_MS > deadline) throw e;
+      await sleep(wait);
+    }
+  }
+}
+
+/** How long one Telegram send may take before it is given up (the Bitcoin messages use the same, lib/engine/btcNotices.ts). */
+export const SEND_TIMEOUT_MS = 8_000;
+/** How often a setup note is tried within one scan, and how long to wait in between when Telegram does not say. */
+export const SEND_ATTEMPTS = 3;
+const RETRY_WAIT_MS = [1_000, 2_000];
+/** A 429 asking for a longer wait than this is not waited out: the scan has no time for it. */
+const MAX_RETRY_WAIT_MS = 5_000;
+
+/**
+ * Whether a failed send certainly did not reach Telegram: Telegram answered
+ * with an error, or the connection was never made. A timeout, or a connection
+ * dropped after the request left, may have delivered it — such a send is never
+ * repeated. Nor is a gateway error (502, 504): Telegram's front server gave up
+ * waiting for the one behind it, which may have sent the message all the same.
+ * Otherwise the same rule as the Bitcoin messages (lib/engine/btcNotices.ts).
+ */
+export function refusedSend(e: unknown): boolean {
+  const err = e as { message?: string; cause?: { code?: string } };
+  const status = /^Telegram (\d{3})\b/.exec(err.message ?? "")?.[1];
+  if (status) return status !== "502" && status !== "504";
+  // UND_ERR_CONNECT_TIMEOUT: the connection itself was not made in time, so nothing left
+  return ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT"].includes(err.cause?.code ?? "");
+}
+
+/**
+ * How long to wait before asking again, or null when asking again is no use.
+ * Only a send that certainly did not arrive is repeated, and only when it may
+ * work a moment later: Telegram busy (429, with the wait it asks for), at fault
+ * (500, 503), or not reached. A 400, 401 or 403 would be refused again.
+ */
+function retryWait(e: unknown, attempt: number): number | null {
+  if (!refusedSend(e)) return null;
+  const { status, retryAfter } = e as { status?: number; retryAfter?: number };
+  const usual = RETRY_WAIT_MS[Math.min(attempt, RETRY_WAIT_MS.length) - 1];
+  if (status === 429) {
+    const ms = retryAfter != null ? retryAfter * 1000 : usual;
+    return ms <= MAX_RETRY_WAIT_MS ? ms : null;
+  }
+  return status == null || status >= 500 ? usual : null;
 }
 
 const pairLabel = (pair: string) => pair.replace("_", "/");
@@ -269,7 +423,28 @@ export async function sendFormatted(formatted: string, plain: string): Promise<v
   }
 }
 
-/** Sends the setup note. When Telegram refuses the formatting (HTTP 400), the same note goes out as plain text. */
-export async function sendSetupAlert(note: SetupNote): Promise<void> {
-  await sendFormatted(setupMessage(note), setupMessage(note, true));
+/**
+ * Sends the setup note, and returns on which attempt it went out. When Telegram
+ * refuses the formatting (HTTP 400), the same note goes out as plain text. When
+ * it refuses the note outright for a passing reason (429 too many requests, a
+ * 500 or 503, no connection), it is asked again a moment later, up to
+ * SEND_ATTEMPTS times in all — never after a timeout, a dropped connection or a
+ * gateway error (502, 504), when the note may have arrived: one note twice is
+ * worse than a note late. Nothing is started
+ * that could run past `deadline` (wall-clock ms). The last error is thrown.
+ */
+export async function sendSetupAlert(note: SetupNote, opts: { deadline?: number; sleep?: (ms: number) => Promise<void> } = {}): Promise<number> {
+  const deadline = opts.deadline ?? Infinity;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await sendFormatted(setupMessage(note), setupMessage(note, true));
+      return attempt;
+    } catch (e) {
+      const wait = retryWait(e, attempt);
+      // the next try, plain-text fallback included, must end before the deadline
+      if (wait == null || attempt >= SEND_ATTEMPTS || Date.now() + wait + 2 * SEND_TIMEOUT_MS > deadline) throw e;
+      await sleep(wait);
+    }
+  }
 }

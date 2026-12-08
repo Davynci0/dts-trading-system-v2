@@ -19,8 +19,9 @@ async function handle(req: NextRequest, body: Record<string, unknown> | null, so
   if (secret && req.headers.get("authorization") !== `Bearer ${secret}` && !body) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
-  // the AI's review of a flagged setup runs after the response has gone out, so the scheduler is not kept waiting
-  const summary = await runScan({ pairs: parsePairs(req, body), source, defer: (work) => after(work) });
+  // the AI's review of a flagged setup runs after the response has gone out, so the scheduler is not kept waiting;
+  // the deadline keeps a setup note's retries inside this function's time
+  const summary = await runScan({ pairs: parsePairs(req, body), source, defer: (work) => after(work), deadline: started + maxDuration * 1000 - 4000 });
   // a back-up for the one-minute check: the Bitcoin trades on Telegram, after the response, each message once
   if (source === "schedule") {
     after(async () => {

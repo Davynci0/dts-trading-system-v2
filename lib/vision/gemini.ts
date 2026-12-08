@@ -1,14 +1,14 @@
 /**
  * Vision AI client — now powered by OpenRouter for provider flexibility.
  * Used by the dashboard's Ask AI button. Model comes from
- * OPENROUTER_VISION_MODEL (default "anthropic/claude-haiku-4.5") or
+ * OPENROUTER_VISION_MODEL (default "anthropic/claude-sonnet-5.5") or
  * GEMINI_MODEL fallback for backwards compat.
  */
 
 import { openrouterAnalyze } from "./openrouter";
 
 export function geminiModel(): string {
-  return process.env.OPENROUTER_VISION_MODEL ?? process.env.GEMINI_MODEL ?? "anthropic/claude-haiku-4.5";
+  return process.env.OPENROUTER_VISION_MODEL ?? process.env.GEMINI_MODEL ?? "anthropic/claude-sonnet-5.5";
 }
 
 export interface GeminiCall {

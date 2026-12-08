@@ -15,8 +15,16 @@ export interface OverlayData {
   /** the system's read: the levels a 15-minute close has to break for an entry, and the swing a stop would go beyond */
   trend?: {
     direction: "long" | "short";
-    /** the last swing and each channel; `armed` is false while price is already beyond the level */
-    levels: { label: string; price: number; armed: boolean }[];
+    /**
+     * the last swing and each channel; `armed` is false while price is already beyond the level.
+     * `kind` "close" (the default): a close beyond the level is an entry. "momentum": a close beyond
+     * it counts only on a momentum candle, so it is drawn as a plain level, with no BUY/SELL promise.
+     */
+    levels: { label: string; price: number; armed: boolean; kind?: "close" | "momentum" }[];
+    /** a momentum candle of this many ATR in the trend's direction is an entry at any price (gold); absent where there is no such entry */
+    momentumAtr?: number | null;
+    /** … and shorter than this many ATR: a longer candle is not traded */
+    momentumMaxAtr?: number | null;
     /** the broken swing the pullback entry is waiting at */
     pullback?: { level: number; touched: boolean } | null;
     /** false while the trend readings do not agree */
@@ -39,7 +47,7 @@ export interface OverlayData {
   dayLevels?: { high: number; low: number } | null;
   /** the moving averages of the chart shown (20-, 50-, 200-EMA) */
   emas?: { period: number; points: { time: number; value: number }[] }[];
-  /** stretches of candles in which no new trade is taken (first and last candle open time) */
+  /** stretches of candles in which only some entries are taken — on gold, the pullback only (first and last candle open time) */
   quiet?: { from: number; to: number; bars: number; label: string }[];
   /** fresh 1-hour supply (sell) and demand (buy) zones */
   sdZones?: { kind: "demand" | "supply"; low: number; high: number; known: number; /** open time of the chart candle the band starts at */ from?: number }[];
@@ -66,6 +74,25 @@ export interface OverlayData {
     outcome: "win" | "loss";
     r: number;
   }[];
+  /**
+   * the AI's own setup suggestions (lib/ai/suggest.ts) — an opinion, not the tested rules — drawn in their own
+   * style, dashed purple and marked "AI", so they are never taken for a rules setup
+   */
+  ai?: {
+    side: "buy" | "sell";
+    entry: number;
+    stop: number;
+    target: number;
+    entryType: "market" | "limit";
+    /** open time of the chart candle the lines start at */
+    startTime: number;
+    /** open time of the candle it ended on; null while it waits or runs (the lines go to the right edge) */
+    endTime: number | null;
+    /** reward/risk, for the target's tag */
+    ratio: number;
+    /** what has happened to it, in a word or two (e.g. "waiting", "hit target") */
+    state: string;
+  }[];
   /** price display precision on labels */
   digits?: number;
 }
@@ -85,6 +112,7 @@ export const CHART_COLORS = {
   ink: "229,231,235",
   win: "8,153,129", // TradingView's green and red, as the candles
   loss: "242,54,69",
+  ai: "168,85,247", // purple — the AI's own suggestions, not the rules
 } as const;
 
 const rgba = (rgb: string, alpha: number) => `rgba(${rgb},${alpha})`;
@@ -162,7 +190,7 @@ class OverlayPaneView implements IPrimitivePaneView {
           };
           const side = (direction: "long" | "short") => (direction === "long" ? "BUY" : "SELL");
 
-          // ── the hours with no new trades: a faint band behind everything ──
+          // ── the quiet hours (only the pullback entry): a faint band behind everything ──
           for (const q of data.quiet ?? []) {
             const [xa, xb] = [X(q.from), X(q.to)];
             if (xa == null || xb == null) continue;
@@ -293,15 +321,30 @@ class OverlayPaneView implements IPrimitivePaneView {
             const t = data.trend;
             const up = t.direction === "long";
             // nothing is drawn while no trade is possible: a level that cannot be traded is only noise.
-            // Of the levels a close has to break, only the nearest one that price has not passed yet is drawn.
-            const armed = t.ready ? t.levels.filter((l) => l.armed).map((l) => l.price) : [];
-            if (armed.length > 0) {
-              const price = up ? Math.min(...armed) : Math.max(...armed);
-              const y = Y(price);
-              if (y != null) {
-                line(0, W, y, C.trend, 0.7, 1, [8, 4]);
-                tag(`${side(t.direction)} if a ${t.candleName ?? "15-min"} candle closes ${up ? "above" : "below"} ${fmt(price)}`, 8, y + (up ? -3 : 13), C.trend, "left", 3, { small: true });
-              }
+            // Of the levels a close beyond is an entry at, only the nearest one that price has not passed yet is drawn.
+            const armed = t.ready ? t.levels.filter((l) => l.armed) : [];
+            const nearest = (ls: typeof armed) => (ls.length ? ls.reduce((a, b) => ((up ? b.price < a.price : b.price > a.price) ? b : a)) : null);
+            const entryLevel = nearest(armed.filter((l) => (l.kind ?? "close") === "close"));
+            const candle = t.candleName ?? "15-min";
+            const yEntry = entryLevel ? Y(entryLevel.price) : null;
+            if (entryLevel && yEntry != null) {
+              line(0, W, yEntry, C.trend, 0.7, 1, [8, 4]);
+              tag(`${side(t.direction)} if a ${candle} candle closes ${up ? "above" : "below"} ${fmt(entryLevel.price)}`, 8, yEntry + (up ? -3 : 13), C.trend, "left", 3, { small: true });
+            }
+            // the momentum candle is an entry at any price, so it has no line: its words go under the entry tag, or top right without one
+            const m = t.momentumAtr;
+            if (t.ready && m != null && m > 0) {
+              const size = t.momentumMaxAtr != null ? `${m}–${t.momentumMaxAtr} ATR` : `${m} ATR+`;
+              const words = `also a ${side(t.direction)} entry: any ${up ? "rising" : "falling"} ${candle} candle of ${size} closing near its ${up ? "high" : "low"}`;
+              if (yEntry != null) tag(words, 8, yEntry + (up ? -16 : 26), C.trend, "left", 3.5, { small: true, dim: true });
+              else tag(words, W - 4, 12, C.trend, "right", 3.5, { small: true, dim: true });
+            }
+            // a 3/6/12/24-hour level is no entry on its own: a close beyond it counts only on a momentum candle — a plain, faint level
+            const channel = nearest(armed.filter((l) => l.kind === "momentum" && l.price !== entryLevel?.price));
+            const yC = channel ? Y(channel.price) : null;
+            if (channel && yC != null) {
+              line(0, W, yC, C.trend, 0.35, 1, [1, 4]);
+              tag(`${channel.label} ${fmt(channel.price)} — a close ${up ? "above" : "below"} counts only on ${m != null ? `a candle of ${m} ATR+` : "a momentum candle"}`, 8, yC + (up ? -3 : 13), C.trend, "left", 5, { small: true, dim: true });
             }
             // the pullback entry: the broken swing price has to come back to, and close back beyond
             const yP = t.pullback && (t.ready || t.pullbackOnly) ? Y(t.pullback.level) : null;
@@ -340,6 +383,24 @@ class OverlayPaneView implements IPrimitivePaneView {
               line(x0, W, yN, C.loss, 0.95, 1.5, dash);
               tag(`STOP NOW ${fmt(p.stopNow!)} (moved — profit locked)`, W - 4, yN - 3, C.loss, "right", 0);
             }
+          }
+
+          // ── the AI's suggestions: dashed purple, every tag marked "AI" ───
+          for (const a of data.ai ?? []) {
+            const x0 = Math.max(X(a.startTime) ?? 0, 0);
+            const x1 = a.endTime == null ? W : Math.min(X(a.endTime) ?? W, W);
+            const [yE, yS, yT] = [Y(a.entry), Y(a.stop), Y(a.target)];
+            if (yE == null || yS == null || yT == null || x1 <= x0) continue;
+            const live = a.endTime == null;
+            const alpha = live ? 0.95 : 0.5;
+            line(x0, x1, yE, C.ai, alpha, 1.5, [6, 4]);
+            line(x0, x1, yS, C.ai, alpha * 0.8, 1, [2, 3]);
+            line(x0, x1, yT, C.ai, alpha * 0.8, 1, [2, 3]);
+            const at = live ? W - 4 : x1;
+            const dim = !live;
+            tag(`AI ${a.side === "buy" ? "BUY" : "SELL"}${a.entryType === "limit" ? " limit" : ""} ${fmt(a.entry)} · ${a.state}`, at, yE - 3, C.ai, "right", live ? 1.5 : 5, { dim });
+            tag(`AI stop ${fmt(a.stop)}`, at, yS - 3, C.ai, "right", live ? 2.5 : 6, { small: true, dim });
+            tag(`AI target ${fmt(a.target)} · 1:${a.ratio.toFixed(1)}`, at, yT - 3, C.ai, "right", live ? 2.5 : 6, { small: true, dim });
           }
 
           // ── label layout: by priority; no room means no label ────────────

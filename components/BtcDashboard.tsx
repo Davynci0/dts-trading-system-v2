@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Chart from "@/components/Chart";
 import MarketSwitch from "@/components/MarketSwitch";
+import { BTC_NOTICES_FROM, btcStopNow, btcTradeSent } from "@/components/btcTrade";
 import type { OverlayData } from "@/components/chartOverlay";
 import type { BtcState } from "@/lib/analysis/btc";
 import type { BtcStats, BtcTrade } from "@/lib/backtest/btc";
@@ -60,13 +61,15 @@ const totalR = (r: number) => `${r >= 0 ? "+" : "−"}${Math.abs(r).toFixed(1)}R
 const pct = (x: number) => `${Math.round(x * 100)}%`;
 const clock = (ms: number, seconds = false) => new Date(ms).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", ...(seconds ? { second: "2-digit" } : {}), hour12: false });
 const when = (sec: number) => new Date(sec * 1000).toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hour12: false });
+const day = (sec: number) => new Date(sec * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short" });
 const OUTCOME: Record<BtcTrade["outcome"], string> = { target: "target", stop: "stop", lock: "moved stop", time: "time limit", open: "open" };
 
 /**
  * The Bitcoin system's page: the 4-hour chart with the trend line, yesterday's
  * high and low and the level the next trade needs, what the rules are waiting
- * for, the trades they would have taken over the last weeks, and the five-year
- * backtest. Nothing here is a sent signal.
+ * for, the trades they took over the last weeks, and the five-year backtest.
+ * The trades go to Telegram since 7 December 2026 (lib/engine/btcNotices.ts);
+ * the ones before are the rules' record only, and the page says which is which.
  */
 export default function BtcDashboard() {
   const [data, setData] = useState<Payload | null>(null);
@@ -138,6 +141,9 @@ export default function BtcDashboard() {
   }, [live, candles, rules, updatedAt]);
 
   const open = data?.trades.find((t) => t.outcome === "open") ?? null;
+  /** the open trade's stop now, once the profit lock has moved it: the level the Telegram "move your stop" note gives */
+  const openStopNow = open ? btcStopNow(open) : null;
+  const openSent = open ? btcTradeSent(open) : false;
 
   const overlay = useMemo<OverlayData>(() => {
     if (!data || !state || candles.length === 0) return { digits: 0 };
@@ -152,14 +158,14 @@ export default function BtcDashboard() {
       emas: [{ period: 200, points: data.ema.filter((p) => p.time >= first) }],
       dayLevels: state.prevHigh != null && state.prevLow != null ? { high: state.prevHigh, low: state.prevLow } : null,
       positions: open
-        ? [{ label: "BTC DAY-BREAK (simulated)", direction: open.direction, entry: open.entry, stopLoss: open.stopLoss, takeProfit: open.takeProfit, startTime: barAt(open.entryTime).time, rMultiple: data.rules.targetR }]
+        ? [{ label: openSent ? "BTC DAY-BREAK" : "BTC DAY-BREAK (not sent)", direction: open.direction, entry: open.entry, stopLoss: open.stopLoss, takeProfit: open.takeProfit, stopNow: openStopNow, startTime: barAt(open.entryTime).time, rMultiple: data.rules.targetR }]
         : [],
       history: data.trades
         .filter((t) => t.outcome !== "open" && t.exitTime >= first)
         .map((t) => ({ direction: t.direction, entry: t.entry, startTime: barAt(t.entryTime).time, endTime: barAt(t.exitTime - 1).time, exitPrice: t.exitPrice, outcome: t.rAchieved > 0 ? ("win" as const) : ("loss" as const), r: t.rAchieved })),
       digits: 0,
     };
-  }, [data, state, candles, open]);
+  }, [data, state, candles, open, openStopNow, openSent]);
 
   const sell = state?.trend === -1;
   const sideLine = !state
@@ -248,10 +254,18 @@ export default function BtcDashboard() {
                     {open.direction === "long" ? "BUY" : "SELL"} from {usd(open.entry)} <span className="font-normal text-neutral-500">· since {when(open.entryTime)}</span>
                   </div>
                   <div className="mt-1 font-mono text-neutral-300">
-                    SL {usd(open.stopLoss)} · TP {usd(open.takeProfit)}
+                    {openStopNow != null ? `Stop now ${usd(openStopNow)}` : `SL ${usd(open.stopLoss)}`} · TP {usd(open.takeProfit)}
                   </div>
+                  {openStopNow != null && (
+                    <div className="mt-0.5 font-mono text-[10px] text-emerald-300">
+                      Moved from {usd(open.stopLoss)} to +{rules.lockToR}R{open.lockTime != null ? ` on ${when(open.lockTime)}` : ""} — profit locked
+                    </div>
+                  )}
                   <div className="mt-0.5 text-[10px] text-neutral-400">
-                    Simulated, not a sent signal. At +{rules.lockAtR}R the stop moves to +{rules.lockToR}R; closed at market after {rules.holdHours} hours of trading if neither level is hit.
+                    {openSent
+                      ? "Goes to Telegram, with the stop move and the close (this page cannot see whether each message arrived)."
+                      : `Not sent to Telegram: it began before the Bitcoin trades went there (${day(BTC_NOTICES_FROM)}). The rules' levels, for your own call.`}{" "}
+                    {openStopNow == null ? `At +${rules.lockAtR}R the stop moves to +${rules.lockToR}R; closed` : "Closed"} at market after {rules.holdHours} hours of trading if neither level is hit.
                   </div>
                 </div>
               )}
@@ -352,7 +366,7 @@ export default function BtcDashboard() {
               <span className="text-xs text-neutral-500">{closed.length > 0 ? `${closed.filter((t) => t.rAchieved > 0).length}/${closed.length} won · ${totalR(closedTotal)}` : ""}</span>
             </div>
             <p className="mb-2 text-[11px] text-neutral-500">
-              What the rules would have taken{data.simulatedFrom ? ` since ${new Date(data.simulatedFrom * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short" })}` : ""} — simulated, not sent signals.
+              What the rules took{data.simulatedFrom ? ` since ${day(data.simulatedFrom)}` : ""}. Trades from {day(BTC_NOTICES_FROM)} on go to Telegram; the ones before were not sent.
             </p>
             {data.trades.length === 0 ? (
               <p className="text-xs text-neutral-600">No trade in this period.</p>
@@ -370,7 +384,10 @@ export default function BtcDashboard() {
                       SL {usd(t.stopLoss)} · TP {usd(t.takeProfit)}
                     </div>
                     <div className={`mt-0.5 ${t.outcome === "open" ? "text-sky-300" : t.rAchieved > 0 ? "text-teal-400" : "text-red-400"}`}>
-                      {t.outcome === "open" ? "open" : `${OUTCOME[t.outcome]} at ${usd(t.exitPrice)} · ${signedR(t.rAchieved)} · ${Math.round((t.bars * 15) / 60)} h`}
+                      {t.outcome === "open"
+                        ? `open${btcStopNow(t) != null ? ` · stop moved to ${usd(btcStopNow(t)!)}` : ""}`
+                        : `${OUTCOME[t.outcome]} at ${usd(t.exitPrice)} · ${signedR(t.rAchieved)} · ${Math.round((t.bars * 15) / 60)} h`}
+                      <span className="text-neutral-600"> · {btcTradeSent(t) ? "to Telegram" : "not sent"}</span>
                     </div>
                   </li>
                 ))}

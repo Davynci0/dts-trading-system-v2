@@ -3,6 +3,7 @@
 import { lockOf } from "@/lib/analysis/lock";
 import { targetLabel, targetROfRow } from "@/lib/analysis/target";
 import { strategyOf, type Signal } from "@/lib/types";
+import { entryLines, isSwingLevel } from "@/lib/display/gold";
 
 /** The system's read of the last closed 15-minute candle, as /api/analysis reports it. */
 export interface TrendSummary {
@@ -69,10 +70,11 @@ const clock = (ms: number) => new Date(ms).toLocaleTimeString(undefined, { hour:
 const shape = (t: number) => (t === 1 ? "bullish" : t === -1 ? "bearish" : "not known");
 
 /**
- * The system at a glance: what it is waiting for in one sentence, the
- * conditions that are still missing, and the setup it is following silently
- * ("as if taken") with the time that record has left. The conditions already
- * met, the levels and the rules are folded away.
+ * The system at a glance: what it is waiting for in one sentence, the six
+ * trend confirmations and the four entries (always in view — a phone shows no
+ * hover text), the conditions that are still missing, and the setup it is
+ * following silently ("as if taken") with the time that record has left. The
+ * other conditions already met, the levels and the rules are folded away.
  */
 export default function TrendTracker({ trend, signals, price, digits = 2 }: { trend: TrendSummary | null; signals: Signal[]; price: number | null; digits?: number }) {
   const px = (n: number) => n.toFixed(digits);
@@ -91,22 +93,13 @@ export default function TrendTracker({ trend, signals, price, digits = 2 }: { tr
   const up = trend?.dailyTrend === 1;
   // the level a new trade's stop would go beyond: the low (buy) / high (sell) of the last two candles
   const stopSwing = trend?.stopLevel ?? null;
-  const missing = trend ? trend.checks.filter((c) => !c.met) : [];
-  const done = trend ? trend.checks.filter((c) => c.met) : [];
-  /** the entry condition spells out every entry; in the list it is one line, with the rest on hover */
-  const short = (label: string) => (label.startsWith("Entry:") ? "An entry candle on the 15-minute chart" : label);
-  /** the six confirmations under the check that counts them — among the missing conditions, only the ones not met */
-  const sixOf = (c: { label: string; met: boolean }) =>
-    c.label.startsWith("Trend confirmations") && trend?.confirmations ? (
-      <ul className="ml-4 mt-1 space-y-0.5 border-l border-neutral-800 pl-2">
-        {trend.confirmations.filter((x) => c.met || !x.met).map((x) => (
-          <li key={x.label} className={`flex items-start gap-1.5 text-[11px] ${x.met ? "text-teal-300/80" : "text-neutral-500"}`}>
-            <span>{x.met ? "✓" : "✗"}</span>
-            {x.label}
-          </li>
-        ))}
-      </ul>
-    ) : null;
+  // the confirmations and the entry have their own blocks, always in view; the lists hold the other conditions
+  const ownBlock = (label: string) => label.startsWith("Trend confirmations") || label.startsWith("Entry:");
+  const missing = trend ? trend.checks.filter((c) => !c.met && !ownBlock(c.label)) : [];
+  const done = trend ? trend.checks.filter((c) => c.met && !ownBlock(c.label)) : [];
+  const sixCheck = trend?.checks.find((c) => c.label.startsWith("Trend confirmations")) ?? null;
+  const entryCheck = trend?.checks.find((c) => c.label.startsWith("Entry:")) ?? null;
+  const entries = trend && trend.dailyTrend !== 0 ? entryLines(up, trend, px) : [];
 
   return (
     <div className="rounded-lg border border-neutral-800 bg-neutral-900 p-4">
@@ -119,17 +112,53 @@ export default function TrendTracker({ trend, signals, price, digits = 2 }: { tr
       ) : (
         <>
           <p className={`mb-3 text-sm font-medium leading-snug ${headline.tone}`}>{headline.text}</p>
+          {sixCheck && trend.confirmations && (
+            <div className="mb-3">
+              <h3 className={`flex items-start gap-2 text-xs font-medium ${sixCheck.met ? "text-teal-300" : "text-neutral-300"}`}>
+                <span className={`mt-1 inline-block h-2 w-2 shrink-0 rounded-full ${sixCheck.met ? "bg-teal-400" : "bg-amber-500/70"}`} />
+                {sixCheck.label}
+              </h3>
+              <ul className="ml-1 mt-1 space-y-0.5 border-l border-neutral-800 pl-2">
+                {trend.confirmations.map((x) => (
+                  <li key={x.label} className={`flex items-start gap-1.5 text-[11px] leading-snug ${x.met ? "text-teal-300/90" : "text-neutral-500"}`}>
+                    <span className="shrink-0">{x.met ? "✓" : "✗"}</span>
+                    <span className="min-w-0">{x.label}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {entryCheck && entries.length > 0 && (
+            <div className="mb-3">
+              {/* "an entry" only when the rules flagged it: an entry candle can still be stopped (the quiet hours, a zone, its size) */}
+              <h3 className={`flex items-start gap-2 text-xs font-medium ${trend.setup ? "text-teal-300" : "text-neutral-300"}`}>
+                <span className={`mt-1 inline-block h-2 w-2 shrink-0 rounded-full ${trend.setup ? "bg-teal-400" : "bg-amber-500/70"}`} />
+                {trend.setup
+                  ? `This candle is an entry (${trend.setup.trigger})`
+                  : entryCheck.met && trend.blocked
+                    ? `This candle would be an entry, but: ${trend.blocked}`
+                    : `Entry: any one of four, on a 15-minute close (${up ? "buy" : "sell"} side)`}
+              </h3>
+              <ol className="ml-1 mt-1 space-y-0.5 border-l border-neutral-800 pl-2">
+                {entries.map((e, k) => (
+                  <li key={e.name} className="text-[11px] leading-snug text-neutral-400">
+                    <span className="text-sky-300/90">
+                      {k + 1}. {e.name}:
+                    </span>{" "}
+                    {e.text}
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )}
           {missing.length > 0 && (
             <div className="mb-3">
               <h3 className="mb-1 text-[11px] font-medium uppercase tracking-wide text-neutral-500">Still missing</h3>
               <ul className="space-y-1">
                 {missing.map((c) => (
-                  <li key={c.label} className="text-xs text-neutral-300" title={c.label}>
-                    <span className="flex items-start gap-2">
-                      <span className="mt-1 inline-block h-2 w-2 shrink-0 rounded-full bg-amber-500/70" />
-                      {short(c.label)}
-                    </span>
-                    {sixOf(c)}
+                  <li key={c.label} className="flex items-start gap-2 text-xs text-neutral-300">
+                    <span className="mt-1 inline-block h-2 w-2 shrink-0 rounded-full bg-amber-500/70" />
+                    {c.label}
                   </li>
                 ))}
               </ul>
@@ -167,12 +196,9 @@ export default function TrendTracker({ trend, signals, price, digits = 2 }: { tr
             <summary className="cursor-pointer text-neutral-400 hover:text-neutral-200">Conditions met ({done.length})</summary>
             <ul className="mt-2 space-y-1">
               {done.map((c) => (
-                <li key={c.label} className="text-xs text-teal-300/90" title={c.label}>
-                  <span className="flex items-start gap-2">
-                    <span className="mt-1 inline-block h-2 w-2 shrink-0 rounded-full bg-teal-400" />
-                    {short(c.label)}
-                  </span>
-                  {sixOf(c)}
+                <li key={c.label} className="flex items-start gap-2 text-xs text-teal-300/90">
+                  <span className="mt-1 inline-block h-2 w-2 shrink-0 rounded-full bg-teal-400" />
+                  {c.label}
                 </li>
               ))}
             </ul>
@@ -195,7 +221,9 @@ export default function TrendTracker({ trend, signals, price, digits = 2 }: { tr
               {trend.levels.map((l) => (
                 <li key={l.label} className={`flex justify-between ${l.armed ? "text-sky-300" : "text-neutral-600"}`}>
                   <span>
-                    {up ? "buy above" : "sell below"} ({l.label}){l.armed ? "" : " — already beyond"}
+                    {/* a close beyond the last swing is an entry; beyond a 3/6/12/24-hour level only on a momentum candle */}
+                    {isSwingLevel(l.label) ? `${up ? "buy above" : "sell below"} (${l.label})` : `${l.label} — a close ${up ? "above" : "below"} counts only on a momentum candle`}
+                    {l.armed ? "" : " — already beyond"}
                   </span>
                   <span>{px(l.price)}</span>
                 </li>

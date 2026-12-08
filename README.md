@@ -139,7 +139,7 @@ at the same data, so the note says what the test found and promises nothing.
 *The AI half is not tested, and cannot be on past candles* — the model may know what happened. After a
 setup's note has gone out, the note and the closed candles behind it (20 daily, 72 one-hour, 64
 fifteen-minute) go to a model on OpenRouter (`OPENROUTER_REVIEW_MODEL`, default
-`anthropic/claude-opus-5.5`), which answers approve or not, with up to three points for and against and
+`anthropic/claude-sonnet-5.5`), which answers approve or not, with up to three points for and against and
 the main risk. Its answer is stored on the row (`vision_verdict`, `vision_note` — columns that already
 existed) and follows on Telegram as a second message with the final grade. It runs after the scan's
 response has gone (`after()`), never holds a flag back, and a failed or unreadable answer is "could not

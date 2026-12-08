@@ -5,6 +5,7 @@ import { isLiveSignal, type Signal } from "@/lib/types";
 import { RECORD_END_WORDS, recordEnd, type RecordEnd } from "@/lib/analysis/record";
 import { gradeOfRow } from "@/lib/analysis/grade";
 import { targetLabel, targetROfRow } from "@/lib/analysis/target";
+import { rowEntryType, rowRead } from "@/lib/display/gold";
 
 const fmtTime = (iso: string) =>
   new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
@@ -87,6 +88,9 @@ export default function SignalFeed() {
           // "pending" only while the AI can still be answering; after that a setup without an answer is grade B
           const read = live ? gradeOfRow(s.confirmations, s.vision_verdict) : null;
           const grade = read === "pending" && readAt - Date.parse(s.created_at) > 3 * 60_000 ? "B" : read;
+          // what the row keeps of its read: the confirmations met when it was flagged, and which entry it was
+          const six = live ? rowRead(s.confirmations) : null;
+          const entryType = live ? rowEntryType(s.confirmations) : null;
           return (
             <li key={s.id} className={`rounded border border-neutral-800 bg-neutral-950 p-2 text-xs ${live ? "" : "opacity-60"}`}>
               <div className="flex justify-between gap-2">
@@ -96,6 +100,11 @@ export default function SignalFeed() {
                   {grade && (
                     <span className={`ml-1.5 rounded border px-1 text-[10px] ${grade === "A" ? "border-teal-700 text-teal-300" : "border-neutral-700 text-neutral-400"}`} title="Grade A = five or more confirmations and the AI's approval. The AI's approval is an opinion, counted from 7 December 2026.">
                       {grade === "pending" ? "AI review pending" : `grade ${grade}`}
+                    </span>
+                  )}
+                  {(six || entryType) && (
+                    <span className="ml-1.5 text-[10px] font-normal text-neutral-400">
+                      {[six ? `${six.met} of ${six.of} confirmations` : null, entryType].filter(Boolean).join(" · ")}
                     </span>
                   )}
                 </span>

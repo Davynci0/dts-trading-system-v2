@@ -24,10 +24,9 @@ import {
   type TrendState,
 } from "@/lib/analysis/trend";
 import { scoreOpenSignals } from "@/lib/engine/outcomes";
-import { sendSetupAlert, type SetupNote } from "@/lib/telegram";
+import { refusedSend, sendSetupAlert, setupMessage, type SetupNote } from "@/lib/telegram";
 import { chartPath, SITE_URL } from "@/lib/site";
 import { reviewAvailable, reviewSetup } from "@/lib/ai/review";
-import { setupMessage } from "@/lib/telegram";
 import { createAdminClient } from "@/lib/supabase/admin";
 
 export interface ScanEvent {
@@ -128,6 +127,16 @@ export interface StoredSignal extends EarlierSignal {
 const ALREADY_SENT = "this signal has already been sent";
 
 /**
+ * The key of a setup's send claim in market_state (pair, M15, kind "setup"):
+ * one row per signal candle, written before the setup is recorded, so two scans
+ * at the same moment never both send it — the table's unique key refuses the
+ * second. Its payload then says what became of the note: sent, refused, unknown.
+ */
+export const noteClaimKey = (signalKey: string) => `note:${signalKey}`;
+/** Postgres' code for a row whose unique key is taken */
+const UNIQUE_VIOLATION = "23505";
+
+/**
  * Why a new trade may not be sent, or null when it may:
  *  - this signal candle has already been traded;
  *  - a trade is already open — the system holds one at a time;
@@ -173,7 +182,30 @@ interface Candidate {
   row: { entry: number; stop_loss: number; take_profit: number } & Record<string, unknown>;
   /** the trade in a line, for the scan log */
   describe: string;
-  announce: () => Promise<void>;
+  /** sends the note; resolves with the attempt it went out on */
+  announce: () => Promise<number>;
+}
+
+/** What became of a setup's note: it went out; Telegram certainly refused it; or it may have arrived (a timeout, a gateway error) and is not repeated. */
+export type NoteOutcome = { status: "sent"; attempts: number } | { status: "refused" | "unknown"; error: string };
+
+/**
+ * Sends a setup's note and says what became of it. Every outcome is printed —
+ * a send on one line, a failure as an error — so the hosting logs show each
+ * one (the scan's own log row is read by nothing and kept a day). `label` is
+ * the pair, side and candle: never the note itself, never a key.
+ */
+export async function deliverNote(label: string, send: () => Promise<number>): Promise<NoteOutcome> {
+  try {
+    const attempts = await send();
+    console.log(`[setup-note] ${label}: sent${attempts > 1 ? ` on attempt ${attempts}` : ""}`);
+    return { status: "sent", attempts };
+  } catch (e) {
+    const error = (e as Error).message.slice(0, 160);
+    const status = refusedSend(e) ? "refused" : "unknown";
+    console.error(`[setup-note] ${label}: ${status === "refused" ? "NOT SENT, Telegram refused it" : "MAY NOT HAVE ARRIVED (no clear answer), not sent again"} — ${error}`);
+    return { status, error };
+  }
 }
 
 /**
@@ -262,6 +294,8 @@ export async function runScan(opts: {
   dryRun?: boolean;
   /** runs work once the response has gone out (the route passes Next's `after`); without it the work is awaited */
   defer?: (work: () => Promise<void>) => void;
+  /** the wall-clock time (ms) by which the function must be done: a note is not tried again past it */
+  deadline?: number;
 }): Promise<ScanSummary> {
   const { pairs, sendTelegrams = true, source = "manual", dryRun = false } = opts;
   const now = opts.now ?? Date.now();
@@ -273,6 +307,8 @@ export async function runScan(opts: {
   /** the AI's second reading follows each note when its key is set (lib/ai/review.ts) */
   const aiOn = reviewAvailable();
   const events: ScanEvent[] = [];
+  /** errors already printed where they happened (a note that did not go out) — not printed twice at the end */
+  const printed = new Set<ScanEvent>();
   let units = 0;
   const lastCandle: Record<string, string> = {};
   // the log never gets in the way of a signal
@@ -384,7 +420,7 @@ export async function runScan(opts: {
         row: setupRow(setup, state, c, meter),
         describe: `${late ? "recovered late: " : ""}${up ? "buy" : "sell"} at ${setup.entry.toFixed(2)}, stop ${setup.stopLoss.toFixed(2)}, target ${setup.takeProfit.toFixed(2)} (${setup.targetR}R) — ${setup.trigger}`,
         // the note: a potential setup with the read behind it — nothing to place, nothing to do afterwards
-        announce: () => sendSetupAlert(note),
+        announce: () => sendSetupAlert(note, { deadline: opts.deadline }),
       });
       }
     } catch (e) {
@@ -413,23 +449,61 @@ export async function runScan(opts: {
             (known as StoredSignal[] | null)?.unshift({ strategy: c.strategy, variant: c.signal.key, direction: c.signal.direction, status: "active", outcome: null, outcome_at: null, entry: c.row.entry, stop_loss: c.row.stop_loss });
             continue;
           }
+          // Claim the note before it is recorded. Two scans at the same moment (the daily back-up cron landing on a
+          // scheduled scan) both pass the "already sent" check above; the claim's unique key lets only one record and send it.
+          const claim = { pair, timeframe: EXECUTION_TIMEFRAME, kind: "setup", dedupe_key: noteClaimKey(c.signal.key) };
+          const claimedAt = new Date().toISOString();
+          const { error: claimError } = await supabase!.from("market_state").insert({ ...claim, payload: { status: "sending", at: claimedAt } });
+          if (claimError?.code === UNIQUE_VIOLATION) {
+            push("skipped", `${c.late ? "the candle before: " : ""}another scan is sending this setup at the same moment — it goes out once, from there`, c.strategy);
+            // the other scan records it: it is open from here on, so this scan's next candidate (the newer candle) is not
+            // sent beside it — one trade at a time holds across the two scans, as if this one had recorded it
+            (known as StoredSignal[] | null)?.unshift({ strategy: c.strategy, variant: c.signal.key, direction: c.signal.direction, status: "active", outcome: null, outcome_at: null, entry: c.row.entry, stop_loss: c.row.stop_loss });
+            continue;
+          }
+          // the claim could not be written: sent as before, only without the guard against a second scan at the same moment
+          if (claimError) push("error", `the send could not be claimed (${claimError.message.slice(0, 80)}) — sent without the guard against a second scan`, c.strategy);
+          /** what became of the note, on its claim row: the one place a send is recorded (best effort, never in the way) */
+          const mark = async (payload: Record<string, unknown>) => {
+            if (claimError) return;
+            await supabase!.from("market_state").update({ payload: { ...payload, at: claimedAt }, updated_at: new Date().toISOString() }).match(claim).then(undefined, () => undefined);
+          };
           const { data: stored, error: insertError } = await supabase!.from("signals").insert({ pair, direction: c.signal.direction, strategy: c.strategy, variant: c.signal.key, status: "active", ...c.row }).select("id").single();
           if (insertError) {
+            // give the claim back, so the next scan may still record and send it
+            if (!claimError) await supabase!.from("market_state").delete().match(claim).then(undefined, () => undefined);
             push("skipped", `the trade could not be recorded (${insertError.message}) — not sent`, c.strategy);
             continue;
           }
           (known as StoredSignal[] | null)?.unshift({ strategy: c.strategy, variant: c.signal.key, direction: c.signal.direction, status: "active", outcome: null, outcome_at: null, entry: c.row.entry, stop_loss: c.row.stop_loss });
-          if (sendTelegrams) await c.announce().catch((e) => push("error", `the trade was recorded but Telegram failed: ${(e as Error).message.slice(0, 120)}`, c.strategy));
-          // the phone: one calm notice, with no repeats
+          let delivered = false;
+          if (sendTelegrams) {
+            const label = `${pair} ${c.signal.direction === "long" ? "buy" : "sell"} side, candle closed ${new Date(c.signal.time * 1000).toISOString()}`;
+            const outcome = await deliverNote(label, c.announce);
+            delivered = outcome.status === "sent";
+            if (outcome.status === "sent") await mark({ status: "sent", attempts: outcome.attempts });
+            else {
+              const ev: ScanEvent = { pair, timeframe: EXECUTION_TIMEFRAME, strategy: c.strategy, kind: "error", detail: `the trade was recorded but ${outcome.status === "refused" ? "Telegram refused the note" : "the note may not have arrived (no clear answer)"}, so no AI follow-up: ${outcome.error.slice(0, 120)}` };
+              events.push(ev);
+              printed.add(ev);
+              await mark({ status: outcome.status, error: outcome.error.slice(0, 120) });
+            }
+          } else await mark({ status: "messages off" });
+          // the phone: one calm notice, with no repeats — it goes out even when Telegram failed, as the one sign left
           if (sendTelegrams && stored?.id) {
-            const told = await pushAll(supabase!, setupNotice({ id: stored.id as string, direction: c.signal.direction, close: c.signal.entry, closedAt: c.signal.time, trigger: c.trigger, confirmed: c.confirmed, aiFollows: aiOn }));
+            const told = await pushAll(supabase!, setupNotice({ id: stored.id as string, direction: c.signal.direction, close: c.signal.entry, closedAt: c.signal.time, trigger: c.trigger, confirmed: c.confirmed, aiFollows: aiOn && delivered }));
             if (told.devices) push("watching", `phone notice sent to ${told.sent} of ${told.devices} device${told.devices === 1 ? "" : "s"}`, c.strategy);
           }
-          // the AI's second reading: asked after the note has gone, never holding it back; its answer and the final grade follow
+          // the AI's second reading: asked after the note has gone, never holding it back; its answer and the final grade
+          // follow on Telegram only when the note itself arrived — the verdict is stored on the row either way.
+          // The AI is shown the chart picture with the setup's stored prices drawn on it, and keeps to the function's deadline.
           if (aiOn && stored?.id) {
             const id = stored.id as string;
+            const levels = { entry: c.row.entry, stop: c.row.stop_loss, target: c.row.take_profit };
             const work = async () => {
-              await reviewSetup(supabase!, id, { pair, direction: c.signal.direction, closedAt: c.signal.time, confirmed: c.confirmed, of: c.note.confirmations.length, targetR: c.note.targetR }, setupMessage({ ...c.note, chartUrl: undefined }, true), data, { send: sendTelegrams }).catch(() => undefined);
+              const line = await reviewSetup(supabase!, id, { pair, direction: c.signal.direction, closedAt: c.signal.time, confirmed: c.confirmed, levels, of: c.note.confirmations.length, targetR: c.note.targetR }, setupMessage({ ...c.note, chartUrl: undefined }, true), data, { deadline: opts.deadline, send: sendTelegrams && delivered }).catch((e: Error) => `AI review failed: ${e.message.slice(0, 120)}`);
+              // the review runs after the response, so its line goes to the hosting logs (no key, no note text in it)
+              console.log(`[ai-review] ${pair} ${c.signal.direction === "long" ? "buy" : "sell"} side, candle closed ${new Date(c.signal.time * 1000).toISOString()}: ${line}`);
             };
             if (opts.defer) opts.defer(work);
             else await work();
@@ -442,6 +516,8 @@ export async function runScan(opts: {
     }
   }
 
+  // the scan's problems in the hosting logs too: its log row is read by nothing and kept about a day
+  if (!dryRun) for (const e of events) if (e.kind === "error" && !printed.has(e)) console.error(`[scan] ${e.pair} ${e.detail}`);
   await log("done");
   return { scannedAt: new Date(now).toISOString(), units, events };
 }
