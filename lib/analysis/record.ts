@@ -18,7 +18,9 @@ export const RECORD_END_WORDS: Record<RecordEnd, string> = {
 /**
  * `target` = it reached its target level · `lock` = it closed at the stop the
  * profit lock had moved · `level` = it hit the level it started with ·
- * `time` = neither inside the five hours. Null while it is still followed.
+ * `time` = neither inside the five hours (a setup sent since NO_LOCK_LIVE_FROM
+ * has no profit lock, so it never ends at "lock"). Null while it is still
+ * followed.
  */
 export function recordEnd(s: { direction: "long" | "short"; outcome: "win" | "loss" | "expired" | null; outcome_price: number | null; stop_loss: number; take_profit: number; trail_stop?: number | null }): RecordEnd | null {
   if (s.outcome == null) return null;

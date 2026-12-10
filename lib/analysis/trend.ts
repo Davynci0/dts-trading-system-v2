@@ -1,11 +1,13 @@
 import { TREND_KEY_PREFIX, type Candle, type SignalDirection } from "@/lib/types";
 import { tradeCost } from "./instruments";
 import { targetRAt } from "./target";
+import { exitRuleAt, type ExitRule } from "./lock";
 
 /**
  * The system: a market-structure scalp on the 15-minute chart. One trade at a
  * time, its target the ratio picked from the past for the quarter, closed
- * within five hours.
+ * within five hours; since NO_LOCK_LIVE_FROM (lib/analysis/lock.ts) with a
+ * 1:3 target and no profit lock.
  *
  *  - MARKET STRUCTURE is read from swing highs and swing lows — a high with
  *    three lower highs on each side, a low with three higher lows — the way it
@@ -41,11 +43,15 @@ import { targetRAt } from "./target";
  *    follows the structure without one trade dwarfing the next.
  *  - THE EXIT: the stop, the take-profit, or the clock — a trade that has
  *    reached neither after 20 candles (five hours) is closed at market. The
- *    take-profit is the risk times the ratio picked for the calendar quarter
- *    the trade is entered in: the one of 1, 1.5, 2, 2.5, 3, 3.5 and 4 that
- *    made the most over the three years before that quarter
- *    (lib/analysis/target.ts). It was a fixed 3 until 7 December 2026.
- *  - THE PROFIT LOCK: once price has gone some way in the trade's favour the
+ *    take-profit is the risk times the ratio of lib/analysis/target.ts: 1:3
+ *    for the setups entered from NO_LOCK_LIVE_FROM, picked from the past again
+ *    each quarter from 1 January 2027 (until 7 December 2026 a fixed 3, then
+ *    the quarterly pick: 1:3.5 in the quarter of 1 October 2026).
+ *  - NO PROFIT LOCK since NO_LOCK_LIVE_FROM (the owner's decision of 9
+ *    December 2026): the stop stays where it is until the trade ends. A setup
+ *    entered before that moment (and, in the backtest, as it was sent) had a
+ *    profit lock, as follows.
+ *  - THE PROFIT LOCK (old rule): once price has gone some way in the trade's favour the
  *    stop is moved into profit, so a trade that comes back ends with a small
  *    gain instead of a loss. There are two forms, and each trade is given one
  *    when its signal is sent (lib/analysis/meter.ts):
@@ -108,7 +114,7 @@ export const TREND_STOP_BARS = 2;
 export const TREND_STOP_BUFFER_ATR = 0.2;
 export const TREND_MIN_RISK_ATR = 0.75;
 export const TREND_MAX_RISK_ATR = 2;
-/** A trade that has reached neither level by the close of this many 15-minute candles (five hours) is closed at market. */
+/** A trade that has reached neither level by the close of this many 15-minute candles (five hours) is closed at market — before NO_LOCK_LIVE_FROM and since. */
 export const TREND_MAX_HOLD_BARS = 20;
 /**
  * The fast stop — the profit lock a trade gets unless the meter says otherwise: once price has gone
@@ -337,6 +343,8 @@ export interface Structure {
   dir: Int8Array;
   /** the level that started the current leg: the lower high behind a bearish break, the higher low behind a bullish one */
   origin: Float64Array;
+  /** the candle of that level (its index), −1 before the first break — read by the Fibonacci strategy (lib/analysis/fibonacci.ts), not by the trend scalp */
+  originIndex: Int32Array;
   /** counts the breaks: it changes on the candle that breaks structure */
   leg: Int32Array;
   /** the last confirmed swing high / swing low known at each candle's close */
@@ -359,6 +367,7 @@ export function readStructure(candles: Candle[], k: number = TREND_SWING): Struc
   const s: Structure = {
     dir: new Int8Array(n),
     origin: new Float64Array(n).fill(NaN),
+    originIndex: new Int32Array(n).fill(-1),
     leg: new Int32Array(n),
     swingHigh: new Float64Array(n).fill(NaN),
     swingLow: new Float64Array(n).fill(NaN),
@@ -369,6 +378,7 @@ export function readStructure(candles: Candle[], k: number = TREND_SWING): Struc
   let low = { index: -1, price: NaN, broken: true };
   let dir = 0;
   let origin = NaN;
+  let originIndex = -1;
   let leg = 0;
   for (let i = 0; i < n; i++) {
     const p = i - k;
@@ -390,18 +400,27 @@ export function readStructure(candles: Candle[], k: number = TREND_SWING): Struc
       leg++;
       // the low the rise started from: the lowest low since the last swing low
       let m = Infinity;
-      for (let q = low.index >= 0 ? low.index : i; q <= i; q++) if (candles[q].low < m) m = candles[q].low;
+      for (let q = low.index >= 0 ? low.index : i; q <= i; q++)
+        if (candles[q].low < m) {
+          m = candles[q].low;
+          originIndex = q;
+        }
       origin = m;
     } else if (!low.broken && close < low.price) {
       low.broken = true;
       dir = -1;
       leg++;
       let m = -Infinity;
-      for (let q = high.index >= 0 ? high.index : i; q <= i; q++) if (candles[q].high > m) m = candles[q].high;
+      for (let q = high.index >= 0 ? high.index : i; q <= i; q++)
+        if (candles[q].high > m) {
+          m = candles[q].high;
+          originIndex = q;
+        }
       origin = m;
     }
     s.dir[i] = dir;
     s.origin[i] = origin;
+    s.originIndex[i] = originIndex;
     s.leg[i] = leg;
     s.swingHigh[i] = high.price;
     s.swingLow[i] = low.price;
@@ -460,8 +479,8 @@ const isWeekendCandle = (c: Candle) => {
   return day === 5 || day === 6;
 };
 
-/** Wilder's ATR, 14 periods. */
-function wilderAtr(candles: Candle[]): Float64Array {
+/** Wilder's ATR, 14 periods (also the 1-hour ATR of the trendline and Fibonacci strategies: one implementation). */
+export function wilderAtr(candles: Candle[]): Float64Array {
   const n = candles.length;
   const out = new Float64Array(n).fill(NaN);
   let atr = 0;
@@ -772,7 +791,12 @@ export interface TrendSetup {
   targetR: number;
   /** the stop distance (1R), in price */
   risk: number;
-  /** the profit lock: once price reaches `lockTrigger`, the stop is moved to `lockStop` */
+  /**
+   * the exit rule of the setup, as of the moment it is entered (lib/analysis/lock.ts): "new" = no profit lock, the
+   * stop stays where it is, closed at market after five hours; "old" = the profit lock and the five hours of before
+   */
+  exit: ExitRule;
+  /** the fast stop's profit lock (old rule only): once price reaches `lockTrigger`, the stop is moved to `lockStop`. A setup with the new exit has no lock and ignores these. */
   lockTrigger: number;
   lockStop: number;
   /** the level the stop is set beyond: the far edge of the support/resistance zone behind the entry, the high (sell) / low (buy) of the last two candles, or — for a pullback entry — the pullback's own high / low */
@@ -1076,8 +1100,9 @@ export function trendStateAt(s: TrendSeries, i: number, pair = "XAU_USD", entry?
   const entryPlan = usePull ? pullPlan : trigger ? plan : null;
   if (!blocked && enough && side && entryPlan && (usePull || !quiet) && !brokeZone && !oversized && !sdAhead) {
     const price = entry ?? c.close;
-    // entered at the close of this candle: the ratio picked for the quarter that moment is in
+    // entered at the close of this candle: the ratio picked for the quarter that moment is in, and the exit rule then
     const targetR = targetRAt(c.time + M15);
+    const exit = exitRuleAt(c.time + M15);
     setup = {
       direction: side,
       trigger: usePull ? "pullback to the broken level" : trigger!,
@@ -1086,6 +1111,7 @@ export function trendStateAt(s: TrendSeries, i: number, pair = "XAU_USD", entry?
       stopLoss: price - dir * entryPlan.risk,
       takeProfit: price + dir * targetR * entryPlan.risk,
       targetR,
+      exit,
       risk: entryPlan.risk,
       lockTrigger: price + dir * TREND_LOCK_AT_R * entryPlan.risk,
       lockStop: price + dir * TREND_LOCK_TO_R * entryPlan.risk,
@@ -1140,7 +1166,7 @@ export function trendStateAt(s: TrendSeries, i: number, pair = "XAU_USD", entry?
  *
  * It is entered at the close of the last of those candles, so its target is
  * the ratio in force then — the new quarter's when a quarter has turned since
- * the signal candle closed.
+ * the signal candle closed — and so is its exit rule.
  */
 export function lateEntry(setup: TrendSetup, since: Candle[], pair = "XAU_USD"): TrendSetup | null {
   const last = since[since.length - 1];
@@ -1158,6 +1184,7 @@ export function lateEntry(setup: TrendSetup, since: Candle[], pair = "XAU_USD"):
     risk,
     takeProfit: entry + dir * targetR * risk,
     targetR,
+    exit: exitRuleAt(last.time + M15),
     lockTrigger: entry + dir * TREND_LOCK_AT_R * risk,
     lockStop: entry + dir * TREND_LOCK_TO_R * risk,
   };

@@ -1,4 +1,5 @@
 import type { BtcTrade } from "@/lib/backtest/btc";
+import { rulesLiveAt } from "@/lib/ai-led/config";
 
 /**
  * What the Bitcoin page says about a trade the rules hold, kept out of the
@@ -21,9 +22,13 @@ const LATEST_FIRST_MESSAGE_SECONDS = 4 * 3600;
  * hours before the notices went live could not be announced, any later one is
  * announced — unless the messages were off or the send failed, which the page
  * cannot see, so it says "goes to Telegram", never that a message arrived.
+ * From BTC_AI_FROM the AI decides Bitcoin's trades: a rule trade that begins
+ * at or after it is not announced (lib/engine/btcNotices.ts). `aiFrom` is for
+ * the checks only (the constant stays a placeholder until the deploy).
  */
-export function btcTradeSent(t: Pick<BtcTrade, "entryTime">): boolean {
-  return t.entryTime + LATEST_FIRST_MESSAGE_SECONDS >= BTC_NOTICES_FROM;
+export function btcTradeSent(t: Pick<BtcTrade, "entryTime">, aiFrom?: number): boolean {
+  const beforeSwitch = aiFrom != null ? t.entryTime < aiFrom : rulesLiveAt("BTC_USD", t.entryTime);
+  return t.entryTime + LATEST_FIRST_MESSAGE_SECONDS >= BTC_NOTICES_FROM && beforeSwitch;
 }
 
 /**

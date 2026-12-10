@@ -19,6 +19,7 @@ import {
 import { runBtcBacktest } from "@/lib/backtest/btc";
 import results from "@/lib/backtest/btc-results.json";
 import { fetchCandles } from "@/lib/oanda";
+import { BTC_AI_FROM } from "@/lib/ai-led/config";
 
 export const maxDuration = 60;
 
@@ -32,6 +33,8 @@ const HISTORY = { h1: 5000, m15: 5000, daily: 120 } as const;
  * rules would have taken over the last weeks, and the stored five-year
  * results. Nothing is sent or stored here; the trades go to Telegram from
  * lib/engine/btcNotices.ts, which runs the same code on the same candles.
+ * `rulesUntil` (epoch seconds) is BTC_AI_FROM: rule trades that begin from
+ * then on are not announced — the AI decides Bitcoin's trades (lib/ai-led).
  */
 export async function GET(req: NextRequest) {
   const toParam = req.nextUrl.searchParams.get("to");
@@ -81,6 +84,7 @@ export async function GET(req: NextRequest) {
         chartSeconds: BTC_CHART_SECONDS,
       },
       results,
+      rulesUntil: BTC_AI_FROM,
       build: process.env.APP_BUILD ?? null,
       asOf: to ?? null,
     });

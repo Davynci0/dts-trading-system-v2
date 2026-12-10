@@ -12,11 +12,12 @@ import { ImageResponse } from "next/og";
 import { fetchCandles } from "@/lib/oanda";
 import { SCAN_HISTORY } from "@/lib/analysis/execution";
 import type { TrendState } from "@/lib/analysis/trend";
-import { buildChartScene, type ChartCandles, type ChartLevels, type ChartScene } from "./scene";
+import { buildChartScene, type ChartCandles, type ChartInput, type ChartLevels, type ChartScene } from "./scene";
 
 export interface ChartPngOptions {
-  instrument?: "XAU_USD";
-  /** the closed candles to draw; fetched as the scanner fetches them when not given */
+  /** gold, or (the "ta" pictures, AI-led design §2.6) Bitcoin */
+  instrument?: "XAU_USD" | "BTC_USD";
+  /** the closed candles to draw; fetched as the scanner fetches them when not given (gold only: a "ta" picture is always given its candles) */
   candles?: ChartCandles;
   /** the read of the last closed candle; worked out from the candles when not given */
   read?: TrendState | null;
@@ -26,6 +27,16 @@ export interface ChartPngOptions {
   suggestions?: ChartLevels[];
   /** candles shown (default 120) */
   bars?: number;
+  /** the 1-hour chart, with a trendline or Fibonacci drawing (the review of those strategies' setups) */
+  view?: ChartInput["view"];
+  drawings?: ChartInput["drawings"];
+  /** "ta": the technical-analysis picture (no rules); with `ta`, `digits`, `dayLevels`, `aiDrawing`, `situation` — see ChartInput */
+  mode?: ChartInput["mode"];
+  ta?: ChartInput["ta"];
+  digits?: number;
+  dayLevels?: ChartInput["dayLevels"];
+  aiDrawing?: ChartInput["aiDrawing"];
+  situation?: ChartInput["situation"];
 }
 
 /** The closed 15-minute, 1-hour and daily candles the scanner reads (the same calls and counts as fetchScanCandles in lib/engine/scanner.ts, which this file cannot import without a loop through the AI review). */
@@ -88,8 +99,24 @@ export async function renderChartPng(scene: ChartScene): Promise<Buffer> {
  */
 export async function makeChartPng(opts: ChartPngOptions = {}): Promise<Buffer> {
   const instrument = opts.instrument ?? "XAU_USD";
+  if (!opts.candles && (opts.mode === "ta" || instrument !== "XAU_USD")) throw new Error("a technical-analysis or Bitcoin picture needs its candles");
   const candles = opts.candles ?? (await loadChartCandles(instrument));
-  const scene = buildChartScene({ instrument, candles, read: opts.read, setup: opts.setup, suggestions: opts.suggestions, bars: opts.bars });
+  const scene = buildChartScene({
+    instrument,
+    candles,
+    read: opts.read,
+    setup: opts.setup,
+    suggestions: opts.suggestions,
+    bars: opts.bars,
+    view: opts.view,
+    drawings: opts.drawings,
+    mode: opts.mode,
+    ta: opts.ta,
+    digits: opts.digits,
+    dayLevels: opts.dayLevels,
+    aiDrawing: opts.aiDrawing,
+    situation: opts.situation,
+  });
   return renderChartPng(scene);
 }
 

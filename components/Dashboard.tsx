@@ -8,30 +8,54 @@ import AskAIButton from "@/components/AskAIButton";
 import MarketSwitch from "@/components/MarketSwitch";
 import IndicatorsMenu from "@/components/IndicatorsMenu";
 import AISuggestionsCard, { outcomeWords, type AiSuggestionsData } from "@/components/AISuggestionsCard";
-import { strategyOf, PAIRS, type Candle, type Pair, type Signal, type Timeframe } from "@/lib/types";
+import TrendlinePanel from "@/components/TrendlinePanel";
+import FibPanel from "@/components/FibPanel";
+import { aiStrategyOf, strategyOf, PAIRS, STRATEGY_IDS, STRATEGY_NAMES, type Candle, type Pair, type Signal, type Timeframe } from "@/lib/types";
+import type { FibOut, FibReadOut, LineOut, TrendlineOut } from "@/lib/display/strategyRead";
 import { CHART_COLORS, type OverlayData } from "@/components/chartOverlay";
 import { enteredAt, isSwingLevel, nextCandleEntries, QUIET_BAND_LABEL, setupsAt } from "@/lib/display/gold";
 import { TREND_MOMENTUM_ATR } from "@/lib/analysis/trend";
+import type { TaSnapshot } from "@/lib/ta/types";
+import { taOverlayParts } from "@/components/taOverlay";
+import { useCloseRefresh } from "@/components/useCloseRefresh";
+import AiDrawingCard from "@/components/AiDrawingCard";
+import AiStrategyPanel from "@/components/AiStrategyPanel";
+import { switchWords } from "@/lib/ai-led/config";
+import { useAiDecides } from "@/components/useAiDecides";
+import type { AiLedRead } from "@/app/api/ai-led/route";
+
+/** The old rules' layers are grouped apart: since AI_LED_FROM the AI decides every trade (AI-led design §1.6, step C). */
+const OLD_RULES = switchWords("XAU_USD") ? "Old rules (not live)" : "Old rules";
 
 /**
  * What the chart can show on top of the candles. On to begin with: what a
- * trade needs (the next entry, the open trade, the closed ones) and what the
+ * trade needs (the next entry, the open trade, the closed ones), what the
  * rules are built on (structure, the two kinds of zone, the EMAs the
- * confirmations read, the quiet hours). Yesterday's high and low are off: no
- * gold rule reads them. The choice is remembered in this browser.
+ * confirmations read, the quiet hours), the 1-hour and 4-hour trendlines, the
+ * Fibonacci leg, and — since 9 December 2026 (AI-led design, step A) —
+ * yesterday's high and low, which the approved plan keeps on the chart. The
+ * drawings come from the technical-analysis layer (lib/ta), read from closed
+ * candles. The choice is remembered in this browser.
+ *
+ * Step C of the AI-led design: the old rules' "Next entry" and "Quiet hours"
+ * are off by default and grouped with the hourly AI suggestions (history
+ * only) under "Old rules" — from AI_LED_FROM the AI decides every trade.
  */
 const LAYERS = [
-  { id: "trend", group: "The system", label: "Next entry", title: "The level a 15-minute close beyond is an entry at, and where its stop would go", color: CHART_COLORS.trend, on: true },
+  { id: "trend", group: OLD_RULES, label: "Next entry", title: "The old rules' level a 15-minute close beyond was an entry at, and where its stop would go (not how the AI decides)", color: CHART_COLORS.trend, on: false },
   { id: "position", group: "The system", label: "Open trade", title: "The open trade: entry, stop and target", color: CHART_COLORS.ink, on: true },
   { id: "history", group: "The system", label: "Closed trades", title: "The trades that have closed, with their results", color: CHART_COLORS.win, on: true },
   // a new layer needs no new storage key: a saved choice without it gets its default
-  { id: "ai", group: "The system", label: "AI suggestions", title: "The AI's own setup ideas, dashed purple — an opinion, not the tested rules", color: CHART_COLORS.ai, on: true },
+  { id: "ai", group: OLD_RULES, label: "AI hourly suggestions", title: "The AI's hourly setup ideas, dashed purple — an opinion; they stop at the AI switch (history only from then)", color: CHART_COLORS.ai, on: true },
+  { id: "aiDraw", group: "The system", label: "AI drawing", title: "The AI's own read of the chart, redrawn at each hourly close: its levels, one trendline, one zone and its bias — purple, marked AI; dashed and faded when not updated (an opinion, not tested)", color: CHART_COLORS.ai, on: true },
+  { id: "trendline", group: "The system", label: "Trendlines 1h · 4h", title: "The live 1-hour trendlines (thin) and 4-hour trendlines (thick, dashed), touches numbered. The 4-hour lines are ours: the 1-hour line rules applied to 4-hour candles (not tested)", color: CHART_COLORS.trendline, on: true },
+  { id: "fib", group: "The system", label: "Fibonacci leg", title: "The leg of the newest 1-hour break of structure: its levels, the 61.8–78.6 % zone, the extensions; the other side's leg dimmed (not tested)", color: CHART_COLORS.fib, on: true },
   { id: "structure", group: "Indicators", label: "Structure", title: "Market structure: swing highs and lows, breaks of structure", color: CHART_COLORS.ink, on: true },
   { id: "zones", group: "Indicators", label: "Support/resistance", title: "Support and resistance zones", color: CHART_COLORS.zone, on: true },
   { id: "sd", group: "Indicators", label: "Supply/demand", title: "Fresh 1-hour supply and demand zones", color: CHART_COLORS.demand, on: true },
   { id: "emas", group: "Indicators", label: "EMA 20 · 50 · 200", title: "Moving averages (20, 50, 200)", color: CHART_COLORS.ema50, on: true },
-  { id: "context", group: "Indicators", label: "Day levels", title: "Yesterday's high and low (no gold rule reads them)", color: CHART_COLORS.muted, on: false },
-  { id: "quiet", group: "Indicators", label: "Quiet hours", title: "The hours in which only the pullback entry is taken", color: CHART_COLORS.muted, on: true },
+  { id: "context", group: "Indicators", label: "Day levels", title: "Yesterday's high and low", color: CHART_COLORS.muted, on: true },
+  { id: "quiet", group: OLD_RULES, label: "Quiet hours", title: "The hours in which the old rules took only the pullback entry", color: CHART_COLORS.muted, on: false },
   { id: "volume", group: "Chart", label: "Volume", title: "Tick volume from OANDA, along the bottom", color: null, on: true },
 ] as const;
 type LayerId = (typeof LAYERS)[number]["id"];
@@ -39,23 +63,32 @@ const LAYER_DEFAULTS = Object.fromEntries(LAYERS.map((l) => [l.id, l.on])) as Re
 
 /**
  * The chosen layers, kept in this browser. Without storage the defaults are used and a choice lasts until the page is reloaded.
- * v2 (8 Dec 2026): structure, the zones, the EMAs and the quiet hours are on by default. A browser that kept the v1
- * choice gets the new defaults once; of its old choice only the layers whose default did not change are kept.
+ * v2 (8 Dec 2026): structure, the zones, the EMAs and the quiet hours are on by default.
+ * v3 (9 Dec 2026): yesterday's high and low are on by default; the old rules' "Next entry" and quiet hours are off
+ * (step C). A browser that kept an older choice gets the new defaults once; of its old choice only the layers whose
+ * default did not change are kept.
  */
-const LAYERS_KEY = "dts.chartLayers.v2";
-const OLD_LAYERS_KEY = "dts.chartLayers.v1";
-const KEPT_FROM_V1: readonly string[] = ["trend", "position", "history", "context", "volume"];
+const LAYERS_KEY = "dts.chartLayers.v3";
+const OLD_LAYERS_KEYS = ["dts.chartLayers.v2", "dts.chartLayers.v1"] as const;
+/** the layers whose default did not change since v2 (v3 turned "context" on, "trend" and "quiet" off) … */
+const KEPT_FROM_V2: readonly string[] = ["position", "history", "ai", "trendline", "fib", "structure", "zones", "sd", "emas", "volume"];
+/** … and since v1 (v2 turned structure, the zones, the EMAs and the quiet hours on; v3 "context" on, "trend" and "quiet" off) */
+const KEPT_FROM_V1: readonly string[] = ["position", "history", "volume"];
 const layerListeners = new Set<() => void>();
 let layersFallback = "";
 function readLayers(): string {
   try {
     const saved = localStorage.getItem(LAYERS_KEY);
     if (saved != null) return saved;
-    const old = localStorage.getItem(OLD_LAYERS_KEY);
-    if (old == null) return layersFallback;
-    // a string built the same way each time, so the store sees no change between two reads
-    const v1 = JSON.parse(old) as Record<string, unknown>;
-    return JSON.stringify(Object.fromEntries(KEPT_FROM_V1.filter((id) => typeof v1[id] === "boolean").map((id) => [id, v1[id]])));
+    for (const key of OLD_LAYERS_KEYS) {
+      const old = localStorage.getItem(key);
+      if (old == null) continue;
+      // a string built the same way each time, so the store sees no change between two reads
+      const was = JSON.parse(old) as Record<string, unknown>;
+      const kept = key === "dts.chartLayers.v2" ? KEPT_FROM_V2 : KEPT_FROM_V1;
+      return JSON.stringify(Object.fromEntries(kept.filter((id) => typeof was[id] === "boolean").map((id) => [id, was[id]])));
+    }
+    return layersFallback;
   } catch {
     return layersFallback;
   }
@@ -94,18 +127,27 @@ function parseLayers(raw: string): Record<LayerId, boolean> {
  */
 const VIEWS = [
   { id: "M15", label: "15m", minutes: 15, warm: false, note: null },
-  { id: "H1", label: "1h", minutes: 60, warm: true, note: "1-hour chart: the structure marked is the 1-hour structure the system takes its trend from. Signals still come from 15-minute candles." },
-  { id: "H4", label: "4h", minutes: 240, warm: false, note: "4-hour chart: context only — its swings, breaks and EMAs are not read by the rules. Signals still come from 15-minute candles." },
+  { id: "H1", label: "1h", minutes: 60, warm: true, note: "1-hour chart: the 1-hour structure, lines and Fibonacci legs. The situations the AI is asked about are read on 15-minute candles." },
+  { id: "H4", label: "4h", minutes: 240, warm: false, note: "4-hour chart: the 4-hour structure and lines, for context. The situations the AI is asked about are read on 15-minute candles." },
 ] as const satisfies readonly { id: Timeframe; label: string; minutes: number; warm: boolean; note: string | null }[];
 type View = (typeof VIEWS)[number]["id"];
 const DIGITS = 2;
+/** ?focus=trendline|fibonacci (a note's chart link): open on the 1-hour chart with that strategy's drawing on. Read from the address, never stored. */
+const noFocusChange = () => () => undefined;
+const readFocus = (): "trendline" | "fibonacci" | null => {
+  const f = new URLSearchParams(window.location.search).get("focus");
+  return f === "trendline" || f === "fibonacci" ? f : null;
+};
 /** A local clock time, e.g. "13:30" or "13:30:05". */
 const clock = (ms: number, seconds = false) =>
   new Date(ms).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", ...(seconds ? { second: "2-digit" } : {}), hour12: false });
 
 export default function Dashboard() {
   const pair: Pair = PAIRS[0];
-  const [view, setView] = useState<View>("M15");
+  const focus = useSyncExternalStore(noFocusChange, readFocus, () => null);
+  /** the chart chosen by the owner; until then the 15-minute chart, or the 1-hour chart when a trendline / Fibonacci note's link opened the page */
+  const [chosenView, setView] = useState<View | null>(null);
+  const view: View = chosenView ?? (focus ? "H1" : "M15");
   const viewInfo = VIEWS.find((v) => v.id === view)!;
   /** the timeframe of the candles shown, and the length of one of them in milliseconds */
   const timeframe: Timeframe = view;
@@ -113,8 +155,15 @@ export default function Dashboard() {
   const [candles, setCandles] = useState<Candle[]>([]);
   const [liveCandle, setLiveCandle] = useState<Candle | null>(null);
   const [trend, setTrend] = useState<TrendSummary | null>(null);
+  /** the trendline-touch and Fibonacci-retracement reads, and the stored drawings of their open setups */
+  const [tlRead, setTlRead] = useState<TrendlineOut | null>(null);
+  const [fibRead, setFibRead] = useState<FibReadOut | null>(null);
+  const [openDrawings, setOpenDrawings] = useState<{ trendlines: LineOut[]; fibs: FibOut[] }>({ trendlines: [], fibs: [] });
   const [marks, setMarks] = useState<{ structure: NonNullable<OverlayData["structure"]>; prevDayHigh: number | null; prevDayLow: number | null; quietHoursUtc: [number, number] } | null>(null);
-  const [emas, setEmas] = useState<NonNullable<OverlayData["emas"]>>([]);
+  /** the technical-analysis layer (lib/ta) of the chart shown: what is drawn on it, from closed candles */
+  const [ta, setTa] = useState<Omit<TaSnapshot, "candles"> | null>(null);
+  /** reads the analysis again (set by the loading effect; nothing on a past moment) — called right after each close */
+  const refreshRef = useRef<() => void>(() => undefined);
   /** when the analysis was last loaded */
   const [updatedAt, setUpdatedAt] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
@@ -123,12 +172,39 @@ export default function Dashboard() {
   const [scanStatus, setScanStatus] = useState<string | null>(null);
   const [pairSignals, setPairSignals] = useState<Signal[]>([]);
   const layersRaw = useSyncExternalStore(subscribeLayers, readLayers, () => "");
-  const layers = useMemo(() => parseLayers(layersRaw), [layersRaw]);
+  const layers = useMemo(() => {
+    const chosen = parseLayers(layersRaw);
+    // a note's chart link shows its strategy's drawing, whatever was chosen in this browser
+    if (focus === "trendline") chosen.trendline = true;
+    if (focus === "fibonacci") chosen.fib = true;
+    return chosen;
+  }, [layersRaw, focus]);
   /** set when the chart shows a past moment (?asOf=…) instead of the live market */
   const [asOf, setAsOf] = useState<string | null>(null);
   const analysisSigRef = useRef<string>("");
   /** the AI's own suggestions (an opinion, not the rules), for its card and its chart layer */
   const [aiData, setAiData] = useState<AiSuggestionsData | null>(null);
+  /** the AI's trade decisions (AI-led design, step C), for its strategy panels */
+  const [aiLed, setAiLed] = useState<AiLedRead | null>(null);
+  /** whether the AI decides gold's trades now (AI_LED_FROM has passed) */
+  const aiLive = useAiDecides("XAU_USD");
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = () =>
+      fetch("/api/ai-led?pair=XAU_USD&days=2")
+        .then((r) => r.json())
+        .then((j: AiLedRead) => {
+          if (!cancelled && Array.isArray(j.decisions)) setAiLed(j);
+        })
+        .catch(() => undefined);
+    load();
+    const id = setInterval(load, 60_000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -182,14 +258,18 @@ export default function Dashboard() {
 
   const shownOverlay = useMemo<OverlayData>(() => {
     const barAt = (epochSec: number) => [...candles].reverse().find((c) => c.time <= epochSec) ?? candles[0];
-    // one trade is open at a time
+    // one open setup per strategy: the trend scalp's (`positions`), and the trendline / Fibonacci ones beside it
     const positions: NonNullable<OverlayData["positions"]> = [];
+    const otherPositions: NonNullable<OverlayData["positions"]> = [];
     if (candles.length > 0) {
       const openRows = reviewed ? reviewed.open : pairSignals.filter((s) => strategyOf(s) !== null && !s.outcome && s.status === "active");
       for (const open of openRows) {
-        positions.push({
-          // on a note's chart link, the setup of that very candle
-          label: reviewed && reviewAt != null && enteredAt(open) === reviewAt ? "THIS SETUP" : "TREND SCALP",
+        const strategy = strategyOf(open) ?? "trend";
+        (strategy === "trend" ? positions : otherPositions).push({
+          // on a note's chart link, the setup of that very candle — of the strategy the link is for (?focus=, the trend scalp
+          // without one): two strategies may flag the same close, and only one of them is the note's
+          label: reviewed && reviewAt != null && enteredAt(open) === reviewAt && strategy === (focus ?? "trend") ? "THIS SETUP" : STRATEGY_NAMES[strategy].toUpperCase(),
+          strategy,
           direction: open.direction,
           entry: open.entry,
           stopLoss: open.stop_loss,
@@ -197,6 +277,21 @@ export default function Dashboard() {
           // where the profit lock has moved the stop to, once it has — not known for a past moment (the row keeps no time of the move)
           stopNow: reviewed ? null : (open.trail_stop ?? null),
           startTime: barAt(reviewed ? enteredAt(open) : Math.floor(new Date(open.created_at).getTime() / 1000)).time,
+          rMultiple: open.r_multiple ?? Math.abs(open.take_profit - open.entry) / Math.abs(open.entry - open.stop_loss),
+        });
+      }
+      // the AI's open trades (one per strategy at most), beside them — on the live chart
+      for (const open of reviewed ? [] : pairSignals.filter((s) => aiStrategyOf(s) !== null && !s.outcome && s.status === "active")) {
+        const strategy = aiStrategyOf(open)!;
+        otherPositions.push({
+          label: `AI · ${STRATEGY_NAMES[strategy].toUpperCase()}`,
+          strategy,
+          direction: open.direction,
+          entry: open.entry,
+          stopLoss: open.stop_loss,
+          takeProfit: open.take_profit,
+          stopNow: null,
+          startTime: barAt(Math.floor(new Date(open.created_at).getTime() / 1000)).time,
           rMultiple: open.r_multiple ?? Math.abs(open.take_profit - open.entry) / Math.abs(open.entry - open.stop_loss),
         });
       }
@@ -265,12 +360,15 @@ export default function Dashboard() {
       }
     }
 
+    // structure, the zones, supply/demand, yesterday's levels, the EMAs (drawn from where each has settled), the 1-hour
+    // and 4-hour trendlines and the Fibonacci legs: the technical-analysis layer, read from closed candles
+    const drawn = taOverlayParts(ta, candles, layers);
     return {
       ai,
-      structure: layers.structure && marks ? marks.structure : null,
-      // an EMA settles over its own length: without candles before the first one shown, it is drawn from there on
-      emas: layers.emas ? (VIEWS.find((v) => v.id === view)?.warm ? emas : emas.map((e) => ({ ...e, points: e.points.slice(e.period) }))) : [],
-      dayLevels: layers.context && marks && marks.prevDayHigh != null && marks.prevDayLow != null ? { high: marks.prevDayHigh, low: marks.prevDayLow } : null,
+      aiDraw: drawn.aiDraw,
+      structure: drawn.structure,
+      emas: drawn.emas,
+      dayLevels: drawn.dayLevels,
       quiet,
       // while a setup is open nothing new is flagged until its record ends, so no next entry is drawn
       trend:
@@ -289,22 +387,27 @@ export default function Dashboard() {
               stopSwing: trend.stopLevel,
             }
           : null,
-      positions: layers.position ? positions : [],
+      positions: layers.position ? [...positions, ...otherPositions] : [],
+      // the trendlines and the Fibonacci legs: an open trendline / Fibonacci setup's own (stored) drawing first, until it
+      // closes, then the live 1-hour and 4-hour lines and the legs of the technical-analysis layer
+      trendlines: layers.trendline ? [...openDrawings.trendlines, ...(drawn.trendlines ?? []).filter((l) => !openDrawings.trendlines.some((o) => `H1:${o.id}` === l.id))] : [],
+      fibs: layers.fib ? [...openDrawings.fibs, ...(drawn.fibs ?? []).filter((f) => !openDrawings.fibs.some((o) => o.id === f.id))] : [],
       history: layers.history ? history : [],
-      zones: layers.zones && trend ? trend.zones : [],
-      sdZones: layers.sd && trend && candles.length > 0 ? trend.sdZones.map((z) => ({ ...z, from: barAt(z.known - 1).time })) : [],
+      zones: drawn.zones,
+      sdZones: drawn.sdZones,
       digits: DIGITS,
     };
-  }, [trend, marks, emas, layers, pairSignals, candles, view, reviewed, reviewAt, aiData]);
+  }, [trend, marks, ta, layers, pairSignals, candles, view, reviewed, reviewAt, aiData, openDrawings, focus]);
 
   /** In plain words: which side is traded and why. What it is waiting for right now is the panel's first line. */
   const trendLine = useMemo(() => {
-    if (!trend) return null;
+    // the old rules' side of the market: not said once the AI decides the trades
+    if (!trend || aiLive) return null;
     const daily = trend.dailyTrend;
     if (daily === 0) return { side: "No trades", tone: "text-amber-400", why: "the daily trend is not clear" };
     const sell = daily === -1;
     return { side: sell ? "Sells only" : "Buys only", tone: sell ? "text-rose-400" : "text-emerald-400", why: `gold is ${sell ? "falling" : "rising"} on the daily chart, and trades are only taken with it` };
-  }, [trend]);
+  }, [trend, aiLive]);
 
   async function scanNow() {
     setScanStatus("scanning…");
@@ -351,12 +454,15 @@ export default function Dashboard() {
           if (jsonCandles.length === 0) throw new Error(`No candles returned for ${pair}`);
           // skip the re-render when nothing changed — but the candle series is part
           // of the signature, so the chart never goes stale in a quiet market
-          const sig = JSON.stringify({ n: jsonCandles.length, t: jsonCandles[jsonCandles.length - 1]?.time ?? null, tr: json.trend ?? null });
+          const sig = JSON.stringify({ n: jsonCandles.length, t: jsonCandles[jsonCandles.length - 1]?.time ?? null, tr: json.trend ?? null, tl: json.trendline ?? null, fib: json.fib ?? null, open: json.openDrawings ?? null, ta: json.ta ?? null });
           if (!initial && sig === analysisSigRef.current) return;
           analysisSigRef.current = sig;
           setCandles(jsonCandles);
           setTrend(json.trend ?? null);
-          setEmas(json.emas ?? []);
+          setTlRead(json.trendline ?? null);
+          setFibRead(json.fib ?? null);
+          setOpenDrawings(json.openDrawings ?? { trendlines: [], fibs: [] });
+          setTa(json.ta ?? null);
           setMarks(json.structure && json.context ? { structure: json.structure, ...json.context } : null);
           setUpdatedAt(Date.now());
           setAsOf(json.asOf ?? null);
@@ -375,7 +481,8 @@ export default function Dashboard() {
         });
 
     loadAnalysis(true);
-    // the analysis refreshes every minute, so a new 15-minute candle shows up soon after it closes
+    // right after each candle close (useCloseRefresh below), and every minute as a backstop
+    refreshRef.current = review ? () => undefined : () => loadAnalysis(false);
     const taTimer = review ? undefined : setInterval(() => loadAnalysis(false), 60 * 1000);
     // fast live tick — updates only the forming candle via a cheap 1-candle call
     const liveTimer = review
@@ -391,11 +498,15 @@ export default function Dashboard() {
 
     return () => {
       stopped = true;
+      refreshRef.current = () => undefined;
       controller.abort();
       clearInterval(taTimer);
       clearInterval(liveTimer);
     };
   }, [pair, view]);
+  // the drawings change at each close: read them again as soon as the candle is there, keeping the zoom (the chart
+  // resets it only when the market or the timeframe changes)
+  useCloseRefresh(() => refreshRef.current());
 
   /** Show another chart: the old candles go at once, so nothing of one chart is ever drawn over another. */
   function changeView(next: View) {
@@ -513,9 +624,45 @@ export default function Dashboard() {
 
       {/* side panels */}
       <aside className="flex w-full shrink-0 flex-col gap-4 overflow-y-auto lg:w-80">
-        <TrendTracker trend={trend} signals={panelSignals} price={price} digits={DIGITS} />
-        <SignalFeed />
-        <AISuggestionsCard data={aiData} />
+        {aiLive ? (
+          <>
+            <AiDrawingCard ai={ta?.ai ?? null} digits={DIGITS} />
+            {STRATEGY_IDS.map((id) => (
+              <AiStrategyPanel
+                key={id}
+                pair="XAU_USD"
+                strategy={id}
+                situation={ta?.situations.find((s) => s.strategy === id) ?? null}
+                decisions={(aiLed?.decisions ?? []).filter((d) => d.strategy === id)}
+                open={pairSignals.find((s) => aiStrategyOf(s) === id && !s.outcome && s.status === "active") ?? null}
+                price={price}
+                live={aiLive}
+                since={aiLed?.since ?? switchWords("XAU_USD")}
+                status={aiLed?.status ?? null}
+              />
+            ))}
+            <SignalFeed />
+            {/* the old rules' reads, kept for reference: their open trades are still followed to their end */}
+            <details className="rounded-lg border border-neutral-800 bg-neutral-900 p-3">
+              <summary className="cursor-pointer text-xs text-neutral-400">Old rules read — not live since {switchWords("XAU_USD") ?? "the AI switch"}</summary>
+              <div className="mt-3 flex flex-col gap-4">
+                <TrendTracker trend={trend} signals={panelSignals} price={price} digits={DIGITS} />
+                <TrendlinePanel read={tlRead} signals={panelSignals} price={price} digits={DIGITS} />
+                <FibPanel read={fibRead} signals={panelSignals} price={price} digits={DIGITS} />
+              </div>
+            </details>
+            <AISuggestionsCard data={aiData} stoppedSince={switchWords("XAU_USD")} />
+          </>
+        ) : (
+          <>
+            <TrendTracker trend={trend} signals={panelSignals} price={price} digits={DIGITS} />
+            <TrendlinePanel read={tlRead} signals={panelSignals} price={price} digits={DIGITS} />
+            <FibPanel read={fibRead} signals={panelSignals} price={price} digits={DIGITS} />
+            <AiDrawingCard ai={ta?.ai ?? null} digits={DIGITS} />
+            <SignalFeed />
+            <AISuggestionsCard data={aiData} />
+          </>
+        )}
       </aside>
     </div>
   );

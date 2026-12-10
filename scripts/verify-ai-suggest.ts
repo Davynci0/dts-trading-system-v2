@@ -294,10 +294,22 @@ const row = (db: ReturnType<typeof fakeDb>, hour = HOUR) => db.tables.market_sta
   }
   {
     const db = fakeDb();
-    db.tables.signals.push({ id: "x", pair: "XAU_USD", strategy: "trend", status: "active", outcome: null });
+    db.tables.signals.push({ id: "x", pair: "XAU_USD", strategy: "trend", variant: "trend:1796716800", status: "active", outcome: null });
     const h = harness(VALID_SELL);
     const notes = await runAiSuggest(db.db, h.deps);
     check("a rules setup open: no call, the hour skipped", h.calls.length === 0 && row(db)?.status === "skipped" && /rules setup is open/.test(notes.join(" ")), notes.join(" | "));
+  }
+  {
+    // the old copy of the site writes "fibonacci" rows with no variant; an open trendline or Fibonacci setup of these
+    // rules is followed on its own: none of them pauses the suggestions — only an open trend-scalp setup does
+    const db = fakeDb();
+    db.tables.signals.push({ id: "tori", pair: "XAU_USD", strategy: "fibonacci", variant: null, status: "active", outcome: null });
+    db.tables.signals.push({ id: "tl", pair: "XAU_USD", strategy: "trendline", variant: "tltouch:1796716800:u:1796400000-1796500000", status: "active", outcome: null });
+    db.tables.signals.push({ id: "fib", pair: "XAU_USD", strategy: "fibonacci", variant: "fibret:1796716800:l:1796400000-1796500000", status: "active", outcome: null });
+    db.tables.signals.push({ id: "old", pair: "XAU_USD", strategy: "trend", variant: "don30", status: "active", outcome: null });
+    const h = harness(VALID_SELL);
+    const notes = await runAiSuggest(db.db, h.deps);
+    check("an open row of the old copy (fibonacci, no variant), an open trendline or Fibonacci setup, or a removed system's row does not pause the suggestions", h.calls.length === 1 && !/rules setup is open/.test(notes.join(" ")), notes.join(" | "));
   }
   {
     const db = fakeDb();
@@ -405,7 +417,7 @@ const row = (db: ReturnType<typeof fakeDb>, hour = HOUR) => db.tables.market_sta
     const db = fakeDb();
     const h = harness(async () => {
       // a rules setup is flagged by the scan while the AI is thinking
-      db.tables.signals.push({ id: "y", pair: "XAU_USD", strategy: "trend", status: "active", outcome: null });
+      db.tables.signals.push({ id: "y", pair: "XAU_USD", strategy: "trend", variant: "trend:1796717700", status: "active", outcome: null });
       return { text: VALID_SELL, finishReason: "stop", costUsd: 0.02, model: "m", withImage: true };
     });
     await runAiSuggest(db.db, h.deps);

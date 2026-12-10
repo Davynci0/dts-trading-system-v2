@@ -16,8 +16,17 @@ turns keeps the target it was entered with.
   names every trade it leaves out this way, so the pick is the same whichever day it is made.
 - **Tie** — two ratios with exactly the same total: the smaller ratio is picked. (The totals are
   sums of hundreds of trades to many decimals, so this has not happened yet.)
-- **Each ratio is the whole system at that ratio**: the meter's shadow trades and the quarterly
-  choice of the stop rule are run with it too (`scripts/backtest.ts --target=<R>`).
+- **The exit** — since 9 December 2026 (`NO_LOCK_LIVE_FROM` in `lib/analysis/lock.ts`) a gold trade
+  has no profit lock: the stop stays where it is. It is still closed at market at the end of its
+  20th 15-minute candle (five hours) if neither level is hit. The picks from 1 January 2027 on are
+  scored that way: every trade of every ratio is run with the new exit
+  (`scripts/backtest.ts --exit=new`) and followed at bid/ask with no moved stop and the same five
+  hours. The picker refuses dumps made without `--exit=new` for those quarters. (The picks to
+  7 December 2026 were scored with the old exit — the moved stop and five hours — and a candidate
+  of the old exit is still followed that way.)
+- **Each ratio is the whole system at that ratio** (`scripts/backtest.ts --target=<R>`). With the
+  old exit the meter's shadow trades and the quarterly choice of the stop rule were run with it
+  too; with the new exit there is no stop rule to choose.
 - **Real cost** — every trade is followed again on OANDA's 1-minute bid and ask candles: a buy
   fills at the ask and is stopped by the bid, a stop pays one extra spread of slippage, a target
   fills at its level (`ba.py`). Because a trade that ends at a different minute frees or blocks the
@@ -47,19 +56,21 @@ message; `scripts/backtest.ts` refuses `--save` together with `--target`.
    It reads `OANDA_API_KEY` and `OANDA_ENV` from `.env.local` (or from the environment), and keeps
    the candles in `.cache/target-pick/m1ba`.
 
-2. **Run the engine once for each ratio**, into a folder named after the quarter (here 1 January
-   2027). All seven on the same day, so they cover the same window; about a minute each once the
-   day's candles are cached:
+2. **Run the engine once for each ratio, with the new exit**, into a folder named after the quarter
+   (here 1 January 2027). All seven on the same day, so they cover the same window; about a minute
+   each once the day's candles are cached:
 
    ```bash
    Q=2027-01-01
    mkdir -p .cache/target-pick/$Q
    for R in 1 1.5 2 2.5 3 3.5 4; do
-     npx tsx --env-file=.env.local scripts/backtest.ts --target=$R --dump=.cache/target-pick/$Q/engine_R$R.json
+     npx tsx --env-file=.env.local scripts/backtest.ts --target=$R --exit=new --dump=.cache/target-pick/$Q/engine_R$R.json
    done
    ```
 
-   Each run is the five years to today, which holds the three years of memory.
+   Each run is the five years to today, which holds the three years of memory. `--exit=new` gives
+   every trade of the five years the exit of today's rules (no profit lock, closed after five
+   hours); without it the trades before 9 December 2026 would keep the moved stop they had.
 
 3. **Run the picker**:
 
@@ -70,9 +81,11 @@ message; `scripts/backtest.ts` refuses `--save` together with `--target`.
    It prints the total of every ratio over the memory, the pick, any trade left out because it
    was still open at the quarter's start, and the line to add, for example
    `{ from: "2027-01-01", r: 3.5, liveFrom: "2027-01-01T??:??:00Z" },`. It stops with a message
-   when a dump is missing, when the dumps do not cover the same window, when they end before the
-   quarter starts, or when its own sequencing does not give the engine's trade list; it warns when
-   the bid/ask data stop before the dumps or the quarter do.
+   when a dump is missing, when the dumps do not cover the same window or were made with different
+   exits, when a quarter from 1 January 2027 on is asked for with dumps not made with `--exit=new`
+   (or a quarter before it with dumps made with `--exit=new`: those were picked with the old exit),
+   when they end before the quarter starts, or when its own sequencing does not give the engine's
+   trade list; it warns when the bid/ask data stop before the dumps or the quarter do.
 
 4. **Add the line** at the end of `TARGET_PICKS` in `lib/analysis/target.ts`, with **`liveFrom`
    filled in**: the UTC time the pick counts from. Write a quarter-hour a little *after* the
@@ -101,8 +114,14 @@ npx tsx --env-file=.env.local scripts/backtest.ts --dump=.cache/target-pick/$Q/e
 python3 scripts/target-pick/pick.py report --dumps .cache/target-pick/$Q
 ```
 
-The report also makes each quarter's pick again and checks it against the picks the engine traded
-with. These dumps hold five years, so only the quarters of the last two have their whole memory
+The dump of the picks is made as live (no `--exit`: each trade has the exit it had, the moved stop
+before 9 December 2026 and none from then) or with the same `--exit` as the others; the report stops
+otherwise. The report also makes each quarter's pick again and checks it against the picks the
+engine traded with — only the quarters picked with the exit the ratio dumps were made with: with
+`--exit=new` dumps the quarters from 1 January 2027 on (the ones before were picked with the old
+exit and are marked so, not compared). Each pick is matched by its quarter's start, also one with
+a `liveFrom`. The owner's 1:3 of 9 December 2026 is not a pick: it is left out of the dump and is
+not compared. These dumps hold five years, so only the quarters of the last two have their whole memory
 in them; the earlier ones are marked "short memory, not a pick" and are neither counted nor
 compared (the check says how many). To check all of them, make the dumps with `--mem-from` as
 below. A trade still open when the bid/ask data end is counted in the table at the last price and
@@ -111,11 +130,12 @@ shown as "open" under how the trades ended.
 ## Making the earlier picks again
 
 The picks before 7 December 2026 need setups from before the five-year window. `--mem-from` adds
-them to each dump as memory candidates:
+them to each dump as memory candidates. They were made with the old exit, so they are made again with
+`--exit=old`:
 
 ```bash
 for R in 1 1.5 2 2.5 3 3.5 4; do
-  npx tsx --env-file=.env.local scripts/backtest.ts --target=$R --mem-from=2019-07-01 --dump=.cache/target-pick/all/engine_R$R.json
+  npx tsx --env-file=.env.local scripts/backtest.ts --target=$R --exit=old --mem-from=2019-07-01 --dump=.cache/target-pick/all/engine_R$R.json
 done
 python3 scripts/target-pick/pick.py pick --dumps .cache/target-pick/all
 ```
@@ -133,5 +153,8 @@ bid/ask data start on 2019-07-01". They are still the picks the system used.
 | `pick.py` | `pick`: the totals and the pick of each quarter · `report`: the table (`--dumps`, `--data`, `--quarter`, `--sched`, `--out`) |
 
 The engine's side is in `scripts/backtest.ts`: `--target=<R>` (one ratio for every trade, shadow
-trade and choice of the stop rule), `--dump=<file>` (the trades and every setup as a candidate)
-and `--mem-from=<ISO date>` (also the candidates entered from that day up to the window).
+trade and choice of the stop rule), `--exit=new|old` (one exit for every trade: no profit lock and
+five hours, 1:3 unless `--target` says otherwise; or the moved stop, five hours and the quarterly
+picks of before 9 December 2026), `--dump=<file>` (the trades and every setup as a candidate, each
+with its exit and its lock — null under the new exit) and `--mem-from=<ISO date>` (also the
+candidates entered from that day up to the window).

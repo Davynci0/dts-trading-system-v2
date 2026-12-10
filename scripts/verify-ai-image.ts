@@ -8,10 +8,11 @@
  * Usage: npx tsx --tsconfig tsconfig.json scripts/verify-ai-image.ts [--out <folder>]
  *        --out also writes the pictures it draws, to look at.
  */
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildChartScene, plainText, readOf, renderChartPng, spread, tryChartPng, type ChartCandles, type ChartLevels } from "../lib/chart-image";
 import { closedCandles } from "../lib/analysis/execution";
+import { NEW_EXIT_NOTE_WORDS } from "../lib/analysis/lock";
 import { CAPTION_LIMIT, fitCaption, PHOTO_TIMEOUT_MS, refusedSend, sendPhotoAlert, sendTelegramPhoto } from "../lib/telegram";
 import { askWithImage, IMAGE_MODEL_DEFAULT, reviewModel } from "../lib/vision/openrouter";
 import type { Candle } from "../lib/types";
@@ -138,6 +139,19 @@ const pngSize = (b: Buffer) => ({ w: b.readUInt32BE(16), h: b.readUInt32BE(20) }
   const tagged = (p: number) => s.scene.texts.some((t) => t.text === p.toFixed(2) && !!t.bg);
   check("setup: renders, entry / stop / target tagged with their prices on the axis", isPng(s.png) && tagged(setup.entry) && tagged(setup.stop) && tagged(setup.target));
   check("setup: the header names it with its ratio", s.scene.texts.some((t) => t.text.startsWith("SETUP: SELL at") && t.text.includes("1:3.0")));
+  // since NO_LOCK_LIVE_FROM a setup has no profit lock and is closed after five hours: the picture the AI reads (and the owner gets on
+  // Telegram) says so, whole, on the setup's line — in the note's words (lib/ai/review.ts), with no order words
+  const noLock = buildChartScene({ candles: at(armed!), setup: { ...setup, exit: NEW_EXIT_NOTE_WORDS } });
+  const line = noLock.texts.find((t) => t.text.startsWith("Exit: "))?.text ?? "";
+  const ORDER_WORDS = /\b(signal|at market|stop loss|take profit|close the trade|move the stop|execute)\b|\bsize:/i;
+  const header = noLock.texts.filter((t) => t.text.startsWith("SETUP: ") || t.text.startsWith("Exit: ")).map((t) => t.text);
+  check(
+    "setup with the new exit: a header line of its own under the setup says no profit lock, the stop stays, closed after 5 hours — whole, not cut; none without it",
+    line === `Exit: ${NEW_EXIT_NOTE_WORDS}` && noLock.texts.some((t) => t.text.startsWith("SETUP: SELL at") && t.text.endsWith("1:3.0")) && !s.scene.texts.some((t) => t.text.startsWith("Exit: ")),
+    line
+  );
+  check("setup with the new exit: the setup's header lines carry no order words (no \"at market\")", header.length === 2 && header.every((t) => !ORDER_WORDS.test(t)), header.join(" | "));
+  check("the review draws its picture with the note's exit words", readFileSync(join(process.cwd(), "lib/ai/review.ts"), "utf8").includes('...(s.exit === "new" ? { exit: NEW_EXIT_NOTE_WORDS } : {})'));
   check("setup: no entry levels while a setup is drawn (one trade at a time)", s.scene.info.levels.length === 0);
   check("setup: the AI suggestion is drawn apart, marked AI and not the rules", s.scene.info.suggestions === 1 && s.scene.texts.some((t) => t.text.startsWith("AI suggestion (not the rules): SELL limit at")) && s.scene.texts.some((t) => t.text === "AI SELL limit") && s.scene.svg.includes('stroke="#a855f7"'));
   check("setup: the price range holds every level", [setup.stop, setup.target, sug.stop, sug.target].every((p) => p >= s.scene.info.priceLow && p <= s.scene.info.priceHigh));

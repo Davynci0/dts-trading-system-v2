@@ -2,7 +2,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import type { TrendState } from "@/lib/analysis/trend";
 import { loadChartCandles, readOf, tryChartPng, type ChartCandles, type ChartLevels, type ChartPngOptions } from "@/lib/chart-image";
 import { refusedSend, sendTelegramMessage, sendTelegramPhoto } from "@/lib/telegram";
-import { STRATEGY_IDS } from "@/lib/types";
+import { strategyOf, TREND_KEY_PREFIX, TREND_STRATEGY } from "@/lib/types";
 import { askWithImage, type ImageAnswer, type ImageQuestion } from "@/lib/vision/openrouter";
 
 /**
@@ -430,12 +430,19 @@ export interface SuggestDeps {
   sendText?: (text: string) => Promise<void>;
 }
 
-/** Whether a rules setup is open: the open row in `signals` (the same test the scanner's one-at-a-time rule uses). */
+/**
+ * Whether a trend-scalp setup is open: its open row in `signals` (the same test
+ * the scanner's one-at-a-time rule uses). Only the trend scalp's own rows
+ * count — told apart by the variant's prefix, so the old copy's rows (variant
+ * NULL, under the same names) never do — and, by default, an open trendline or
+ * Fibonacci setup does not pause the suggestions either (their records are
+ * followed separately).
+ */
 async function rulesSetupOpen(supabase: SupabaseClient): Promise<boolean> {
-  const { data, error } = await supabase.from("signals").select("id").eq("pair", SUGGEST_PAIR).in("strategy", [...STRATEGY_IDS]).eq("status", "active").is("outcome", null).limit(1);
+  const { data, error } = await supabase.from("signals").select("strategy, variant").eq("pair", SUGGEST_PAIR).eq("strategy", TREND_STRATEGY).like("variant", `${TREND_KEY_PREFIX}%`).eq("status", "active").is("outcome", null).limit(5);
   // a read that failed counts as open: better no suggestion than two trades at once
   if (error) return true;
-  return (data?.length ?? 0) > 0;
+  return ((data ?? []) as { strategy: string; variant: string | null }[]).some((r) => strategyOf(r) === "trend");
 }
 
 /**

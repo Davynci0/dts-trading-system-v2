@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { ENGINE_VERSION, PREVIOUS_ENGINE_VERSION } from "@/lib/engine/version";
+import { ENGINE_VERSION, PREVIOUS_ENGINE_VERSIONS } from "@/lib/engine/version";
 
 /**
  * GET /api/backtests/latest[?run=<id>] — one stored run with all its scope
@@ -10,8 +10,9 @@ import { ENGINE_VERSION, PREVIOUS_ENGINE_VERSION } from "@/lib/engine/version";
  * the database but are not shown.
  *
  * While no run of the rules as they are now has been stored, the runs of the
- * rules just before them are listed instead, with `before` naming that
- * version, so the page can say that the numbers are from before the change.
+ * newest earlier rules that have any (PREVIOUS_ENGINE_VERSIONS, newest first)
+ * are listed instead, with `before` naming that version, so the page can say
+ * that the numbers are from before the change.
  */
 export async function GET(req: NextRequest) {
   const supabase = createAdminClient();
@@ -25,9 +26,11 @@ export async function GET(req: NextRequest) {
   // only live backtests are shown: a run whose settings were chosen with the whole period in view says more than the system could have known
   const liveRunsOf = (engine: string) => (stored ?? []).filter((r) => { const c = r.config as { engine?: string; liveBacktest?: boolean } | null; return c?.engine === engine && c.liveBacktest === true; }).slice(0, 20);
   const current = liveRunsOf(ENGINE_VERSION);
-  const runs = current.length ? current : liveRunsOf(PREVIOUS_ENGINE_VERSION);
+  /** the newest earlier version with stored runs, when none of the rules live now is stored */
+  const earlier = current.length ? null : (PREVIOUS_ENGINE_VERSIONS.find((v) => liveRunsOf(v).length > 0) ?? null);
+  const runs = current.length ? current : earlier ? liveRunsOf(earlier) : [];
   /** the version the runs listed are of, when it is not the rules that are live now */
-  const before = current.length || !runs.length ? null : PREVIOUS_ENGINE_VERSION;
+  const before = earlier;
 
   const wanted = req.nextUrl.searchParams.get("run");
   const run = (wanted && runs.find((r) => r.id === wanted)) || runs[0] || null;

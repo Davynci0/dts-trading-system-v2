@@ -1,3 +1,8 @@
+/** The error of a send with no Telegram configured on the server: nothing left, so it certainly did not arrive. */
+export const TELEGRAM_NOT_SET = "TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID are not set";
+/** Whether a failed send failed because Telegram is not configured (see TELEGRAM_NOT_SET). */
+export const telegramNotSet = (e: unknown): boolean => (e as { message?: string } | null)?.message === TELEGRAM_NOT_SET;
+
 /**
  * Telegram is the system's communication channel. Since 7 December 2026 it
  * carries a NOTE, not a trade signal: "potential setup", with the read behind
@@ -11,7 +16,7 @@ export async function sendTelegramMessage(text: string, parseMode: "Markdown" | 
   const token = process.env.TELEGRAM_BOT_TOKEN;
   const chatId = process.env.TELEGRAM_CHAT_ID;
   if (!token || !chatId) {
-    throw new Error("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID are not set");
+    throw new Error(TELEGRAM_NOT_SET);
   }
 
   let res: Response;
@@ -90,7 +95,7 @@ export async function sendTelegramPhoto(
   const token = process.env.TELEGRAM_BOT_TOKEN;
   const chatId = process.env.TELEGRAM_CHAT_ID;
   if (!token || !chatId) {
-    throw new Error("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID are not set");
+    throw new Error(TELEGRAM_NOT_SET);
   }
   const form = new FormData();
   form.append("chat_id", chatId);
@@ -275,6 +280,7 @@ export async function sendStopMoved(opts: { pair: string; direction: "long" | "s
 // ───────────── the setup note (since 7 December 2026) ─────────────
 import { gradeSentence } from "@/lib/analysis/grade";
 import { targetLabel } from "@/lib/analysis/target";
+import { NEW_EXIT_NOTE_WORDS } from "@/lib/analysis/lock";
 
 /** What the note is built from: the read of the candle, as the scanner already has it. */
 export interface SetupNote {
@@ -313,6 +319,8 @@ export interface SetupNote {
   candleAtr: number | null;
   /** hours the silent record follows the setup for */
   holdHours: number;
+  /** the silent record has no profit lock (a setup since NO_LOCK_LIVE_FROM): the stop stays where it is */
+  noLock?: boolean;
   /** found on a later scan: how many minutes after the close, and the price then (the silent record starts there) */
   late?: { minutes: number; price: number };
   /** the chart as it stood at the close */
@@ -406,7 +414,9 @@ export function setupMessage(n: SetupNote, plain = false): string {
 
   const foot = [
     `${b("Not checked:")} news, the dollar, other markets.`,
-    `Followed silently for ${n.holdHours} hours the way the backtest does; the result goes in the feed as if taken.`,
+    n.noLock
+      ? `Followed silently the way the backtest does — ${NEW_EXIT_NOTE_WORDS}. The result goes in the feed as if taken.`
+      : `Followed silently for ${n.holdHours} hours the way the backtest does; the result goes in the feed as if taken.`,
     ...(n.chartUrl ? [plain ? `Chart as it stood at the close: ${n.chartUrl}` : `[Chart as it stood at the close](${n.chartUrl})`] : []),
   ];
 
@@ -424,6 +434,26 @@ export async function sendFormatted(formatted: string, plain: string): Promise<v
 }
 
 /**
+ * Sends a note (formatted, and plain when Telegram refuses the formatting) and
+ * returns on which attempt it went out — the retry rules of sendSetupAlert.
+ */
+async function sendNoteWithRetry(formatted: string, plain: string, opts: { deadline?: number; sleep?: (ms: number) => Promise<void> }): Promise<number> {
+  const deadline = opts.deadline ?? Infinity;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await sendFormatted(formatted, plain);
+      return attempt;
+    } catch (e) {
+      const wait = retryWait(e, attempt);
+      // the next try, plain-text fallback included, must end before the deadline
+      if (wait == null || attempt >= SEND_ATTEMPTS || Date.now() + wait + 2 * SEND_TIMEOUT_MS > deadline) throw e;
+      await sleep(wait);
+    }
+  }
+}
+
+/**
  * Sends the setup note, and returns on which attempt it went out. When Telegram
  * refuses the formatting (HTTP 400), the same note goes out as plain text. When
  * it refuses the note outright for a passing reason (429 too many requests, a
@@ -434,17 +464,219 @@ export async function sendFormatted(formatted: string, plain: string): Promise<v
  * that could run past `deadline` (wall-clock ms). The last error is thrown.
  */
 export async function sendSetupAlert(note: SetupNote, opts: { deadline?: number; sleep?: (ms: number) => Promise<void> } = {}): Promise<number> {
-  const deadline = opts.deadline ?? Infinity;
-  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  for (let attempt = 1; ; attempt++) {
-    try {
-      await sendFormatted(setupMessage(note), setupMessage(note, true));
-      return attempt;
-    } catch (e) {
-      const wait = retryWait(e, attempt);
-      // the next try, plain-text fallback included, must end before the deadline
-      if (wait == null || attempt >= SEND_ATTEMPTS || Date.now() + wait + 2 * SEND_TIMEOUT_MS > deadline) throw e;
-      await sleep(wait);
-    }
-  }
+  return sendNoteWithRetry(setupMessage(note), setupMessage(note, true), opts);
+}
+
+// ───────────── the trendline-touch and Fibonacci-retracement notes (since 9 December 2026) ─────────────
+import { STRATEGY_NAMES } from "@/lib/types";
+
+/** What the notes of the two new strategies share: the candle, the two reference prices, the checks and the zones. */
+interface StrategyNoteBase {
+  pair: string;
+  direction: "long" | "short";
+  /** the rejection candle, e.g. "pin bar" */
+  trigger: string;
+  close: number;
+  closedAt: number;
+  wrongLevel: number;
+  targetLevel: number;
+  /** the fixed ratio of these strategies (3) */
+  targetR: number;
+  /** where `wrongLevel` comes from, in a few words */
+  stopWhy: string;
+  /** the checks the rules made, by name — how many are met is the note's "checks met" */
+  confirmations: { label: string; met: boolean }[];
+  /** the 4-hour structure (required with the setup), the 1-hour structure and the daily trend (shown, not required) */
+  h4Dir: 1 | -1 | 0;
+  h1Dir: 1 | -1 | 0;
+  dailyTrend: 1 | -1 | 0;
+  /** the support/resistance zones near the price and the fresh 1-hour supply and demand zones */
+  zones: { low: number; high: number; touches: number }[];
+  sdZones: { kind: "demand" | "supply"; proximal: number; distal: number }[];
+  candleAtr: number | null;
+  /** the five hours the silent record follows it for */
+  holdHours: number;
+  late?: { minutes: number; price: number };
+  chartUrl?: string;
+  ai?: "follows" | "off";
+}
+
+/** The note of a trendline-touch setup. */
+export interface TrendlineNote extends StrategyNoteBase {
+  kind: "trendline";
+  touchNo: number;
+  line: {
+    a: { time: number; price: number };
+    b: { time: number; price: number };
+    /** price per 1-hour candle, and the steepest allowed */
+    slope: number;
+    slopeCap: number;
+    /** the counted touches after B */
+    touches: { time: number; price: number }[];
+    /** the line under the trigger candle (its middle) */
+    atEntry: number;
+  };
+  touchLow: number;
+  overshootAtr: number;
+  structuralTarget: { price: number; r: number; what: string } | null;
+  channel: { price: number; r: number } | null;
+}
+
+/** The note of a Fibonacci-retracement setup. */
+export interface FibNote extends StrategyNoteBase {
+  kind: "fibonacci";
+  leg: { a: { time: number; price: number }; b: { time: number; price: number }; brk: { time: number; level: number } };
+  legAtr: number;
+  retracePct: number;
+  levels: { r: number; price: number }[];
+  ext: { r: number; price: number }[];
+  confluence: string[];
+  targets: { zero: { price: number; r: number }; ext127: { price: number; r: number }; ext162: { price: number; r: number } };
+}
+
+export type StrategyNote = TrendlineNote | FibNote;
+
+/** "Not tested" as every note of the two new strategies says it. */
+export const NOT_TESTED = "Not tested — no backtest of this strategy was run (the owner's choice, 8 December 2026).";
+/** The Fibonacci evidence sentence (forexop; Merrill), at the foot of every Fibonacci note and in the README. */
+export const FIB_EVIDENCE = "Fib ratios alone have no measured edge (40,243 FX corrections showed no peaks at the Fib levels); the trend, the structure, the confirmation and the confluence carry this idea.";
+
+const structWords = (d: number) => (d === 1 ? "up" : d === -1 ? "down" : "unclear");
+const pctOf = (r: number) => `${Number((r * 100).toFixed(1))} %`;
+
+/** The parts the two notes share: head, reference prices, zones, checks and foot. */
+function strategyParts(n: StrategyNote, plain: boolean) {
+  const px = (x: number) => x.toFixed(2);
+  const b = (s: string) => (plain ? s : `*${s}*`);
+  const i = (s: string) => (plain ? s : `_${s}_`);
+  const code = (s: string) => (plain ? s : `\`${s}\``);
+  const t = (s: string) => (plain ? s : s.replace(/([_*`\[])/g, "\\$1"));
+  const up = n.direction === "long";
+  const from = n.late?.price ?? n.close;
+  const away = (level: number) => px(Math.abs(level - from));
+  const name = (n.kind === "trendline" ? STRATEGY_NAMES.trendline : STRATEGY_NAMES.fibonacci).toUpperCase();
+  const head = (what: string) => [
+    `${n.late ? "⏰" : "🔎"} ${b(`POTENTIAL SETUP${n.late ? ", FOUND LATE" : ""}: ${pairLabel(n.pair)} — ${up ? "buy" : "sell"} side · ${name}`)} — ${t(what)}`,
+    i(`A flag for your own analysis, not a trade. ${NOT_TESTED}`),
+  ];
+  const lateLine = n.late
+    ? [`Found ${n.late.minutes} minutes late: the scan that should have sent it did not run. Price now ${code(px(n.late.price))}, ${px(Math.abs(n.late.price - n.close))} ${n.late.price >= n.close ? "above" : "below"} that close.`]
+    : [];
+  const wrong = `${b(`The idea is wrong ${up ? "below" : "above"}`)} ${code(px(n.wrongLevel))} (${away(n.wrongLevel)} away): ${t(n.stopWhy)}.`;
+  const target = (extra: string) => `${b(`${targetLabel(n.targetR)} reference level:`)} ${code(px(n.targetLevel))} (${away(n.targetLevel)} away${n.late ? ", measured from the price now" : ""}${extra}).`;
+  const lo = Math.min(from, n.targetLevel);
+  const hi = Math.max(from, n.targetLevel);
+  // the zones on the way to the target, nearest first; a zone the price is inside (often the level the setup comes off) is named apart
+  const near = n.zones.filter((z) => z.high > lo && z.low < hi);
+  const inside = near.filter((z) => z.low <= from && from <= z.high).map((z) => `S/R zone ${px(z.low)}–${px(z.high)} (${z.touches} touches)`);
+  const inWay = near
+    .filter((z) => !(z.low <= from && from <= z.high))
+    .map((z) => ({ z, gap: up ? z.low - from : from - z.high }))
+    .sort((x, y) => x.gap - y.gap)
+    .map(({ z, gap }) => `${up ? "resistance" : "support"} ${px(z.low)}–${px(z.high)} (${z.touches} touches), ${px(gap)} ${up ? "above" : "below"}`);
+  const sd = n.sdZones
+    .filter((z) => z.kind === (up ? "supply" : "demand"))
+    .map((z) => {
+      const zl = Math.min(z.proximal, z.distal);
+      const zh = Math.max(z.proximal, z.distal);
+      return `${z.kind} ${px(zl)}–${px(zh)} (${zl > from ? `${px(zl - from)} above` : zh < from ? `${px(from - zh)} below` : "price is inside it"})`;
+    });
+  const zones = `${b("Zones:")} ${inside.length ? `price is inside the ${inside.join(" and the ")} · ` : ""}${inWay.length ? `in the way to the ${targetLabel(n.targetR)} level: ${inWay.join("; ")}` : `no ${inside.length ? "other " : ""}support/resistance zone before the ${targetLabel(n.targetR)} level`} · fresh 1-hour ${up ? "supply" : "demand"}: ${sd.length ? sd.join("; ") : "none"}.`;
+  const met = n.confirmations.filter((c) => c.met).length;
+  const checks = [b(`Checks met: ${met} of ${n.confirmations.length}.`), ...n.confirmations.map((c) => `${c.met ? "✓" : "✗"} ${t(c.label)}`)];
+  const trend = `${b("Trend:")} 4-hour structure ${structWords(n.h4Dir)} · 1-hour structure ${structWords(n.h1Dir)}${n.h1Dir !== 0 && n.h1Dir !== (up ? 1 : -1) ? ` (turned on the pullback)` : ""} · daily ${n.dailyTrend === 1 ? "above" : n.dailyTrend === -1 ? "below" : "near"} its 50-day average (the 1-hour and the daily are shown, not required).`;
+  const strategyWord = n.kind === "trendline" ? "trendline-touch" : "Fibonacci";
+  const foot = (notChecked: string) => [
+    `${b("Not checked:")} ${notChecked}.`,
+    `Followed silently — ${NEW_EXIT_NOTE_WORDS}. The result goes in the feed as if taken; no new ${strategyWord} setup while it is followed.`,
+    ...(n.chartUrl ? [plain ? `Chart as it stood at the close: ${n.chartUrl}` : `[Chart as it stood at the close](${n.chartUrl})`] : []),
+  ];
+  return { px, b, i, code, t, up, head, lateLine, wrong, target, zones, checks, trend, foot };
+}
+
+const nthWord = (n: number) => (n === 1 ? "1st" : n === 2 ? "2nd" : n === 3 ? "3rd" : `${n}th`);
+
+/**
+ * The note of a trendline-touch setup: the line with its numbers (A, B, the
+ * slope, the touches, the line under the candle), the candle, the trend, the
+ * two reference prices, the structure ahead, the checks, and what was not
+ * looked at. "Not tested", no grade. Pure. `plain` leaves the formatting out.
+ */
+export function trendlineMessage(n: TrendlineNote, plain = false): string {
+  const p = strategyParts(n, plain);
+  const { px, b, code, t, up } = p;
+  const l = n.line;
+  const pts = [l.a.time, l.b.time, ...l.touches.map((x) => x.time), n.closedAt - 900];
+  const gaps = pts.slice(1).map((x, k) => Math.round((x - pts[k]) / 3600));
+  const touchWords = [`A`, `B`, ...l.touches.map((_, k) => nthWord(k + 3)), "this one"].join(", ");
+  const struct = [
+    n.structuralTarget ? `${n.structuralTarget.what} ${px(n.structuralTarget.price)} = ${n.structuralTarget.r.toFixed(1)}R` : `no 1-hour swing ${up ? "high" : "low"} ahead`,
+    n.channel ? `channel line ${px(n.channel.price)} = ${n.channel.r.toFixed(1)}R` : null,
+  ].filter(Boolean);
+  return [
+    ...p.head(`${nthWord(n.touchNo)} touch of a 1-hour ${up ? "up" : "down"} line`),
+    `15-minute ${t(n.trigger)} at the line, closed ${utcStamp(n.closedAt)} at ${code(px(n.close))}.`,
+    ...p.lateLine,
+    "",
+    `${b("Line:")} A ${utcStamp(l.a.time)} ${px(l.a.price)} → B ${utcStamp(l.b.time)} ${px(l.b.price)} (1-hour swing ${up ? "lows" : "highs"}, wick to wick), ${up ? "rising" : "falling"} ${Math.abs(l.slope).toFixed(2)} per 1-hour candle (cap ${l.slopeCap.toFixed(2)}), at ${px(l.atEntry)} under this candle. Touches ${n.touchNo} (${touchWords}), ${gaps.join(" and ")} hours apart. No candle body through it between A and B.`,
+    p.trend,
+    `${b("Touch:")} ${up ? "low" : "high"} ${px(n.touchLow)} (${n.overshootAtr.toFixed(2)} ATR ${up ? "under" : "over"} the line, limit 0.5)${n.candleAtr != null ? ` · candle ${n.candleAtr.toFixed(1)} ATR` : ""}.`,
+    "",
+    p.wrong,
+    p.target(""),
+    `${b("Structure:")} ${struct.join(" · ")} (shown, the record's target stays ${targetLabel(n.targetR)}).`,
+    p.zones,
+    "",
+    ...p.checks,
+    "Tori and most sources would also exit on a 1-hour close through the line; this record ends at the stop, the target or after five hours.",
+    `${b("3rd or 4th touch:")} the 3rd is the one Tori and Aron trade; classical theory says the 3rd only validates the line, and many wait for the 4th.`,
+    "",
+    ...p.foot("news, the dollar, other markets"),
+  ].join("\n");
+}
+
+/**
+ * The note of a Fibonacci-retracement setup: the leg with its numbers (A, B,
+ * the broken level, every level price, the zone, the extensions), the candle,
+ * the confluence, the trend, the two reference prices, the checks, the
+ * evidence sentence and what was not looked at. "Not tested", no grade. Pure.
+ */
+export function fibMessage(n: FibNote, plain = false): string {
+  const p = strategyParts(n, plain);
+  const { px, b, code, t, up } = p;
+  const g = n.leg;
+  const lv = (r: number) => n.levels.find((x) => Math.abs(x.r - r) < 1e-9)?.price;
+  const levels = [0.382, 0.5, 0.618, 0.65, 0.786, 1].map((r) => (lv(r) != null ? `${pctOf(r)} ${px(lv(r)!)}` : null)).filter(Boolean).join(" · ");
+  const ext162 = n.targets.ext162.price;
+  const trigger = n.trigger === "engulfing" ? `${up ? "bullish" : "bearish"} engulfing` : n.trigger === "15-minute CHoCH" ? `change of character (${up ? "up" : "down"})` : n.trigger;
+  return [
+    ...p.head(`pullback to ${n.retracePct.toFixed(0)} % of a 1-hour ${up ? "up" : "down"} leg`),
+    `15-minute ${t(trigger)} in the 61.8–78.6 % zone, closed ${utcStamp(n.closedAt)} at ${code(px(n.close))}.`,
+    ...p.lateLine,
+    "",
+    `${b("Leg:")} A ${px(g.a.price)} (${utcStamp(g.a.time)}, the ${up ? "higher low" : "lower high"} behind the 1-hour break) → B ${px(g.b.price)} (${utcStamp(g.b.time)}); broke ${px(g.brk.level)} at ${utcStamp(g.brk.time)}. ${n.legAtr.toFixed(1)} × the 1-hour ATR. One retracement tool, wick to wick.`,
+    `${b("Levels:")} ${levels}`,
+    `${b("Confluence:")} ${n.confluence.length ? t(n.confluence.join(" · ")) : "none"}`,
+    `${p.trend.replace(/\.$/, "")} · A holds.`,
+    "",
+    p.wrong,
+    p.target(`; 161.8 % extension ${px(ext162)}`),
+    `${b("Fib targets:")} 0 % ${px(n.targets.zero.price)} = ${n.targets.zero.r.toFixed(1)}R · 127.2 % ${px(n.targets.ext127.price)} = ${n.targets.ext127.r.toFixed(1)}R (shown, the record's target stays ${targetLabel(n.targetR)}).`,
+    p.zones,
+    "",
+    ...p.checks,
+    FIB_EVIDENCE,
+    "",
+    ...p.foot("news (Fib traders avoid NFP, CPI and rate days), the dollar, other markets"),
+  ].join("\n");
+}
+
+/** The note of either new strategy. */
+export function strategyNoteMessage(n: StrategyNote, plain = false): string {
+  return n.kind === "trendline" ? trendlineMessage(n, plain) : fibMessage(n, plain);
+}
+
+/** Sends the note of a trendline or Fibonacci setup, with the retry rules of sendSetupAlert. */
+export async function sendStrategyAlert(note: StrategyNote, opts: { deadline?: number; sleep?: (ms: number) => Promise<void> } = {}): Promise<number> {
+  return sendNoteWithRetry(strategyNoteMessage(note), strategyNoteMessage(note, true), opts);
 }

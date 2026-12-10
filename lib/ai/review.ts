@@ -1,10 +1,12 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { GRADE_A_CONFIRMATIONS, GRADE_TEST, gradeRate, setupGrade } from "@/lib/analysis/grade";
 import { targetLabel } from "@/lib/analysis/target";
+import { NEW_EXIT_NOTE_WORDS, NO_LOCK_LIVE_FROM_WORDS, type ExitRule } from "@/lib/analysis/lock";
 import { PHOTO_TIMEOUT_MS, sendFormatted, sendTelegramPhoto, SEND_TIMEOUT_MS, utcStamp } from "@/lib/telegram";
 import { askWithImage } from "@/lib/vision/openrouter";
 // a type only: the picture module itself (next/og and its wasm) is loaded when a picture is made, not with the scanner
-import type { ChartCandles, ChartLevels } from "@/lib/chart-image";
+import type { ChartCandles, ChartLevels, SceneFib, SceneLine } from "@/lib/chart-image";
+import { STRATEGY_NAMES, type StrategyId } from "@/lib/types";
 
 /**
  * The AI's second reading of a flagged setup (since 7 December 2026, at the
@@ -62,34 +64,75 @@ export const reviewAvailable = (env: Env = process.env): boolean => !!env.OPENRO
 /** How often a level was reached in the test, by its ratio, from the same numbers the note quotes (lib/analysis/grade.ts). */
 const REACHED = [2, 2.5, 3, 3.5, 4].map((r) => `about ${GRADE_TEST[r].all} in 100 at ${targetLabel(r)}`).join(", ");
 
-export const REVIEW_SYSTEM = `You are the second reader of DTS, a rule-based system that flags potential gold (XAU/USD) setups on the 15-minute chart to its owner. The owner analyses each flag and decides alone; nobody is told to trade. A setup has just been flagged. You are given the note the owner received, usually a picture of the 15-minute chart at that moment with the setup drawn on it, and the closed candles behind it as numbers. Say whether you approve it as a clean setup.
-
-What the rules have already checked, so do not repeat it as a reason: the setup is on the side of the 1-hour market structure and of the daily trend; the candle is a break of structure, a momentum candle, or a pullback to a broken level; it is not into a fresh supply or demand zone less than one risk-distance ahead, not on a candle that just closed through a support or resistance zone, not an oversized candle, and not in an exhausted trend.
-
-How such flags have gone (five years, no stop moved): about half reached one risk-distance in their favour before the first level; for about a third the first level was reached first. The target level (the reference level named in the note, with its ratio) is reached less often the further away it is: ${REACHED}. The ratio changes every three months, so judge the level the note names. Nothing in the note told the good ones from the bad reliably, except the number of confirmations, weakly. So your approval has to come from what you see in the candles, not from restating the note.
-
-The owner's way of reading a chart — judge by it:
+/** The review's instructions, in parts: the trend scalp's are joined back into REVIEW_SYSTEM, exactly as before 9 December 2026. */
+const INTRO_TREND = `You are the second reader of DTS, a rule-based system that flags potential gold (XAU/USD) setups on the 15-minute chart to its owner. The owner analyses each flag and decides alone; nobody is told to trade. A setup has just been flagged. You are given the note the owner received, usually a picture of the 15-minute chart at that moment with the setup drawn on it, and the closed candles behind it as numbers. Say whether you approve it as a clean setup.`;
+const CHECKED_TREND = `What the rules have already checked, so do not repeat it as a reason: the setup is on the side of the 1-hour market structure and of the daily trend; the candle is a break of structure, a momentum candle, or a pullback to a broken level; it is not into a fresh supply or demand zone less than one risk-distance ahead, not on a candle that just closed through a support or resistance zone, not an oversized candle, and not in an exhausted trend.`;
+const GONE_TREND = `How such flags have gone (five years, no stop moved, each followed for five hours): within those five hours about half reached one risk-distance in their favour before the first level; for about a third the first level was reached first. The target level (the reference level named in the note, with its ratio) is reached within five hours less often the further away it is: ${REACHED}. The ratio is not the same for every setup (it is reviewed at the start of each quarter), so judge the level the note names. Every setup flagged from ${NO_LOCK_LIVE_FROM_WORDS} on is followed exactly that way — ${NEW_EXIT_NOTE_WORDS} — so these figures are its own: judge whether price is likely to reach the target level within five hours, before the wrong level. Nothing in the note told the good ones from the bad reliably, except the number of confirmations, weakly. So your approval has to come from what you see in the candles, not from restating the note.`;
+const OWNER_WAY = `The owner's way of reading a chart — judge by it:
 - Market structure decides. Read the swing highs and lows.
 - In a downtrend, price comes up a little and then continues down: the pullback is the place, not the low. In an uptrend, the dip, not the high.
-- The level where the idea is wrong belongs beyond the swing that proves it wrong.
-
-Do not approve when, for example:
+- The level where the idea is wrong belongs beyond the swing that proves it wrong.`;
+const DO_NOT = `Do not approve when, for example:
 - the 4-hour or 1-hour structure is against it, or has just broken the other way;
 - it is at an extreme: on the sell side into the low of the range or support close below; on the buy side into resistance close above;
 - the market is choppy: structure flipping back and forth, overlapping candles, no clean swings;
 - the first level is not beyond real structure, or a clear swing sits just beyond it where it would be swept;
 - the move is exhausted: a long run with no pullback, and the candle chases it;
 - price has to cross a strong level well before the target level.
-Approve when the structure is clean on the 1-hour and 15-minute candles, the setup comes out of a pullback, and the way to the target level is reasonably open. When you are unsure, do not approve.
-
-The chart picture, when there is one: the last 120 closed 15-minute candles (green up, red down) on a dark background, drawn the way the owner's site draws them. Swing highs and lows are labelled HH, HL, LH and LL. Breaks of structure are dashed lines marked BOS (the trend goes on) or CHoCH (a change of character). Amber bands are support and resistance zones; pink bands are fresh 1-hour supply, teal bands fresh 1-hour demand. Yellow, orange and magenta lines are the 20-, 50- and 200-period EMAs. Grey bands are the quiet hours. The flagged setup is drawn from its candle: a white line at the close it was flagged at, a red line where the idea is wrong (marked "stop") over a red box, and a green line at the target level with its ratio over a green box. The header gives the daily trend, the 1-hour and 15-minute structure as the rules read them, and the 15-minute ATR. Price tags sit on the right axis, times (UTC) along the bottom.
-Read the picture for the technical analysis: the trend and the structure, the swings that matter, the zones near price and on the way to the target level, where price sits in its recent range, how clean or choppy the last hours are. Then cross-check it with the candle numbers: the numbers are exact, the picture is not. When the two disagree, trust the numbers.
-
-Judge only from the data given: the note, the picture and the candles. It ends at the last closed candle. You have no news, no calendar and no other market: do not guess about them.
-
-Answer with one JSON object and nothing else:
+Approve when the structure is clean on the 1-hour and 15-minute candles, the setup comes out of a pullback, and the way to the target level is reasonably open. When you are unsure, do not approve.`;
+const PICTURE_TREND = `The chart picture, when there is one: the last 120 closed 15-minute candles (green up, red down) on a dark background, drawn the way the owner's site draws them. Swing highs and lows are labelled HH, HL, LH and LL. Breaks of structure are dashed lines marked BOS (the trend goes on) or CHoCH (a change of character). Amber bands are support and resistance zones; pink bands are fresh 1-hour supply, teal bands fresh 1-hour demand. Yellow, orange and magenta lines are the 20-, 50- and 200-period EMAs. Grey bands are the quiet hours. The flagged setup is drawn from its candle: a white line at the close it was flagged at, a red line where the idea is wrong (marked "stop") over a red box, and a green line at the target level with its ratio over a green box. The header gives the daily trend, the 1-hour and 15-minute structure as the rules read them, and the 15-minute ATR. Price tags sit on the right axis, times (UTC) along the bottom.
+Read the picture for the technical analysis: the trend and the structure, the swings that matter, the zones near price and on the way to the target level, where price sits in its recent range, how clean or choppy the last hours are. Then cross-check it with the candle numbers: the numbers are exact, the picture is not. When the two disagree, trust the numbers.`;
+const JUDGE_ONLY = `Judge only from the data given: the note, the picture and the candles. It ends at the last closed candle. You have no news, no calendar and no other market: do not guess about them.`;
+const ANSWER = `Answer with one JSON object and nothing else:
 {"approve": true or false, "for": ["..."], "against": ["..."], "risk": "...", "better": "..."}
 "for" and "against": at most three items each, every item one plain sentence under 25 words, with prices where they help. "risk": one sentence, the thing most likely to make this setup fail. "better": only when you do not approve, one concrete alternative the owner could watch for instead, in at most two sentences under 40 words with prices — for example wait for a pullback to a named level and look for the setup there, a level beyond the swing that would prove the idea wrong, or a nearer target level before a strong zone; write "none" when nothing better is in view, and always "none" when you approve. Write for someone reading on a phone.`;
+
+export const REVIEW_SYSTEM = [INTRO_TREND, CHECKED_TREND, GONE_TREND, OWNER_WAY, DO_NOT, PICTURE_TREND, JUDGE_ONLY, ANSWER].join("\n\n");
+
+/** The trendline and Fibonacci strategies' "do not approve when": they trade with the 4-hour structure; the 1-hour structure has often turned on the pullback they are entered from, so it is no reason on its own. */
+const DO_NOT_NEW = `Do not approve when, for example:
+- the 4-hour structure is against it, or has just broken the other way (the 1-hour structure turned against the setup on the pullback is normal for this strategy and no reason on its own; the picture's header shows it);
+- it is at an extreme: on the sell side into the low of the range or support close below; on the buy side into resistance close above;
+- the market is choppy: structure flipping back and forth, overlapping candles, no clean swings;
+- the first level is not beyond real structure, or a clear swing sits just beyond it where it would be swept;
+- the move is exhausted: a long run with no pullback, and the candle chases it;
+- price has to cross a strong level well before the target level.
+Approve when the 4-hour structure is with it, the drawing is clean, the setup comes out of a pullback with a clear 15-minute rejection, and the way to the target level is reasonably open. When you are unsure, do not approve.`;
+
+/** What the instructions say of the two strategies added on 9 December 2026: what they are, what their rules have checked, and how they are drawn on the picture. */
+const NEW_STRATEGY: Record<"trendline" | "fibonacci", { intro: string; checked: string; picture: string }> = {
+  trendline: {
+    intro: `You are the second reader of DTS, a rule-based system that flags potential gold (XAU/USD) setups to its owner. The owner analyses each flag and decides alone; nobody is told to trade. A setup of its TRENDLINE TOUCH strategy has just been flagged: the line is drawn on the 1-hour chart, the touch is read on the 15-minute chart. You are given the note the owner received, usually a picture of the 1-hour chart at that moment with the line and the setup drawn on it, the drawing's exact numbers, and the closed candles behind it as numbers. Say whether you approve it as a clean setup.`,
+    checked: `What the rules have already checked, so do not repeat it as a reason: the line joins two 1-hour swing lows (highs) from their wicks, at least 6 hours apart, rising (falling) no steeper than 45° on a 400-candle chart; no candle body crossed it between them; this is its 3rd (or 4th) touch, at least 6 hours after the last; the 4-hour structure points the line's way (the 1-hour structure is given as information: on a pullback to the line it has often already turned); the 15-minute candle rejected the line (a pin bar, an engulfing candle, or a close beyond the touch candle) without closing through it and without overshooting it by more than half an ATR; the first level is beyond the line and the touch low (high); it is not into a fresh supply or demand zone less than one risk-distance ahead and not on a candle that closed through a support or resistance zone.
+Judge: is the line one a trader would draw (clear pivots, not forced)? Are the touches real reactions? Is a 1-hour or 4-hour level just ahead? Many traders wait for the 4th touch; levels just beyond a well-known line are often swept.
+
+This strategy has no test; judge from the chart. Every setup it flags is followed the same way — ${NEW_EXIT_NOTE_WORDS} — and the target level is three risk-distances away: judge whether price is likely to reach it within five hours, before the wrong level.`,
+    picture: `The chart picture, when there is one: the 1-hour chart (green up, red down) on a dark background, from a little before the line's first point to the setup. The traded line is solid cyan through A and B, continued to the right edge, with its touches circled and numbered 1, 2, 3…; the touch being flagged is marked on it. Other live lines are thinner and dimmed. The last candle, faded, is the hour still forming: its 15-minute candles up to the trigger. Swing highs and lows are labelled HH, HL, LH and LL; breaks of structure are dashed lines marked BOS or CHoCH. Amber bands are support and resistance zones; pink bands are fresh 1-hour supply, teal bands fresh 1-hour demand. Yellow, orange and magenta lines are the 20-, 50- and 200-period EMAs of the 1-hour chart. The setup is drawn from the hour of its 15-minute candle: a white line at the close it was flagged at, a red line where the idea is wrong (marked "stop") over a red box, and a green line at the target level with its ratio over a green box. The header names the strategy, the 1-hour view and the 15-minute trigger, the 4-hour structure the rules require, and the 1-hour structure and the daily trend (shown, not required). Price tags sit on the right axis, times (UTC) along the bottom.
+Read the picture for the technical analysis: the line, the swings that make it, the touches, the structure and the zones near price and on the way to the target level. Then cross-check it with THE DRAWING and the candle numbers: the numbers are exact, the picture is not. When the two disagree, trust the numbers.`,
+  },
+  fibonacci: {
+    intro: `You are the second reader of DTS, a rule-based system that flags potential gold (XAU/USD) setups to its owner. The owner analyses each flag and decides alone; nobody is told to trade. A setup of its FIBONACCI RETRACEMENT strategy has just been flagged: the leg is drawn on the 1-hour chart, the pullback is read on the 15-minute chart. You are given the note the owner received, usually a picture of the 1-hour chart at that moment with the leg, its levels and the setup drawn on it, the drawing's exact numbers, and the closed candles behind it as numbers. Say whether you approve it as a clean setup.`,
+    checked: `What the rules have already checked, so do not repeat it as a reason: the leg is the 1-hour impulse that broke structure, from the higher low behind the break (100 %) to the highest high since (0 %), wick to wick (the mirror for a sell); price pulled back into 61.8–78.6 % without closing beyond 100 %; a 15-minute pin bar, engulfing candle or change of character closed inside the zone or just above it; at least one other level sits in the zone (named in the note); 3R does not pass the 161.8 % extension; the 4-hour structure points the leg's way (the 1-hour structure is given as information). Fib ratios alone have no measured edge — judge the trend, the structure and the confluence. Is the leg a real displacement or a drift? Is the pullback corrective (overlapping, slowing) or impulsive (a reversal)?
+
+This strategy has no test; judge from the chart. Every setup it flags is followed the same way — ${NEW_EXIT_NOTE_WORDS} — and the target level is three risk-distances away: judge whether price is likely to reach it within five hours, before the wrong level.`,
+    picture: `The chart picture, when there is one: the 1-hour chart (green up, red down) on a dark background, from a little before the leg to the setup. The leg is a dotted diagonal from A (100 %) to B (0 %); thin horizontal lines mark 0, 38.2, 50, 61.8, 78.6 and 100 %, each with its percentage and price written on it; the 61.8–78.6 % zone is shaded gold; the 127.2 % and 161.8 % extensions are dashed; the level the break closed beyond is marked BOS. A thin cyan line, when there is one, is a 1-hour trendline named in the note's confluence. The last candle, faded, is the hour still forming: its 15-minute candles up to the trigger. Swing highs and lows are labelled HH, HL, LH and LL; breaks of structure are dashed lines marked BOS or CHoCH. Amber bands are support and resistance zones; pink bands are fresh 1-hour supply, teal bands fresh 1-hour demand. Yellow, orange and magenta lines are the 20-, 50- and 200-period EMAs of the 1-hour chart. The setup is drawn from the hour of its 15-minute candle: a white line at the close it was flagged at, a red line where the idea is wrong (marked "stop") over a red box, and a green line at the target level with its ratio over a green box. The header names the strategy, the 1-hour view and the 15-minute trigger, the 4-hour structure the rules require, and the 1-hour structure and the daily trend (shown, not required). Price tags sit on the right axis, times (UTC) along the bottom.
+Read the picture for the technical analysis: the leg, its levels, the zone and what else sits in it, the structure and the zones on the way to the target level. Then cross-check it with THE DRAWING and the candle numbers: the numbers are exact, the picture is not. When the two disagree, trust the numbers.`,
+  },
+};
+
+/**
+ * The review's instructions for a strategy: the trend scalp's are
+ * REVIEW_SYSTEM, unchanged. The trendline and Fibonacci ones share its way of
+ * reading a chart and its answer format, with their own "do not approve when"
+ * (the 4-hour structure, not the 1-hour, is the one they need), their own
+ * paragraphs of what the rules checked and how the picture is drawn — and no
+ * test numbers: those strategies have none.
+ */
+export function reviewSystem(strategy: StrategyId = "trend"): string {
+  if (strategy === "trend") return REVIEW_SYSTEM;
+  const x = NEW_STRATEGY[strategy];
+  return [x.intro, x.checked, OWNER_WAY, DO_NOT_NEW, x.picture, JUDGE_ONLY, ANSWER].join("\n\n");
+}
 
 type Bar = { time: number; open: number; high: number; low: number; close: number };
 const rows = (candles: Bar[], n: number, withTime: boolean) =>
@@ -103,13 +146,18 @@ const rows = (candles: Bar[], n: number, withTime: boolean) =>
  * picture (sent with it, or not), and the closed candles (times are each
  * candle's open, UTC). The candles come last, the newest row at the very end. Pure.
  */
-export function reviewPrompt(noteText: string, candles: { m15: Bar[]; h1: Bar[]; daily: Bar[] }, opts: { picture?: boolean } = {}): string {
+export function reviewPrompt(noteText: string, candles: { m15: Bar[]; h1: Bar[]; daily: Bar[] }, opts: { picture?: boolean; drawing?: ReviewDrawing } = {}): string {
+  const hourly = opts.drawing != null;
   return [
     "THE NOTE THE OWNER RECEIVED",
     noteText,
     "",
+    // the trendline and Fibonacci setups: the exact numbers of the line or the leg (the model reads numbers better than pixels)
+    ...(opts.drawing ? ["THE DRAWING (exact numbers, from the same function the rules use)", ...opts.drawing.words, ""] : []),
     opts.picture
-      ? "THE CHART PICTURE (attached): the 15-minute chart as it stood when the note was sent, with this setup drawn on it. Read it for the technical analysis first, then check what you see against the candles below."
+      ? hourly
+        ? `THE CHART PICTURE (attached): the 1-hour chart as it stood when the note was sent, with the ${opts.drawing!.strategy === "trendline" ? "line" : "leg and its levels"} and this setup drawn on it. Read it for the technical analysis first, then check what you see against THE DRAWING and the candles below.`
+        : "THE CHART PICTURE (attached): the 15-minute chart as it stood when the note was sent, with this setup drawn on it. Read it for the technical analysis first, then check what you see against the candles below."
       : "NO CHART PICTURE this time: judge from the numbers below.",
     "",
     "CLOSED CANDLES (time is the candle's open, UTC; the last row of each list is the newest closed candle)",
@@ -172,14 +220,14 @@ export async function askReview(
   noteText: string,
   candles: { m15: Bar[]; h1: Bar[]; daily: Bar[] },
   env: Env = process.env,
-  opts: { png?: Uint8Array | null; timeoutMs?: number } = {}
+  opts: { png?: Uint8Array | null; timeoutMs?: number; strategy?: StrategyId; drawing?: ReviewDrawing } = {}
 ): Promise<ReviewResult> {
   const timeoutMs = opts.timeoutMs ?? TIMEOUT_MS;
   const png = opts.png && opts.png.byteLength > 0 ? opts.png : null;
   try {
     const answer = await askWithImage({
-      system: REVIEW_SYSTEM,
-      text: reviewPrompt(noteText, candles, { picture: !!png }),
+      system: reviewSystem(opts.strategy ?? "trend"),
+      text: reviewPrompt(noteText, candles, { picture: !!png, drawing: opts.drawing }),
       png,
       model: env.OPENROUTER_REVIEW_MODEL || REVIEW_MODEL_DEFAULT,
       maxTokens: MAX_TOKENS,
@@ -225,10 +273,37 @@ export interface ReviewedSetup {
   targetR: number;
   /** the setup's prices, to draw it on the chart picture; without them no picture is made */
   levels?: { entry: number; stop: number; target: number };
+  /** its exit rule (lib/analysis/lock.ts): "new" = no profit lock, closed after five hours — written on the picture */
+  exit?: ExitRule;
+  /** the strategy that flagged it (default the trend scalp); the trendline and Fibonacci setups have no test, so no grade */
+  strategy?: StrategyId;
+  /** trendline / Fibonacci: the line or the leg, in numbers for the prompt and as drawn on the 1-hour picture */
+  drawing?: ReviewDrawing;
 }
 
-/** The verdict and the grade in a sentence (the second message's second line, and the picture's caption). */
+/** The drawing of a trendline or Fibonacci setup (lib/engine/strategies.ts): its exact numbers, and what the 1-hour picture draws. */
+export interface ReviewDrawing {
+  strategy: "trendline" | "fibonacci";
+  /** a line each, for THE DRAWING section of the prompt */
+  words: string[];
+  trendlines?: SceneLine[];
+  fib?: SceneFib;
+  /** the 15-minute trigger, and when its candle closed */
+  trigger: string;
+  triggerAt: number;
+  /** the 4-hour structure the rules read (it has to point the setup's way), for the picture's header */
+  h4Dir?: 1 | -1 | 0;
+}
+
+/** True for a setup of the trend scalp, the one strategy with a test and a grade. */
+const graded = (s: ReviewedSetup) => (s.strategy ?? "trend") === "trend";
+
+/** The verdict and the grade in a sentence (the second message's second line, and the picture's caption). A trendline or Fibonacci setup has no grade: it is not tested. */
 function verdictLine(s: ReviewedSetup, r: ReviewResult, b: (x: string) => string, t: (x: string) => string): string {
+  if (!graded(s)) {
+    const checks = `${s.confirmed} of ${s.of} checks met; not tested, so no grade`;
+    return !r.review ? `${b("The AI could not be asked")} (${t(r.error ?? "no answer")}). ${checks}.` : r.review.approve ? `${b("The AI approves.")} ${checks}.` : `${b("The AI does not approve.")} ${checks}.`;
+  }
   const grade = setupGrade(s.confirmed, r.verdict) ?? "B";
   const enough = s.confirmed >= GRADE_A_CONFIRMATIONS;
   const count = `${s.confirmed} of ${s.of} confirmations`;
@@ -242,6 +317,8 @@ function verdictLine(s: ReviewedSetup, r: ReviewResult, b: (x: string) => string
 }
 
 const sideOf = (s: ReviewedSetup) => (s.direction === "long" ? "buy" : "sell");
+/** " · Trendline touch" after the side for a trendline or Fibonacci setup; nothing for the trend scalp (its messages as before). */
+const strategyTag = (s: ReviewedSetup) => (graded(s) ? "" : ` · ${STRATEGY_NAMES[s.strategy!]}`);
 
 /** The second message: the AI's answer and the final grade. Pure. `plain` leaves the formatting marks out. */
 export function reviewMessage(s: ReviewedSetup, r: ReviewResult, plain = false): string {
@@ -253,11 +330,11 @@ export function reviewMessage(s: ReviewedSetup, r: ReviewResult, plain = false):
   // the rate of the ratio this setup's note shows; for a ratio that was not measured, the +1R figures
   const rate = gradeRate(s.targetR);
   const tested = rate
-    ? `about ${rate.enough} in 100 reach a ${targetLabel(s.targetR)} level with ${GRADE_A_CONFIRMATIONS} or more, ${rate.short} with fewer`
-    : `about ${GRADE_TEST[1].enough} in 100 reach a 1:1 level with ${GRADE_A_CONFIRMATIONS} or more, ${GRADE_TEST[1].short} with fewer; a ${targetLabel(s.targetR)} level was not measured`;
+    ? `about ${rate.enough} in 100 reach a ${targetLabel(s.targetR)} level within five hours with ${GRADE_A_CONFIRMATIONS} or more, ${rate.short} with fewer`
+    : `about ${GRADE_TEST[1].enough} in 100 reach a 1:1 level within five hours with ${GRADE_A_CONFIRMATIONS} or more, ${GRADE_TEST[1].short} with fewer; a ${targetLabel(s.targetR)} level was not measured`;
   const seen = r.withImage ? " (their numbers and the chart picture above)" : "";
   return [
-    `🤖 ${b(`AI REVIEW: ${s.pair.replace("_", "/")} — ${sideOf(s)} side`)} (candle closed ${utcStamp(s.closedAt)})`,
+    `🤖 ${b(`AI REVIEW: ${s.pair.replace("_", "/")} — ${sideOf(s)} side${strategyTag(s)}`)} (candle closed ${utcStamp(s.closedAt)})`,
     verdictLine(s, r, b, t),
     ...(r.review
       ? [
@@ -267,7 +344,9 @@ export function reviewMessage(s: ReviewedSetup, r: ReviewResult, plain = false):
           ...(r.review.better ? [`${b("Better:")} ${t(r.review.better)}`] : []),
         ]
       : []),
-    i(`The AI's view is an opinion from the candles alone${seen}: no news, no other markets. It has no track record yet — its approvals are counted from 7 December 2026. Only the confirmations are tested (${tested}).`),
+    graded(s)
+      ? i(`The AI's view is an opinion from the candles alone${seen}: no news, no other markets. It has no track record yet — its approvals are counted from 7 December 2026. Only the confirmations are tested (${tested}).`)
+      : i(`The AI's view is an opinion from the candles alone${seen}: no news, no other markets. It has no track record yet. This strategy has not been tested either: no backtest was run.`),
   ].join("\n");
 }
 
@@ -275,14 +354,14 @@ export function reviewMessage(s: ReviewedSetup, r: ReviewResult, plain = false):
 export function reviewCaption(s: ReviewedSetup, r: ReviewResult): string {
   const same = (x: string) => x;
   return [
-    `🤖 AI REVIEW: ${s.pair.replace("_", "/")} — ${sideOf(s)} side (candle closed ${utcStamp(s.closedAt)})`,
+    `🤖 AI REVIEW: ${s.pair.replace("_", "/")} — ${sideOf(s)} side${strategyTag(s)} (candle closed ${utcStamp(s.closedAt)})`,
     verdictLine(s, r, same, same),
     r.withImage ? "The chart as the AI was shown it. Its reasons follow." : "The chart at the setup's candle. The review follows.",
   ].join("\n");
 }
 
 /** Makes the chart picture within `timeoutMs`, or null; never throws. Swapped for a stand-in by the checks. */
-export type ReviewPicture = (o: { candles: ChartCandles; setup: ChartLevels }, timeoutMs: number) => Promise<Uint8Array | null>;
+export type ReviewPicture = (o: { candles: ChartCandles; setup: ChartLevels; view?: "M15" | "H1"; drawings?: { trendlines?: SceneLine[]; fib?: SceneFib; trigger?: string; triggerAt?: number; strategy?: "trendline" | "fibonacci" } }, timeoutMs: number) => Promise<Uint8Array | null>;
 
 /** The real picture (lib/chart-image). The module is loaded here, on first use: it brings the renderer and its font. */
 const chartPicture: ReviewPicture = async (o, timeoutMs) => {
@@ -291,7 +370,7 @@ const chartPicture: ReviewPicture = async (o, timeoutMs) => {
     timer = setTimeout(() => resolve(null), timeoutMs);
   });
   try {
-    const draw = import("@/lib/chart-image").then((m) => m.tryChartPng({ instrument: "XAU_USD", candles: o.candles, setup: o.setup }, timeoutMs));
+    const draw = import("@/lib/chart-image").then((m) => m.tryChartPng({ instrument: "XAU_USD", candles: o.candles, setup: o.setup, view: o.view, drawings: o.drawings }, timeoutMs));
     return await Promise.race([draw, giveUp]);
   } catch (e) {
     console.error(`[ai-review] no picture: ${(e as Error).message.slice(0, 160)}`);
@@ -328,15 +407,18 @@ export async function reviewSetup(
   if (s.levels && s.pair === "XAU_USD") {
     const ms = Math.min(PICTURE_MS, left() - TEXT_RESERVE_MS - MIN_ASK_MS);
     if (ms >= 1_000) {
-      const setup: ChartLevels = { side: sideOf(s), entry: s.levels.entry, stop: s.levels.stop, target: s.levels.target, time: s.closedAt, label: "SETUP" };
-      png = await (opts.picture ?? chartPicture)({ candles, setup }, ms).catch(() => null);
+      const setup: ChartLevels = { side: sideOf(s), entry: s.levels.entry, stop: s.levels.stop, target: s.levels.target, time: s.closedAt, label: "SETUP", ...(s.exit === "new" ? { exit: NEW_EXIT_NOTE_WORDS } : {}) };
+      // a trendline or Fibonacci setup is shown on the 1-hour chart, with its line or leg drawn from the rules' own numbers
+      const d = s.drawing;
+      const extra = d ? { view: "H1" as const, drawings: { trendlines: d.trendlines, fib: d.fib, trigger: d.trigger, triggerAt: d.triggerAt, strategy: d.strategy, h4Dir: d.h4Dir } } : {};
+      png = await (opts.picture ?? chartPicture)({ candles, setup, ...extra }, ms).catch(() => null);
       if (png && png.byteLength === 0) png = null;
     }
   }
   const askMs = Math.min(TIMEOUT_MS, left() - TEXT_RESERVE_MS);
   const r: ReviewResult =
     askMs >= MIN_ASK_MS
-      ? await askReview(noteText, candles, process.env, { png, timeoutMs: askMs })
+      ? await askReview(noteText, candles, process.env, { png, timeoutMs: askMs, strategy: s.strategy, drawing: s.drawing })
       : { verdict: "error", review: null, error: "too little time was left in this run to ask", withImage: false };
   try {
     await supabase.from("signals").update({ vision_verdict: r.verdict, vision_note: reviewNote(r).slice(0, 1200) }).eq("id", id);
@@ -358,6 +440,6 @@ export async function reviewSetup(
     }
     await sendFormatted(reviewMessage(s, r), reviewMessage(s, r, true)).catch((e: Error) => console.error(`[ai-review] the review was not sent — ${e.message.slice(0, 160)}`));
   }
-  const grade = setupGrade(s.confirmed, r.verdict) ?? "B";
-  return `AI review: ${r.verdict === "supports" ? "approves" : r.verdict === "rejects" ? "does not approve" : `could not be asked (${r.error})`} — grade ${grade}${r.costUsd != null ? `, cost $${r.costUsd.toFixed(4)}` : ""}; ${r.withImage ? "read with the chart picture" : "read without a picture"}, ${photo}`;
+  const grade = graded(s) ? `grade ${setupGrade(s.confirmed, r.verdict) ?? "B"}` : `${STRATEGY_NAMES[s.strategy!]}, not tested, no grade`;
+  return `AI review: ${r.verdict === "supports" ? "approves" : r.verdict === "rejects" ? "does not approve" : `could not be asked (${r.error})`} — ${grade}${r.costUsd != null ? `, cost $${r.costUsd.toFixed(4)}` : ""}; ${r.withImage ? "read with the chart picture" : "read without a picture"}, ${photo}`;
 }

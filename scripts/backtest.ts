@@ -10,9 +10,15 @@ import { WebSocket } from "ws";
  * The window is always the same: FIVE YEARS, with the LAST THREE printed next
  * to it, and a second pass that doubles the costs (see SOUL.md).
  *
- * Each trade is followed MINUTE BY MINUTE, with the stop moved a few minutes
- * after price touches the profit-lock trigger (TREND_LOCK_DELAY_SECONDS) — the
- * way the one-minute check and a hand on the order do it.
+ * THE EXIT is the one each setup had live (lib/analysis/lock.ts): a setup
+ * entered from NO_LOCK_LIVE_FROM on has no profit lock (the stop stays where
+ * it is); one entered before had the profit lock. Both are closed at market
+ * after five hours if neither level is hit.
+ *
+ * Each trade is followed MINUTE BY MINUTE, an old-rule trade with its stop
+ * moved a few minutes after price touches the profit-lock trigger
+ * (TREND_LOCK_DELAY_SECONDS) — the way the one-minute check and a hand on the
+ * order do it.
  *
  * THE TARGET of each trade is the ratio picked for its quarter
  * (lib/analysis/target.ts) — in the trades, in the meter's shadow trades and
@@ -24,7 +30,11 @@ import { WebSocket } from "ws";
  * For the quarterly pick of the target (scripts/target-pick/README.md) — never with --save:
  *   --target=<R>          one fixed ratio for every trade instead of the picks, e.g. --target=2.5: the whole system
  *                         at that ratio, the meter's shadow trades and the choice of the stop rule included
- *   --dump=<file>         write the trades, and every setup as a candidate (whether or not a trade was open), as JSON
+ *   --exit=new|old        one exit for the whole history instead of the switch at NO_LOCK_LIVE_FROM: new = the owner's
+ *                         rules of 9 December 2026 (no profit lock, closed after five hours, 1:3 unless --target says
+ *                         otherwise), old = the profit lock, the five hours and the quarterly picks before that day
+ *   --dump=<file>         write the trades, and every setup as a candidate (whether or not a trade was open), as JSON,
+ *                         each with its exit rule ("exit"), its lock (null = none) and its hold time in seconds ("hold")
  *   --mem-from=<ISO date> with --dump: also the candidates entered from that day up to the window — the picker's memory
  * The first run of a day downloads the candles; later runs read the cache.
  */
@@ -52,14 +62,14 @@ import {
   TREND_MOMENTUM_ATR,
   TREND_SWING,
 } from "@/lib/analysis/trend";
-import { TARGET_MEMORY_YEARS, TARGET_OPTIONS, TARGET_PICKS, targetLabel, targetNow } from "@/lib/analysis/target";
+import { pickStart, TARGET_MEMORY_YEARS, TARGET_OPTIONS, TARGET_PICKS, targetLabel, targetNow, targetRAt } from "@/lib/analysis/target";
 import { EXECUTION_TIMEFRAME } from "@/lib/analysis/execution";
 import { ENGINE_VERSION } from "@/lib/engine/version";
 import { createAdminClient } from "@/lib/supabase/admin";
 import type { Candle } from "@/lib/types";
 import { BACKTEST_YEARS, loadFiveMinute, loadMinuteCandles, loadPairData, RECENT_YEARS, WARMUP_DAYS, windowEnd } from "./research-data";
 import { tradeCost } from "@/lib/analysis/instruments";
-import { FAST_LOCK, type ProfitLock } from "@/lib/analysis/lock";
+import { FAST_LOCK, NO_LOCK_FROM, NO_LOCK_LIVE_FROM, type ExitRule, type ProfitLock } from "@/lib/analysis/lock";
 import { chartFromFive, meterOf, shadowLedger } from "@/lib/analysis/meter";
 
 const SAVE = process.argv.slice(2).some((a) => a.startsWith("--save"));
@@ -86,8 +96,22 @@ const flag = (name: string): string | null => {
 /** --target=<R>: this ratio for every trade of the run — the trades, the meter's shadow trades and the choice of the stop rule. Null = the picks, as live. */
 const TARGET_FIXED = flag("target") == null ? null : Number(flag("target"));
 if (TARGET_FIXED != null && !(TARGET_FIXED > 0 && Number.isFinite(TARGET_FIXED))) throw new Error("--target needs a ratio above 0, e.g. --target=2.5");
-/** the override every run of the rules below is given: undefined leaves each trade the target of its quarter */
-const targetOf = TARGET_FIXED == null ? undefined : () => TARGET_FIXED;
+/** --exit=new|old: one exit for every trade of the run. Null = as live: the old exit before NO_LOCK_LIVE_FROM, the new one from it */
+const EXIT_FIXED = flag("exit") as ExitRule | null;
+if (EXIT_FIXED != null && EXIT_FIXED !== "new" && EXIT_FIXED !== "old") throw new Error("--exit needs new or old, e.g. --exit=new");
+/** the quarterly picks alone, without the owner's own 1:3 of NO_LOCK_LIVE_FROM: the targets of --exit=old */
+const QUARTERLY_PICKS = TARGET_PICKS.filter((p) => !p.owner);
+/**
+ * the override every run of the rules below is given: undefined leaves each trade the target of its quarter (as live).
+ * --target wins; else --exit=new is the owner's 1:3 throughout and --exit=old the quarterly picks without it.
+ */
+const targetOf = TARGET_FIXED != null ? () => TARGET_FIXED : EXIT_FIXED === "new" ? () => 3 : EXIT_FIXED === "old" ? (t: number) => targetRAt(t, QUARTERLY_PICKS) : undefined;
+/** the one ratio of the run, when it has one: --target, or the 1:3 of --exit=new */
+const TARGET_RUN = TARGET_FIXED ?? (EXIT_FIXED === "new" ? 3 : null);
+/** the override every run of the system below is given: undefined leaves each setup its own exit, as live */
+const exitOf = EXIT_FIXED == null ? undefined : () => EXIT_FIXED;
+/** the runs that measure the profit lock itself — the meter's shadow trades and the quarterly choice of the stop rule — are always of the old exit, as they were live */
+const OLD_EXIT = () => "old" as const;
 /** --dump=<file>: where the trades and the candidates are written */
 const DUMP = flag("dump");
 if (DUMP === "") throw new Error("--dump needs a file, e.g. --dump=.cache/target-pick/engine_R3.json");
@@ -97,7 +121,7 @@ if (MEM_FROM_FLAG != null && !Number.isFinite(MEM_FROM_FLAG)) throw new Error("-
 if (MEM_FROM_FLAG != null && !DUMP) throw new Error("--mem-from only adds to the dump: give --dump=<file> too");
 if (MEM_FROM_FLAG != null && FIXED) throw new Error("--mem-from cannot be combined with --fixed: that run loads no candles before the window");
 // refused before anything is loaded: only the live backtest, with the picked targets, may be stored
-if (SAVE && (COARSE || FIXED || TARGET_FIXED != null)) throw new Error("--save stores the run the site shows — the live backtest: it cannot be combined with --15min, --fixed or --target");
+if (SAVE && (COARSE || FIXED || TARGET_FIXED != null || EXIT_FIXED != null)) throw new Error("--save stores the run the site shows — the live backtest: it cannot be combined with --15min, --fixed, --target or --exit");
 
 const END = windowEnd() / 1000;
 const YEAR_S = 365 * 86400;
@@ -120,6 +144,9 @@ function weeklyT(trades: T[], from: number, to: number): number {
   return v > 0 ? mean / Math.sqrt(v / n) : 0;
 }
 
+/** a trade's result in pips after costs (gold: 1 pip = $0.10) */
+const pipsOf = (t: T) => (t.rAchieved * t.risk) / 0.1;
+
 function line(name: string, trades: T[], from = START, to = END): string {
   const m = computeMetrics(trades);
   if (m.trades === 0) return `${name.padEnd(26)}    0 trades`;
@@ -130,7 +157,8 @@ function line(name: string, trades: T[], from = START, to = END): string {
     run = t.rAchieved <= 0 ? run + 1 : 0;
     worst = Math.max(worst, run);
   }
-  return `${name.padEnd(26)} ${String(m.trades).padStart(4)} trades ${(m.trades / weeks).toFixed(2).padStart(5)}/week  win ${(m.winRate * 100).toFixed(0).padStart(2)}%  avgR ${m.avgR.toFixed(3).padStart(6)}  total ${m.totalR.toFixed(1).padStart(6)}R  maxDD ${m.maxDrawdownR.toFixed(1).padStart(5)}R  losing run ${String(worst).padStart(2)}  weekly t ${weeklyT(trades, from, to).toFixed(1)}`;
+  const pips = trades.reduce((sum, t) => sum + pipsOf(t), 0);
+  return `${name.padEnd(26)} ${String(m.trades).padStart(4)} trades ${(m.trades / weeks).toFixed(2).padStart(5)}/week  win ${(m.winRate * 100).toFixed(0).padStart(2)}%  avgR ${m.avgR.toFixed(3).padStart(6)}  total ${m.totalR.toFixed(1).padStart(6)}R ${pips >= 0 ? "+" : ""}${pips.toFixed(0).padStart(6)} pips  maxDD ${m.maxDrawdownR.toFixed(1).padStart(5)}R  losing run ${String(worst).padStart(2)}  weekly t ${weeklyT(trades, from, to).toFixed(1)}`;
 }
 
 /** The whole five years, with the first two and the last three next to it. */
@@ -154,6 +182,8 @@ async function save(trades: T[]): Promise<void> {
   scopes["pair:buys"] = scoped(trades.filter((t) => t.direction === "long"));
   scopes["pair:sells"] = scoped(trades.filter((t) => t.direction === "short"));
 
+  // the ratios the run's trades without a profit lock actually had, in the order they came (the owner's 1:3 from the switch, then each quarter's pick)
+  const newRatios = [...new Set([...trades].sort((a, b) => a.entryTime - b.entryTime).filter((t) => t.exit === "new").map((t) => t.targetR))];
   const { data: run, error } = await supabase
     .from("backtest_runs")
     .insert({
@@ -161,7 +191,7 @@ async function save(trades: T[]): Promise<void> {
       range_end: new Date(END * 1000).toISOString(),
       pairs: [PAIR],
       timeframes: [EXECUTION_TIMEFRAME],
-      notes: `${BACKTEST_YEARS} years · market-structure scalp, the target picked every three months from the ${TARGET_MEMORY_YEARS} years before (now ${targetLabel(targetNow(END).r)}), the stop moved within ${TREND_LOCK_DELAY_SECONDS / 60} minutes of +${TREND_LOCK_AT_R}R, or of +${TREND_LATE_LOCK_AT_R}R while the rules had been making money · every choice made from the ${MEMORY_YEARS} years before it only (live backtest) · one trade at a time · XAU/USD`,
+      notes: `${BACKTEST_YEARS} years · market-structure scalp, closed within five hours; from ${NO_LOCK_LIVE_FROM} no profit lock (the stop stays where it is)${newRatios.length ? ` and the target ${newRatios.map(targetLabel).join(", then ")}` : " (no such trade in the run yet)"}, before it the target picked every three months from the ${TARGET_MEMORY_YEARS} years before and the stop moved within ${TREND_LOCK_DELAY_SECONDS / 60} minutes of +${TREND_LOCK_AT_R}R, or of +${TREND_LATE_LOCK_AT_R}R while the rules had been making money · every choice made from the ${MEMORY_YEARS} years before it only (live backtest) · one trade at a time · XAU/USD`,
       config: {
         engine: ENGINE_VERSION,
         years: BACKTEST_YEARS,
@@ -184,6 +214,8 @@ async function save(trades: T[]): Promise<void> {
           meterLengths: METER_LENGTHS,
           memoryYears: MEMORY_YEARS,
           lockDelaySeconds: TREND_LOCK_DELAY_SECONDS,
+          // the new exit (no profit lock; maxHoldBars below as before) for every setup entered from this moment; the lock above before it
+          noLockFrom: NO_LOCK_LIVE_FROM,
           confirmationsMin: TREND_CONFIRMATIONS_MIN,
           adxMax: TREND_ADX_MAX,
           maxHoldBars: TREND_MAX_HOLD_BARS,
@@ -219,6 +251,7 @@ async function main() {
   const minutes = COARSE ? null : await loadMinuteCandles(PAIR, TREND_METER_OFFSETS.flatMap((off) => trendSetupWindows({ ...candles, m15: charts[off], from: shadowFrom })));
   const minuteOf = minutes ? (t: number) => minutes.get(t) : undefined;
   const ledger = shadowLedger({ pair: PAIR, m5, h1: candles.h1, daily: candles.daily, from: shadowFrom, charts, minutes: minuteOf, target: targetOf });
+  // (the meter's shadow trades are of the old exit: lib/analysis/meter.ts)
   const meter = meterOf(ledger);
 
   // the choice, quarter by quarter, from the past only
@@ -232,7 +265,7 @@ async function main() {
   if (!FIXED) {
     const cost = tradeCost(PAIR);
     // every option on every chart, from the start of the memory
-    const past = options.map((o) => TREND_METER_OFFSETS.flatMap((off) => runTrendBacktest({ pair: PAIR, m15: charts[off], h1: candles.h1, daily: candles.daily, from: MEMORY_START, minutes: minuteOf, lock: o.lock, target: targetOf })));
+    const past = options.map((o) => TREND_METER_OFFSETS.flatMap((off) => runTrendBacktest({ pair: PAIR, m15: charts[off], h1: candles.h1, daily: candles.daily, from: MEMORY_START, minutes: minuteOf, lock: o.lock, target: targetOf, exit: OLD_EXIT })));
     for (let k = KMIN; START + k * STEP < END; k++) {
       const cut = START + k * STEP;
       let best = 0;
@@ -257,20 +290,24 @@ async function main() {
   };
   const chosen = (t: number): ProfitLock => options[pickAt(t)].lock?.(t) ?? FAST_LOCK;
   const lock = FIXED ? meter.lock : chosen;
-  const run = (costMultiplier: number) => runTrendBacktest({ ...candles, costMultiplier, minutes: minuteOf, lock, target: targetOf });
+  const run = (costMultiplier: number) => runTrendBacktest({ ...candles, costMultiplier, minutes: minuteOf, lock, target: targetOf, exit: exitOf });
   const base = run(1);
   const stressed = run(2);
   if (DUMP) {
     // what the picker reads (scripts/target-pick): the trades, and every setup as a candidate with the engine's own exit —
     // the window's, and with --mem-from the ones entered before it. Mid prices and the flat cost; the picker re-costs each at bid/ask.
-    const slim = (t: T) => ({ te: t.entryTime, tx: t.exitTime, xc: t.exitCandle, d: t.direction === "long" ? 1 : -1, entry: t.entry, stop: t.stopLoss, target: t.takeProfit, risk: t.risk, R: t.rAchieved, how: t.outcome, lockAt: t.lockAt, lockTo: t.lockTo, bars: t.bars, trig: t.trigger, ratio: t.targetR });
-    const candW = runTrendBacktest({ ...candles, minutes: minuteOf, lock, target: targetOf, noBlock: true });
-    const candM = MEM_FROM < START ? runTrendBacktest({ ...candles, from: MEM_FROM, minutes: minuteOf, lock, target: targetOf, noBlock: true }).filter((t) => t.entryTime < START) : [];
+    // `exit`: "new" (no profit lock: lockAt and lockTo null) or "old"; `hold`: seconds from the entry to the exit (to the data end for a trade still open, `how` "open")
+    const slim = (t: T) => ({ te: t.entryTime, tx: t.exitTime, xc: t.exitCandle, d: t.direction === "long" ? 1 : -1, entry: t.entry, stop: t.stopLoss, target: t.takeProfit, risk: t.risk, R: t.rAchieved, how: t.outcome, exit: t.exit, lockAt: t.lockAt, lockTo: t.lockTo, bars: t.bars, hold: t.exitTime - t.entryTime, trig: t.trigger, ratio: t.targetR });
+    const candW = runTrendBacktest({ ...candles, minutes: minuteOf, lock, target: targetOf, exit: exitOf, noBlock: true });
+    const candM = MEM_FROM < START ? runTrendBacktest({ ...candles, from: MEM_FROM, minutes: minuteOf, lock, target: targetOf, exit: exitOf, noBlock: true }).filter((t) => t.entryTime < START) : [];
     const lockPicks = FIXED ? [] : [...[...prePicks.entries()].sort((a, b) => a[0] - b[0]), ...picks.map((p, k) => [k, p] as [number, number])].map(([k, p]) => ({ from: START + k * STEP, pick: options[p].name }));
-    // `target`: the fixed ratio of the run, or null; `schedule`: the picks the run was traded with ([quarter start in epoch seconds, ratio]), or null
-    const schedule = TARGET_FIXED == null ? TARGET_PICKS.map((p) => [Date.parse(`${p.from}T00:00:00Z`) / 1000, p.r]) : null;
+    // `target`: the one ratio of the run (--target, or the 1:3 of --exit=new), or null; `schedule`: the quarterly picks the run was traded with
+    // ([its quarter's start in epoch seconds — the key scripts/target-pick/pick.py compares by —, its ratio, the moment it counts from: its
+    // liveFrom, or the quarter's start]), or null — the owner's own entry is no pick from the past and is left out; `exit`: the one exit of the
+    // run (--exit), or "live" (the switch at `noLockFrom`)
+    const schedule = TARGET_RUN == null ? QUARTERLY_PICKS.map((p) => [Date.parse(`${p.from}T00:00:00Z`) / 1000, p.r, pickStart(p)]) : null;
     mkdirSync(dirname(DUMP), { recursive: true });
-    writeFileSync(DUMP, JSON.stringify({ start: START, end: END, memFrom: MEM_FROM, target: TARGET_FIXED, schedule, lockPicks, trades: base.map(slim), candW: candW.map(slim), candM: candM.map(slim) }));
+    writeFileSync(DUMP, JSON.stringify({ start: START, end: END, memFrom: MEM_FROM, target: TARGET_RUN, exit: EXIT_FIXED ?? "live", noLockFrom: NO_LOCK_FROM, schedule, lockPicks, trades: base.map(slim), candW: candW.map(slim), candM: candM.map(slim) }));
     console.log(`dumped ${base.length} trades, ${candW.length} window candidates, ${candM.length} memory candidates to ${DUMP}`);
   }
 
@@ -279,7 +316,12 @@ async function main() {
   else console.log(`\nLIVE BACKTEST — the stop rule chosen every three months from the ${MEMORY_YEARS} years before: ` + options.map((o, j) => `${o.name} (${picks.filter((p) => p === j).length} quarters)`).filter((x) => !x.includes("(0 quarters)")).join("; ") + `. Latest choice: ${options[picks[picks.length - 1]].name}.`);
   console.log(`The meter: ${ledger.length} shadow trades on ${TREND_METER_OFFSETS.length} charts; a trade gets the later stop (+${TREND_LATE_LOCK_AT_R}R -> +${TREND_LATE_LOCK_TO_R}R) while the last days of them made money, the fast stop (+${TREND_LOCK_AT_R}R -> +${TREND_LOCK_TO_R}R) otherwise.`);
   if (TARGET_FIXED != null) console.log(`\n--target=${TARGET_FIXED}: every trade, shadow trade and choice of the stop rule at ${targetLabel(TARGET_FIXED)}. This is a test of one ratio, not the live rules.`);
-  const targetWords = TARGET_FIXED != null ? `${targetLabel(TARGET_FIXED)} target (--target)` : `the target picked each quarter from the ${TARGET_MEMORY_YEARS} years before (${[...new Set(base.map((t) => t.targetR))].sort((a, b) => a - b).map(targetLabel).join(", ") || "no trades"}; now ${targetLabel(targetNow(END).r)})`;
+  console.log(
+    EXIT_FIXED == null
+      ? `\nTHE EXIT as live: setups entered from ${NO_LOCK_LIVE_FROM} have no profit lock (the stop stays where it is) — ${base.filter((t) => t.exit === "new").length} of the trades; the ${base.filter((t) => t.exit === "old").length} before have the profit lock. All are closed after five hours if neither level is hit.`
+      : `\n--exit=${EXIT_FIXED}: ${EXIT_FIXED === "new" ? "every trade has no profit lock (the stop stays where it is), 1:3 unless --target says otherwise" : "every trade has the profit lock and the quarterly picks of before 9 December 2026"}, closed after five hours if neither level is hit. This is a test of one exit, not the live rules.`
+  );
+  const targetWords = TARGET_RUN != null ? `${targetLabel(TARGET_RUN)} target (${TARGET_FIXED != null ? "--target" : "--exit=new"})` : `the target picked each quarter from the ${TARGET_MEMORY_YEARS} years before (${[...new Set(base.map((t) => t.targetR))].sort((a, b) => a - b).map(targetLabel).join(", ") || "no trades"}; now ${targetLabel(targetNow(END).r)})`;
   console.log(`Market-structure scalp on ${EXECUTION_TIMEFRAME} candles, ${targetWords}, one trade at a time, ${BACKTEST_YEARS} years to ${new Date(END * 1000).toISOString().slice(0, 10)}, R multiples after full spread + slippage`);
   console.log(line(`  ${BACKTEST_YEARS} YEARS`, base));
   console.log(line("  …costs doubled", stressed));
@@ -289,14 +331,16 @@ async function main() {
   const count = (o: T["outcome"]) => base.filter((t) => t.outcome === o).length;
   console.log(`\nexits: first stop ${count("stop")}, moved stop (profit locked) ${count("lock")}, take-profit ${count("target")}, five-hour limit ${count("time")}, still open ${count("open")}`);
   const lateN = base.filter((t) => t.lockAt === TREND_LATE_LOCK_AT_R);
-  console.log(`trades with the later stop: ${lateN.length} of ${base.length} (${line("later stop", lateN).trim()}); with the fast stop: ${line("fast stop", base.filter((t) => t.lockAt !== TREND_LATE_LOCK_AT_R)).trim()}`);
+  console.log(`trades with the later stop: ${lateN.length} of ${base.length} (${line("later stop", lateN).trim()}); with the fast stop: ${line("fast stop", base.filter((t) => t.lockAt === TREND_LOCK_AT_R)).trim()}; with no profit lock (the new exit): ${line("no lock", base.filter((t) => t.exit === "new")).trim()}`);
   const wins = base.filter((t) => t.rAchieved > 0);
   const losses = base.filter((t) => t.rAchieved <= 0);
   const mean = (g: T[]) => (g.length ? g.reduce((sum, t) => sum + t.rAchieved, 0) / g.length : 0);
   console.log(`average win ${mean(wins).toFixed(2)}R, average loss ${mean(losses).toFixed(2)}R`);
-  // in trading hours: a trade open over the weekend is not held for the hours the market is shut
+  // in trading hours: a trade open over the weekend is not held for the hours the market is shut; and in hours on the clock
   const held = base.map((t) => t.bars / 4).sort((a, b) => a - b);
-  if (held.length) console.log(`trading hours held: median ${held[Math.floor(held.length / 2)].toFixed(2)}, longest ${held[held.length - 1].toFixed(2)}`);
+  const clock = base.map((t) => (t.exitTime - t.entryTime) / 3600).sort((a, b) => a - b);
+  const pct = (xs: number[], q: number) => xs[Math.min(xs.length - 1, Math.floor(xs.length * q))];
+  if (held.length) console.log(`trading hours held: median ${pct(held, 0.5).toFixed(2)}, nine in ten under ${pct(held, 0.9).toFixed(1)}, longest ${held[held.length - 1].toFixed(2)}; hours on the clock: median ${pct(clock, 0.5).toFixed(1)}, longest ${clock[clock.length - 1].toFixed(1)}`);
 
   console.log("\nby year (oldest first)");
   for (let k = 0; k < BACKTEST_YEARS; k++) console.log(line(`  ${new Date((START + k * YEAR_S) * 1000).toISOString().slice(0, 7)} →`, base.filter(inYear(k)), START + k * YEAR_S, START + (k + 1) * YEAR_S));

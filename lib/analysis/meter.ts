@@ -4,7 +4,10 @@ import { runTrendBacktest } from "@/lib/backtest/trend";
 import { FAST_LOCK, LATE_LOCK, type ProfitLock } from "@/lib/analysis/lock";
 
 /**
- * The meter: which profit lock a new trade gets (structure-scalp-v12).
+ * The meter: which profit lock a trade of the old rule gets (structure-scalp-v12
+ * to v13). Since NO_LOCK_LIVE_FROM (lib/analysis/lock.ts) a new gold trade has
+ * no profit lock, and the meter is not read for it; it is kept for the trades
+ * entered before that moment, which the backtest gives the lock they had.
  *
  * The rules are run, with the fast stop, on three 15-minute charts of the same
  * market — the usual one and the ones that start 5 and 10 minutes after the
@@ -66,7 +69,8 @@ export function shadowLedger(opts: {
   const out: ShadowTrade[] = [];
   for (const offset of TREND_METER_OFFSETS) {
     const m15 = opts.charts?.[offset] ?? chartFromFive(opts.m5, offset);
-    for (const t of runTrendBacktest({ pair: opts.pair, m15, h1: opts.h1, daily: opts.daily, from: opts.from, minutes: opts.minutes, target: opts.target })) {
+    // the shadow trades measure the old exit (the fast stop and five hours), whenever they were entered: the meter only chooses the lock of an old-rule trade
+    for (const t of runTrendBacktest({ pair: opts.pair, m15, h1: opts.h1, daily: opts.daily, from: opts.from, minutes: opts.minutes, target: opts.target, exit: () => "old" })) {
       if (t.outcome !== "open") out.push({ chart: offset, exitTime: t.exitTime, r: t.rAchieved });
     }
   }

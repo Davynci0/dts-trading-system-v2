@@ -1,9 +1,10 @@
 import type { Candle, Pair, SignalDirection, StrategyId } from "@/lib/types";
-import { STRATEGY_IDS, strategyOf, TREND_KEY_PREFIX, TREND_STRATEGY } from "@/lib/types";
+import { keyCloseOf, STRATEGY_IDS, STRATEGY_KEY_PREFIX, strategyOf, TREND_STRATEGY } from "@/lib/types";
 import { fetchCandles } from "@/lib/oanda";
 import { readMeter } from "@/lib/engine/meter";
-import { pushAll, setupNotice } from "@/lib/push";
+import { pushAll, setupNotice, type AlarmPayload } from "@/lib/push";
 import { LATE_LOCK, LIVE_LOCK, lockSentence } from "@/lib/engine/outcomes";
+import { holdSentence } from "@/lib/analysis/lock";
 import type { MeterReading } from "@/lib/analysis/meter";
 import { describeSetup } from "@/lib/analysis/describe";
 import { closedCandles, EXECUTION_BAR_SECONDS, EXECUTION_TIMEFRAME, SCAN_HISTORY } from "@/lib/analysis/execution";
@@ -24,10 +25,14 @@ import {
   type TrendState,
 } from "@/lib/analysis/trend";
 import { scoreOpenSignals } from "@/lib/engine/outcomes";
-import { refusedSend, sendSetupAlert, setupMessage, type SetupNote } from "@/lib/telegram";
+import { refusedSend, sendSetupAlert, setupMessage, type SetupNote, type StrategyNote } from "@/lib/telegram";
 import { chartPath, SITE_URL } from "@/lib/site";
-import { reviewAvailable, reviewSetup } from "@/lib/ai/review";
+import { reviewAvailable, reviewSetup, type ReviewedSetup } from "@/lib/ai/review";
+import { buildTrendlineSeries } from "@/lib/analysis/trendline";
+import { anchorBlock, goldStrategies, sentLinesOf, strategyCandidates } from "@/lib/engine/strategies";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { rulesLiveAt } from "@/lib/ai-led/config";
+import type { SupabaseClient } from "@supabase/supabase-js";
 
 export interface ScanEvent {
   pair: string;
@@ -52,14 +57,19 @@ export interface ScanSummary {
  *  MAX_ENTRY_AGE_MIN. */
 const MAX_ENTRY_AGE_MIN = Math.max(5, Number(process.env.MAX_ENTRY_AGE_MIN ?? EXECUTION_BAR_SECONDS / 60 + 5));
 
-/** The closed candles the system reads — 15-minute for the entries and the chart, 1-hour and daily for the trend — optionally as they stood at `to`. */
-export async function fetchScanCandles(pair: string, to?: string, m15Count: number = SCAN_HISTORY.m15): Promise<{ m15: Candle[]; h1: Candle[]; daily: Candle[] }> {
-  const [m15, h1, daily] = await Promise.all([
+/**
+ * The closed candles the system reads — 15-minute for the entries and the
+ * chart, 1-hour and daily for the trend, 4-hour for the structure the
+ * trendline and Fibonacci strategies trade with — optionally as they stood at `to`.
+ */
+export async function fetchScanCandles(pair: string, to?: string, m15Count: number = SCAN_HISTORY.m15): Promise<{ m15: Candle[]; h1: Candle[]; daily: Candle[]; h4: Candle[] }> {
+  const [m15, h1, daily, h4] = await Promise.all([
     fetchCandles({ instrument: pair, granularity: "M15", count: m15Count, to }),
     fetchCandles({ instrument: pair, granularity: "H1", count: SCAN_HISTORY.h1, to }),
     fetchCandles({ instrument: pair, granularity: "D", count: SCAN_HISTORY.daily, to }),
+    fetchCandles({ instrument: pair, granularity: "H4", count: SCAN_HISTORY.h4, to }),
   ]);
-  return { m15, h1, daily };
+  return { m15, h1, daily, h4 };
 }
 
 /** How often, and how long apart, a scan asks again when the candle that has just closed is not there yet. */
@@ -101,14 +111,12 @@ export interface EarlierSignal {
   stop_loss: number;
 }
 
-/** The close of a signal's candle (epoch seconds), read from its key "trend:<candle open>", or null for a row of another system. */
+/** The close of a signal's candle (epoch seconds), read from its key — "trend:<candle open>", "tltouch:<candle open>:…" or "fibret:<candle open>:…" — or null for a row of another system. */
 function keyTime(variant: string | null): number | null {
-  if (!variant?.startsWith(TREND_KEY_PREFIX)) return null;
-  const open = Number(variant.slice(TREND_KEY_PREFIX.length));
-  return Number.isFinite(open) ? open + EXECUTION_BAR_SECONDS : null;
+  return keyCloseOf(variant);
 }
 
-/** The most recent trade of this system among `earlier`, as the re-entry rule needs it. */
+/** The most recent trade among `earlier` (one strategy's own rows), as the re-entry rule needs it. */
 export function lastEntryOf(earlier: EarlierSignal[]): LastEntry | null {
   let last: LastEntry | null = null;
   for (const r of earlier) {
@@ -135,11 +143,18 @@ const ALREADY_SENT = "this signal has already been sent";
 export const noteClaimKey = (signalKey: string) => `note:${signalKey}`;
 /** Postgres' code for a row whose unique key is taken */
 const UNIQUE_VIOLATION = "23505";
+/**
+ * A line / leg claim (trendline, Fibonacci) still "sending" this many minutes after it was written belongs to a scan
+ * that stopped between the claim and the record (a scan lasts at most a minute): with no own row of that line or leg
+ * (checked before the claim), the line was never sent, so the claim is taken over — a blocked setup does not spend it.
+ */
+const LINE_CLAIM_STALE_MIN = 5;
 
 /**
  * Why a new trade may not be sent, or null when it may:
  *  - this signal candle has already been traded;
- *  - a trade is already open — the system holds one at a time;
+ *  - a trade is already open — each strategy holds one at a time (the caller
+ *    passes one strategy's own rows only);
  *  - it would duplicate the last trade: the same side, within an hour of its
  *    entry and within 1R of its price (reentryBlock).
  *
@@ -166,8 +181,19 @@ export function sendBlock(earlier: EarlierSignal[], trade: { key: string; direct
   return reentryBlock(lastEntryOf(earlier), trade);
 }
 
+/**
+ * The send rules of one strategy, on the rows of all three: only its OWN rows
+ * (its name and its key prefix — the old copy's rows with no variant never)
+ * count, so a strategy's open setup blocks only that strategy; the trendline
+ * and Fibonacci strategies (`anchored`) also take one attempt per line / leg.
+ */
+export function strategyBlock(rows: StoredSignal[], strategy: StrategyId, trade: { key: string; direction: SignalDirection; time: number; entry: number }, late = false, anchored = false): string | null {
+  const own = rows.filter((r) => strategyOf(r) === strategy);
+  return sendBlock(own, trade, late) ?? (anchored ? anchorBlock(own, trade.key) : null);
+}
+
 /** A signal a scan has found, before the send rules are applied. */
-interface Candidate {
+export interface Candidate {
   strategy: StrategyId;
   /** the signal as the send rules see it: `time` is when its candle closed (epoch seconds) */
   signal: { key: string; direction: SignalDirection; time: number; entry: number };
@@ -176,17 +202,45 @@ interface Candidate {
   /** which entry the candle was, and how many of the six confirmations it has */
   trigger: string;
   confirmed: number;
-  /** the note, as it is sent and as the AI reads it */
-  note: SetupNote;
+  /** the note, as it is sent and as the AI reads it (the trend scalp's, or a trendline / Fibonacci note) */
+  note: SetupNote | StrategyNote;
   /** the columns of the stored trade */
   row: { entry: number; stop_loss: number; take_profit: number } & Record<string, unknown>;
+  /** its exit rule: "new" = no profit lock, closed at market after five hours (since NO_LOCK_LIVE_FROM) */
+  exit: TrendSetup["exit"];
   /** the trade in a line, for the scan log */
   describe: string;
   /** sends the note; resolves with the attempt it went out on */
   announce: () => Promise<number>;
+  /** trendline / Fibonacci: the second send claim, one per line / leg (lib/engine/strategies.ts anchorClaimKey) */
+  anchorClaim?: string | null;
+  /** trendline / Fibonacci: the drawing stored with the row in market_state (kind "trendline" / "fib", timeframe H1, key = the variant) */
+  snapshot?: { kind: "trendline" | "fib"; payload: Record<string, unknown> };
+  /** trendline / Fibonacci: the phone notice (the trend scalp's is setupNotice) */
+  notice?: (id: string) => AlarmPayload;
+  /** trendline / Fibonacci: what the AI review is given, without the levels (the trend scalp's is built in the send loop) */
+  review?: { setup: Omit<ReviewedSetup, "levels">; text: string };
 }
 
 /** What became of a setup's note: it went out; Telegram certainly refused it; or it may have arrived (a timeout, a gateway error) and is not repeated. */
+/**
+ * Takes over a line / leg claim left "sending" for over LINE_CLAIM_STALE_MIN minutes (the scan that wrote it stopped
+ * before recording the setup; the caller has checked that no own row carries the line or leg). Guarded on the old
+ * claim's time, so of two scans taking it over at once only one gets it. False when it is fresh, recorded or unreadable.
+ */
+export async function takeStaleClaim(db: SupabaseClient, claim: Record<string, string>, payload: Record<string, unknown>): Promise<boolean> {
+  try {
+    const { data: held } = await db.from("market_state").select("payload").match(claim).maybeSingle();
+    const p = (held?.payload ?? null) as { status?: string; at?: string } | null;
+    const ageMin = p?.at ? (Date.now() - Date.parse(p.at)) / 60_000 : NaN;
+    if (p?.status !== "sending" || !(ageMin > LINE_CLAIM_STALE_MIN)) return false;
+    const { data: taken, error } = await db.from("market_state").update({ payload, updated_at: new Date().toISOString() }).match(claim).eq("payload->>at", p.at!).select("dedupe_key");
+    return !error && (taken?.length ?? 0) > 0;
+  } catch {
+    return false;
+  }
+}
+
 export type NoteOutcome = { status: "sent"; attempts: number } | { status: "refused" | "unknown"; error: string };
 
 /**
@@ -212,28 +266,38 @@ export async function deliverNote(label: string, send: () => Promise<number>): P
  * The columns stored for a setup. `setup` is the setup as the silent record
  * follows it (re-worked from the latest close when it was found late), `state`
  * the read of its candle, `candle` that candle, and `meter` the reading that
- * decides which profit lock the record is followed with (null = it could not
- * be read: the fast stop). The target is the setup's own: the ratio picked for
- * the quarter it is entered in (lib/analysis/target.ts). Pure, and unchanged by
- * the move to setup notes — a check in scripts/verify-trend.ts holds it to what
- * was stored before, the target apart.
+ * decides which profit lock an old-rule record is followed with (null = it
+ * could not be read: the fast stop). The target is the setup's own: the ratio
+ * picked for the quarter it is entered in (lib/analysis/target.ts).
+ *
+ * `tp_basis` is the record of the exit the setup was sent with, read back by
+ * lockOf and holdBarsOf: since NO_LOCK_LIVE_FROM (setup.exit "new") "3 × the
+ * risk; no profit lock: the stop stays where it is; closed at market after 5
+ * hours if neither is hit" — no meter. Before it, the stop rule the meter
+ * chose and the five hours, as stored until then. Pure — a check in
+ * scripts/verify-trend.ts holds the old rows to what was stored before.
  */
 export function setupRow(setup: TrendSetup, state: Pick<TrendState, "checks">, candle: { high: number; low: number }, meter: MeterReading | null): { entry: number; stop_loss: number; take_profit: number; r_multiple: number; sl_basis: string; tp_basis: string; confidence: number; confirmations: Record<string, boolean> } {
-  const lock = meter?.late ? LATE_LOCK : LIVE_LOCK;
-  const dirSign = setup.direction === "long" ? 1 : -1;
-  const tradeRisk = Math.abs(setup.entry - setup.stopLoss);
-  const lockTrigger = setup.entry + dirSign * lock.at * tradeRisk;
-  const meterNote = meter
-    ? `${meter.late ? "Later stop" : "Fast stop"}: over the last ${meter.days} days the rules made ${meter.sum >= 0 ? "+" : ""}${meter.sum.toFixed(1)}R on ${meter.trades} closed trades (three 15-minute charts)${meter.late ? " — wins are let run" : " — wins are banked early"}.`
-    : "Fast stop: the meter could not be read.";
   const holdHours = (TREND_MAX_HOLD_BARS * EXECUTION_BAR_SECONDS) / 3600;
+  let tpBasis: string;
+  if (setup.exit === "new") tpBasis = `${setup.targetR} × the risk; ${lockSentence(null)}; ${holdSentence(holdHours)}`;
+  else {
+    const lock = meter?.late ? LATE_LOCK : LIVE_LOCK;
+    const dirSign = setup.direction === "long" ? 1 : -1;
+    const tradeRisk = Math.abs(setup.entry - setup.stopLoss);
+    const lockTrigger = setup.entry + dirSign * lock.at * tradeRisk;
+    const meterNote = meter
+      ? `${meter.late ? "Later stop" : "Fast stop"}: over the last ${meter.days} days the rules made ${meter.sum >= 0 ? "+" : ""}${meter.sum.toFixed(1)}R on ${meter.trades} closed trades (three 15-minute charts)${meter.late ? " — wins are let run" : " — wins are banked early"}.`
+      : "Fast stop: the meter could not be read.";
+    tpBasis = `${setup.targetR} × the risk; ${lockSentence(lock)} (${lockTrigger.toFixed(2)}) — ${meterNote.replace(/\.$/, "")}; ${holdSentence(holdHours)}`;
+  }
   return {
     entry: setup.entry,
     stop_loss: setup.stopLoss,
     take_profit: setup.takeProfit,
     r_multiple: setup.targetR,
     sl_basis: describeSetup(setup, candle).stopWhy,
-    tp_basis: `${setup.targetR} × the risk; ${lockSentence(lock)} (${lockTrigger.toFixed(2)}) — ${meterNote.replace(/\.$/, "")}; closed at market after ${holdHours} hours if neither is hit`,
+    tp_basis: tpBasis,
     confidence: state.checks.filter((x) => x.met).length,
     confirmations: { ...Object.fromEntries(state.checks.map((x) => [x.label, x.met])), [`Entry: ${setup.trigger}`]: true },
   };
@@ -270,6 +334,8 @@ export function setupNoteOf(pair: string, signal: TrendSetup, setup: TrendSetup,
     adx: state.adx,
     candleAtr: state.candleAtr,
     holdHours: (TREND_MAX_HOLD_BARS * EXECUTION_BAR_SECONDS) / 3600,
+    // the silent record of a setup with the new exit has no profit lock: the note says so
+    noLock: setup.exit === "new",
     late: lateMinutes == null ? undefined : { minutes: lateMinutes, price: setup.entry },
     chartUrl: `${SITE_URL}${chartPath(signal.time)}`,
     ai,
@@ -338,7 +404,7 @@ export async function runScan(opts: {
     let data: Awaited<ReturnType<typeof fetchScanCandles>>;
     try {
       const fresh = await fetchFreshCandles(pair, now, to);
-      data = { m15: closedBy(fresh.data.m15, EXECUTION_BAR_SECONDS), h1: closedBy(fresh.data.h1, 3600), daily: closedBy(fresh.data.daily, 86_400) };
+      data = { m15: closedBy(fresh.data.m15, EXECUTION_BAR_SECONDS), h1: closedBy(fresh.data.h1, 3600), daily: closedBy(fresh.data.daily, 86_400), h4: closedBy(fresh.data.h4, 4 * 3600) };
       const last = data.m15[data.m15.length - 1];
       if (last) lastCandle[pair] = `${new Date((last.time + EXECUTION_BAR_SECONDS) * 1000).toISOString()}${fresh.retries ? ` (asked ${fresh.retries + 1} times)` : ""}`;
     } catch (e) {
@@ -346,19 +412,27 @@ export async function runScan(opts: {
       continue;
     }
 
-    /** The earlier signals of the system on this pair — the last 300 and every open one. Read once a scan, and kept current as trades are recorded. */
+    /**
+     * The earlier signals of the system on this pair — of each strategy, read by its name AND its prefix, the last 300 and
+     * every open one (so the old copy's rows, which share the names with no variant, neither fill the window nor block).
+     * Read once a scan, and kept current as trades are recorded. Each strategy's send rules see its own rows only.
+     */
     let known: StoredSignal[] | null = null;
     const earlierSignals = async (): Promise<StoredSignal[] | string> => {
       if (known) return known;
       // without the database there is no way to know what is already open or already sent
       if (!supabase) return "the database is unavailable";
       const cols = "strategy, variant, direction, status, outcome, outcome_at, entry, stop_loss";
-      const rows = () => supabase.from("signals").select(cols).eq("pair", pair).in("strategy", [...STRATEGY_IDS]);
-      const [recent, open] = await Promise.all([rows().order("created_at", { ascending: false }).limit(300), rows().eq("status", "active").is("outcome", null).limit(50)]);
-      const failed = recent.error ?? open.error;
+      const reads = await Promise.all(
+        STRATEGY_IDS.map((id) => {
+          const rows = () => supabase.from("signals").select(cols).eq("pair", pair).eq("strategy", id).like("variant", `${STRATEGY_KEY_PREFIX[id]}%`);
+          return Promise.all([rows().order("created_at", { ascending: false }).limit(300), rows().eq("status", "active").is("outcome", null).limit(50)]);
+        })
+      );
+      const failed = reads.flat().find((r) => r.error)?.error;
       if (failed) return `earlier signals could not be read: ${failed.message}`;
       const seen = new Set<string>();
-      known = ([...(recent.data ?? []), ...(open.data ?? [])] as StoredSignal[]).filter((r) => {
+      known = reads.flatMap(([recent, open]) => [...(recent.data ?? []), ...(open.data ?? [])] as StoredSignal[]).filter((r) => {
         const id = `${r.strategy}|${r.variant}`;
         // only this system's rows — removed systems stored their trades under the same names
         if (strategyOf(r) === null || seen.has(id)) return false;
@@ -373,11 +447,14 @@ export async function runScan(opts: {
       if (ageMin > MAX_ENTRY_AGE_MIN) return `signal candle closed ${Math.round(ageMin)} min ago — too late to enter (limit ${MAX_ENTRY_AGE_MIN} min)`;
       const rows = await earlierSignals();
       if (typeof rows === "string") return `a setup was found but ${rows} — nothing sent`;
-      return sendBlock(rows, c.signal, c.late);
+      // each strategy on its own rows: its one open setup, its re-entry rule, and (trendline, Fibonacci) one attempt per line / leg
+      return strategyBlock(rows, c.strategy, c.signal, c.late, c.anchorClaim != null);
     };
     const candidates: Candidate[] = [];
     /** the meter, read once a scan and only when there is a setup (undefined = not read yet, null = could not be read) */
     let meter: MeterReading | null | undefined;
+    /** the gold strategies switched on (GOLD_STRATEGIES, default all three) — none for a close at or after AI_LED_FROM: from then the AI decides every trade (lib/ai-led) */
+    const enabled = rulesLiveAt("XAU_USD", Math.floor(now / 1000 / 900) * 900) ? goldStrategies() : new Set<StrategyId>();
     try {
       if (data.m15.length <= TREND_MIN_CANDLES || data.h1.length <= TREND_MIN_H1_CANDLES) {
         push("error", "not enough candles returned");
@@ -386,7 +463,7 @@ export async function runScan(opts: {
       const series = buildTrendSeries(data);
       const newest = series.n - 1;
       // the candle before the newest first: a signal its own scan did not send is recovered while it is young enough
-      for (const i of [newest - 1, newest]) {
+      for (const i of enabled.has("trend") ? [newest - 1, newest] : []) {
       if (i < 0) continue;
       const late = i < newest;
       if (late && series.candles[newest].time - series.candles[i].time !== EXECUTION_BAR_SECONDS) continue;
@@ -398,8 +475,9 @@ export async function runScan(opts: {
       if (!setup) continue;
       const up = setup.direction === "long";
       const c = series.candles[i];
-      // which profit lock this trade gets: the later stop while the rules have been paid over the last days, the fast stop otherwise
-      if (meter === undefined) {
+      // which profit lock an old-rule trade gets: the later stop while the rules have been paid over the last days, the
+      // fast stop otherwise. A setup with the new exit (since NO_LOCK_LIVE_FROM) has no lock: the meter is not read for it.
+      if (setup.exit === "old" && meter === undefined) {
         try {
           meter = await readMeter(pair, data.daily, now);
         } catch (e) {
@@ -417,11 +495,42 @@ export async function runScan(opts: {
         trigger: setup.trigger,
         confirmed: state.confirmed,
         note,
-        row: setupRow(setup, state, c, meter),
+        row: setupRow(setup, state, c, meter ?? null),
+        exit: setup.exit,
         describe: `${late ? "recovered late: " : ""}${up ? "buy" : "sell"} at ${setup.entry.toFixed(2)}, stop ${setup.stopLoss.toFixed(2)}, target ${setup.takeProfit.toFixed(2)} (${setup.targetR}R) — ${setup.trigger}`,
         // the note: a potential setup with the read behind it — nothing to place, nothing to do afterwards
         announce: () => sendSetupAlert(note, { deadline: opts.deadline }),
       });
+      }
+      // the trendline touch and the Fibonacci retracement (gold only): their own candidates, through the same send loop below
+      if (pair === "XAU_USD" && (enabled.has("trendline") || enabled.has("fibonacci"))) {
+        try {
+          const tl = buildTrendlineSeries(data);
+          const readOf = (sentLines?: ReadonlySet<string>) =>
+            strategyCandidates({
+              pair,
+              series,
+              tl,
+              enabled,
+              now: now / 1000,
+              maxEntryAgeMin: MAX_ENTRY_AGE_MIN,
+              ai: aiOn ? "follows" : "off",
+              zonesOf: (k) => trendStateAt(series, k, pair),
+              deadline: opts.deadline,
+              sentLines,
+            });
+          let read = readOf();
+          // one attempt per line: a line already sent may not hide a setup on another line — so once there is a trendline
+          // setup, the read is made again knowing the lines already sent (the database is read only then)
+          if (read.candidates.some((c) => c.strategy === "trendline")) {
+            const rows = await earlierSignals();
+            if (typeof rows !== "string") read = readOf(sentLinesOf(rows));
+          }
+          candidates.push(...read.candidates);
+          for (const l of read.log) push("watching", l.detail, l.strategy);
+        } catch (e) {
+          push("error", `the trendline and Fibonacci read failed: ${(e as Error).message.slice(0, 120)}`, "trendline");
+        }
       }
     } catch (e) {
       push("error", (e as Error).message.slice(0, 160));
@@ -463,6 +572,21 @@ export async function runScan(opts: {
           }
           // the claim could not be written: sent as before, only without the guard against a second scan at the same moment
           if (claimError) push("error", `the send could not be claimed (${claimError.message.slice(0, 80)}) — sent without the guard against a second scan`, c.strategy);
+          // trendline / Fibonacci: one attempt per line / leg holds across two scans at once too — a second claim, on the line or leg
+          const lineClaim = c.anchorClaim ? { pair, timeframe: EXECUTION_TIMEFRAME, kind: "setup", dedupe_key: c.anchorClaim } : null;
+          if (lineClaim) {
+            const linePayload = { status: "sending", at: claimedAt, key: c.signal.key, version: c.snapshot?.payload.version ?? null };
+            const { error: lineError } = await supabase!.from("market_state").insert({ ...lineClaim, payload: linePayload });
+            // held already: by a scan sending it now (or one that recorded it), or left over by a scan that stopped before recording
+            const taken = lineError?.code === UNIQUE_VIOLATION ? await takeStaleClaim(supabase!, lineClaim, linePayload) : false;
+            if (lineError?.code === UNIQUE_VIOLATION && taken) push("watching", `a claim on this ${c.strategy === "trendline" ? "line" : "leg"} left by a scan that stopped before recording it was taken over`, c.strategy);
+            if (lineError?.code === UNIQUE_VIOLATION && !taken) {
+              if (!claimError) await supabase!.from("market_state").delete().match(claim).then(undefined, () => undefined);
+              push("skipped", `${c.late ? "the candle before: " : ""}a setup on this ${c.strategy === "trendline" ? "line" : "leg"} is being sent or was sent — one attempt per ${c.strategy === "trendline" ? "line" : "leg"}`, c.strategy);
+              (known as StoredSignal[] | null)?.unshift({ strategy: c.strategy, variant: c.signal.key, direction: c.signal.direction, status: "active", outcome: null, outcome_at: null, entry: c.row.entry, stop_loss: c.row.stop_loss });
+              continue;
+            }
+          }
           /** what became of the note, on its claim row: the one place a send is recorded (best effort, never in the way) */
           const mark = async (payload: Record<string, unknown>) => {
             if (claimError) return;
@@ -472,10 +596,20 @@ export async function runScan(opts: {
           if (insertError) {
             // give the claim back, so the next scan may still record and send it
             if (!claimError) await supabase!.from("market_state").delete().match(claim).then(undefined, () => undefined);
+            if (lineClaim) await supabase!.from("market_state").delete().match(lineClaim).then(undefined, () => undefined);
             push("skipped", `the trade could not be recorded (${insertError.message}) — not sent`, c.strategy);
             continue;
           }
           (known as StoredSignal[] | null)?.unshift({ strategy: c.strategy, variant: c.signal.key, direction: c.signal.direction, status: "active", outcome: null, outcome_at: null, entry: c.row.entry, stop_loss: c.row.stop_loss });
+          // the line / leg claim: recorded now (never taken over as stale from here on; the row is the durable record anyway)
+          if (lineClaim) await supabase!.from("market_state").update({ payload: { status: "recorded", at: claimedAt, key: c.signal.key }, updated_at: new Date().toISOString() }).match(lineClaim).then(undefined, () => undefined);
+          // trendline / Fibonacci: the drawing as it was flagged, so the open setup is always drawn from it (best effort)
+          if (c.snapshot) {
+            await supabase!
+              .from("market_state")
+              .upsert({ pair, timeframe: "H1", kind: c.snapshot.kind, dedupe_key: c.signal.key, payload: c.snapshot.payload, updated_at: new Date().toISOString() }, { onConflict: "pair,timeframe,kind,dedupe_key" })
+              .then(undefined, () => undefined);
+          }
           let delivered = false;
           if (sendTelegrams) {
             const label = `${pair} ${c.signal.direction === "long" ? "buy" : "sell"} side, candle closed ${new Date(c.signal.time * 1000).toISOString()}`;
@@ -491,7 +625,7 @@ export async function runScan(opts: {
           } else await mark({ status: "messages off" });
           // the phone: one calm notice, with no repeats — it goes out even when Telegram failed, as the one sign left
           if (sendTelegrams && stored?.id) {
-            const told = await pushAll(supabase!, setupNotice({ id: stored.id as string, direction: c.signal.direction, close: c.signal.entry, closedAt: c.signal.time, trigger: c.trigger, confirmed: c.confirmed, aiFollows: aiOn && delivered }));
+            const told = await pushAll(supabase!, c.notice ? c.notice(stored.id as string) : setupNotice({ id: stored.id as string, direction: c.signal.direction, close: c.signal.entry, closedAt: c.signal.time, trigger: c.trigger, confirmed: c.confirmed, aiFollows: aiOn && delivered }));
             if (told.devices) push("watching", `phone notice sent to ${told.sent} of ${told.devices} device${told.devices === 1 ? "" : "s"}`, c.strategy);
           }
           // the AI's second reading: asked after the note has gone, never holding it back; its answer and the final grade
@@ -500,8 +634,11 @@ export async function runScan(opts: {
           if (aiOn && stored?.id) {
             const id = stored.id as string;
             const levels = { entry: c.row.entry, stop: c.row.stop_loss, target: c.row.take_profit };
+            // the trend scalp's review as before; a trendline / Fibonacci setup brings its own (strategy, drawing, note text)
+            const reviewed: ReviewedSetup = c.review ? { ...c.review.setup, levels } : { pair, direction: c.signal.direction, closedAt: c.signal.time, confirmed: c.confirmed, levels, of: c.note.confirmations.length, targetR: c.note.targetR, exit: c.exit };
+            const noteText = c.review ? c.review.text : setupMessage({ ...(c.note as SetupNote), chartUrl: undefined }, true);
             const work = async () => {
-              const line = await reviewSetup(supabase!, id, { pair, direction: c.signal.direction, closedAt: c.signal.time, confirmed: c.confirmed, levels, of: c.note.confirmations.length, targetR: c.note.targetR }, setupMessage({ ...c.note, chartUrl: undefined }, true), data, { deadline: opts.deadline, send: sendTelegrams && delivered }).catch((e: Error) => `AI review failed: ${e.message.slice(0, 120)}`);
+              const line = await reviewSetup(supabase!, id, reviewed, noteText, data, { deadline: opts.deadline, send: sendTelegrams && delivered }).catch((e: Error) => `AI review failed: ${e.message.slice(0, 120)}`);
               // the review runs after the response, so its line goes to the hosting logs (no key, no note text in it)
               console.log(`[ai-review] ${pair} ${c.signal.direction === "long" ? "buy" : "sell"} side, candle closed ${new Date(c.signal.time * 1000).toISOString()}: ${line}`);
             };

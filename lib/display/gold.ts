@@ -5,7 +5,7 @@
  * rules. Pure, so scripts/verify-trend.ts can check it.
  */
 import { TREND_BREAKOUT_BARS, TREND_MAX_CANDLE_ATR, TREND_MOMENTUM_ATR, TREND_MOMENTUM_CLOSE, TREND_QUIET_HOURS_UTC, type TrendTrigger } from "@/lib/analysis/trend";
-import { strategyOf, TREND_KEY_PREFIX, type Signal } from "@/lib/types";
+import { keyCloseOf, signalCloseOf, strategyOf, type Signal } from "@/lib/types";
 
 /** The hours of the channels a breakout closes beyond (3, 6, 12, 24). */
 export const BREAKOUT_HOURS = TREND_BREAKOUT_BARS.map((bars) => (bars * 15) / 60);
@@ -99,11 +99,14 @@ export function rowEntryType(confirmations: Record<string, boolean> | null | und
   return null;
 }
 
-/** When a stored setup was entered (epoch seconds): the close of its signal candle, from its key "trend:<open time>"; else when the row was written. */
-export function enteredAt(s: Pick<Signal, "variant" | "created_at">): number {
-  const key = s.variant ?? "";
-  const open = key.startsWith(TREND_KEY_PREFIX) ? Number(key.slice(TREND_KEY_PREFIX.length)) : NaN;
-  return Number.isFinite(open) && open > 0 ? open + 900 : Math.floor(Date.parse(s.created_at) / 1000);
+/**
+ * When a stored setup was entered (epoch seconds): the close of its signal
+ * candle, from its key — "trend:<open>", "tltouch:<open>:…" or "fibret:<open>:…"
+ * (signalCloseOf) — else when the row was written.
+ */
+export function enteredAt(s: Pick<Signal, "variant" | "created_at"> & { strategy?: string }): number {
+  const close = s.strategy != null ? signalCloseOf({ strategy: s.strategy, variant: s.variant }) : keyCloseOf(s.variant);
+  return close != null && close > 900 ? close : Math.floor(Date.parse(s.created_at) / 1000);
 }
 
 /**

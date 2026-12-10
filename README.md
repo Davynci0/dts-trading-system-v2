@@ -1,5 +1,108 @@
 # DTS — Gold Trading System
 
+> **AI-led trading (built 9 December 2026, live from `AI_LED_FROM` = 10 December 2026, 06:45 UTC).**
+> From that moment the AI decides every gold trade; the old rules described further down send
+> nothing new and are **not live** from then. Bitcoin follows the same way from its own switch,
+> `BTC_AI_FROM`. See [AI-led trading](#ai-led-trading-from-ai_led_from).
+> There is **no backtest of the AI**: its record starts at the switch.
+
+## AI-led trading (from `AI_LED_FROM`)
+
+What changes at the switch (`lib/ai-led/config.ts`: `AI_LED_FROM` for gold, 10 December 2026 06:45
+UTC; a far-future time there means not switched). Bitcoin has its own switch, `BTC_AI_FROM` (the
+same moment): see [Bitcoin AI trades](#bitcoin-ai-trades-from-btc_ai_from).
+
+**What is drawn.** Both dashboards draw, on the 15-minute, 1-hour and 4-hour charts, from closed
+candles only: swing highs and lows, breaks of structure, support/resistance, fresh supply/demand,
+yesterday's high and low, the EMAs, the 1-hour and 4-hour trendlines and the Fibonacci leg of the
+newest 1-hour break. These change at every 15-minute close. The AI's own drawing (purple, marked
+AI: its levels, one trendline, one zone, its bias) is redrawn at each hourly close.
+
+**Situations, not signals.** The three methods — trend scalp (the pullback to a broken swing),
+trendline touch (the 3rd or 4th touch of a 1-hour line) and Fibonacci retracement (price in the
+61.8–78.6 % zone of a leg that broke structure) — now only say "price is at a place this method
+looks at". No trend filter, no stop, no target. On recorded data that is about 9 situations a gold
+trading day, about 13 questions a day with the re-asks; the AI may say no to most.
+
+**The AI decides.** For each situation the AI is shown the three charts with every drawing, the
+situation highlighted and its own drawing, the same in numbers, the live price, the bounds in pips,
+what is already open, and the US calendar. It picks the entry (now, or a limit valid at most an
+hour), the stop and a risk % (0.25–1 % of the account) — or no trade. The target is always **1:2**,
+twice the stop distance, set by the code from the entry used (`TARGET_RR`, the owner's choice of 10
+December 2026); the AI is told to answer "no trade" when price is unlikely to get that far. One open AI trade
+per strategy at a time. A "no trade" can be asked again at a later close, at most 3 times, only if
+the situation's own state changed or the AI's own condition is met.
+
+**The checks.** The code refuses the answer (nothing is sent, nothing counted) when: the side is
+not the method's own; an entry now is more than 0.5 × the 15-minute ATR from the live price; a
+limit is on the wrong side, more than 1.5 × the 15-minute ATR away, or past the Friday 16:00 or
+the 21:00 UTC close; the stop is not just beyond a swing high/low or a zone edge the code finds
+itself (at most 0.5 × the 1-hour ATR past it); the risk is outside 0.6–3 × the 15-minute ATR, or
+the cost is over 6 % of it (so at least about 58 pips); the AI's own target is not about 1:2; the target is
+further than gold's 5-hour move reaches 4 times in 5; gold on Friday from 16:00 or 21–22 UTC.
+
+**Exits.** The AI's stop or the 1:2 target, no profit lock, closed after 5 hours if neither is hit.
+Followed minute by minute like the old trades (`lib/engine/outcomes.ts`).
+
+**Telegram.** ONE message per AI trade: the 15-minute picture with the levels, entry, stop and
+target in pips and R, the AI's suggested % risk next to the stop, the level the code found behind
+the stop, the AI's reasons, and "AI decision: no track record, no backtest". One calm phone notice
+per AI trade. One line when it ends. A limit that is not reached gets one short "not reached" line.
+Nothing is sent for "no trade", "no answer" or a refused answer; those show on the dashboard, grey.
+
+**What stops at the switch.** The old rules' new entries (the scanner reads no rule entry for a
+close from `AI_LED_FROM`), their AI review, and the hourly AI suggestion (its card keeps the
+history). Old trades still open are followed to their end by the rules they were sent with. The
+old rules' "Next entry" and "Quiet hours" lines are off on the chart; their panels are under "Old
+rules read — not live". The old copy of the site (tori-v3) is a separate deployment we do not run;
+it still sends its own Fibonacci and set-and-forget messages and they are not AI trades (ours all
+start "🤖 AI TRADE").
+
+**Cost (estimate, not measured).** About $0.03–0.045 a drawing call and $0.06–0.07 a decision call
+at Sonnet 5.5 prices: about $55–60 a month for gold and Bitcoin drawings plus gold decisions, and
+about $20 a month more for Bitcoin's decisions (about 14 questions a trading day) once `BTC_AI_FROM`
+is set. Each
+call's cost is written on its row; drawings stop at 60 % and decisions at 100 % of `AI_DAILY_USD`
+(default $8 a day per market). Web news on decisions is off (`AI_NEWS=on` turns it on).
+
+**No backtest of the AI.** Each decision is an AI call, and the model may already know past prices,
+so no honest backtest of it exists. Everything under [Backtesting](#backtesting) is the old rules.
+The AI's record starts at the switch and is in the dashboard's feed.
+
+Checks: `scripts/verify-ai-decide.ts` (offline, a stand-in for the AI; it does not measure results).
+
+### Bitcoin AI trades (from `BTC_AI_FROM`)
+
+The same flow as gold, from Bitcoin's own switch `BTC_AI_FROM` (`lib/ai-led/config.ts`; 10 December
+2026, 06:45 UTC):
+
+- **The same situations, drawing and decision**, with Bitcoin's bounds: the stop 1.5–5 × the 1-hour
+  ATR from the entry and at least $750 (the $45 cost at most 6 % of the risk), just beyond a swing or
+  zone the code finds; the target 1:2; no target bound. Distances in $ and R, prices in whole
+  dollars. No new trade on Friday from 20:00 UTC or while OANDA's BTC/USD is shut at the weekend; a
+  limit never waits past Friday 20:00 UTC.
+- **Exits (owner's answer of 9 December 2026):** no profit lock, like gold — the AI's stop or the 1:2 target,
+  or closed after **72 hours of trading** (288 fifteen-minute candles with prices; the weekend shut is
+  not counted) if neither is hit. Stored as `signals` rows with pair `BTC_USD` (the first Bitcoin rows)
+  and followed minute by minute like gold's.
+- **Telegram:** one message per AI trade in $ and R with the AI's suggested % risk, one calm phone
+  notice that opens the Bitcoin page, one line when it ends. "AI decision: no track record, no
+  backtest." Nothing for "no trade", "no answer" or a refused answer.
+- **The old Bitcoin rules (4-hour day-break) stop announcing new trades at `BTC_AI_FROM`.** A rule
+  trade that began before it keeps its "move your stop" and close messages to its end, as before; one
+  that begins at or after it is never announced, and no candles are read for it. The trades the page
+  shows before the switch, the 4 December sell included, are unchanged (`/api/btc` gains only
+  `rulesUntil`). A rule trade announced before the switch can still be open beside an AI trade: a
+  different strategy, allowed.
+- **The Bitcoin page** then shows the AI's drawing, one panel per strategy, its open trades on the
+  chart and its feed (trades and answers); the old rules' card is titled "Old rules (4-hour
+  day-break) — sent to Telegram until <date>; not live since", and their backtest "Backtest of the
+  old rules — not what is live".
+- **No backtest of the AI** for Bitcoin either; its record starts at `BTC_AI_FROM`.
+
+Checks: `scripts/verify-ai-led-btc.ts` (offline: recorded candles, a stand-in for the AI, the
+database, Telegram and the phone; it does not measure results).
+
 > **Since 7 December 2026 DTS flags potential setups; it does not send trade signals.** The owner's
 > words: "It tells me there is a potential setup here, sends it to me, and I analyse it myself or use
 > AI. It's not a system to take the trades." See
@@ -8,17 +111,35 @@
 > "sent", a stop "is moved" or a trade "is closed", read: the setup is flagged, and then followed
 > silently, as if taken, so its result can be counted.
 
+> **Since 9 December 2026 (`NO_LOCK_LIVE_FROM`, the owner's decision of 9 December) a gold setup has
+> no profit lock: the stop stays where it is; closed at market after 5 hours if neither level is
+> hit; target 1:3.** See [No profit lock (9 December 2026)](#no-profit-lock-9-december-2026). Where
+> the sections below describe the profit lock or the meter, that is the rule of the setups entered
+> before that moment, which keep it. Bitcoin is unchanged.
+
+> **Since 9 December 2026 (`NO_LOCK_LIVE_FROM`) two more gold strategies flag setups beside the trend
+> scalp, each on its own: the [trendline touch and the Fibonacci retracement](#two-more-gold-strategies-trendline-touch-and-fibonacci-retracement-9-december-2026).
+> Neither has been tested — no backtest of either was run (the owner's choice); their notes say so.
+> Each holds at most one open setup of its own, so up to three gold setups can be followed at once.
+
 Signal-only gold (XAU/USD) trading system: a **market-structure scalp on the 15-minute chart**
-("the trend scalp"). One trade at a time, a target that is **the best ratio, picked from the past**
-(every three months, among 1:1 to 1:4; **1:3.5 until 1 January 2027** — it was a fixed 1:3 until
-7 December 2026, see [the target](#the-target-the-best-ratio-picked-from-the-past-7-december-2026))
-with a **profit lock**, every trade closed within **five hours**, with **support and resistance zones** deciding where not to enter
+("the trend scalp"). One trade at a time, every trade closed within **five hours**, **no profit
+lock** since 9 December 2026 (the stop stays where it is), a **1:3 target** for the setups entered
+from then — otherwise the target is **the best ratio, picked from the past** every three months,
+among 1:1 to 1:4, again from 1 January 2027 (it was a fixed 1:3 until 7 December 2026 and 1:3.5
+until 9 December, see [the target](#the-target-the-best-ratio-picked-from-the-past-7-december-2026))
+— with **support and resistance zones** deciding where not to enter
 and where the stop goes, **supply and demand zones** it will not trade into, no duplicate
-entries, and at least **one of six trend confirmations** before any trade. Each trade has one of
-two profit locks, and its signal says which: the **fast stop** (to +0.2R once the trade is 0.4R
-up) or the **later stop** (to +0.3R once it is 1R up). The later stop is used only while the
-rules have been making money over the last 14 days — a **meter** read when the signal is sent —
-and a one-minute check says when to move the stop. About **seven trades in ten close in
+entries, and at least **one of six trend confirmations** before any trade. Tested as if live at
+real bid/ask cost over the five years to 9 December 2026: **657 trades, 49% won, +198.3R
+(+27,412 pips)**, worst drawdown 14.6R, against 738 trades, 67% won, +138.3R (+18,087 pips) with
+the profit lock ([No profit lock](#no-profit-lock-9-december-2026)).
+
+**Until 9 December 2026** each trade had one of
+two profit locks, and its signal said which: the **fast stop** (to +0.2R once the trade is 0.4R
+up) or the **later stop** (to +0.3R once it is 1R up). The later stop was used only while the
+rules had been making money over the last 14 days — a **meter** read when the signal was sent —
+and a one-minute check said when to move the stop. With the lock about **seven trades in ten closed in
 profit**, a win is worth about as much as a loss (0.9R each), at about **one and a third trades
 a trading day** over the last year. As a live backtest (the meter's length re-chosen every three
 months from the three years before): 723 trades in five years, 69% won, +217.8R (+26,989 pips),
@@ -46,10 +167,12 @@ Supabase (auth + persistence) · Telegram Bot API (alerts).
 
 ## Setup alerts, not trade signals (7 December 2026)
 
+*Old rules: not live from `AI_LED_FROM` — see [AI-led trading](#ai-led-trading-from-ai_led_from).*
+
 **What is sent.** When a 15-minute candle completes a setup, one note goes to Telegram and one calm
 notice to the phone. The note says "POTENTIAL SETUP … a flag for your own analysis, not a trade",
 then: what happened, the candle's close and time, the trend, the six confirmations by name (met or
-not), the level where the idea is wrong, a reference level at the quarter's target ratio (1:3.5 now), support/resistance zones in the way,
+not), the level where the idea is wrong, a reference level at the target ratio (1:3.5 until 9 December 2026, 1:3 from then), support/resistance zones in the way,
 fresh 1-hour supply and demand, range position, 1-hour ADX, the candle's size, what was **not**
 checked (news, the dollar, other markets), and a link to the chart as it stood. It gives no position
 size and nothing to do afterwards. When the first level was set at the system's minimum or maximum
@@ -62,10 +185,14 @@ checks refers to it any more (a check holds that). The old message, alarm and or
 in their files, unused, so that going back one deployment works.
 
 **The silent record.** Each flagged setup is still stored and followed for five hours exactly as the
-backtest follows a trade, profit lock included, and its result goes in the feed "as if taken". The
+backtest follows a trade, and its result goes in the feed "as if taken". A setup flagged from
+9 December 2026 has no profit lock: its row's `tp_basis` says "3 × the risk; no profit lock: the
+stop stays where it is; closed at market after 5 hours if neither is hit", and its note says "no
+profit lock: the stop stays where it is; closed after 5 hours if neither level is hit". One flagged
+before keeps the profit lock stored with it. The
 feed shows how each one ended — reached the target / closed at the profit lock / hit the first level / ran
 out of time — instead of one "won" number, because a setup that only reached the profit lock counts
-as won in its row.
+as won in its row; a setup with no profit lock never ends at it.
 
 **How good the setups are** (`scripts/setup-quality.ts`, then `python3 scripts/setup-quality.py`;
 as if live, to 7 December 2026, the usual 15-minute chart, flat costs in the record). Counted again
@@ -116,9 +243,11 @@ target level:
 1,405 setups against 48% / 9% / 41%.)
 
 **"Reached the target" in that table is an average over different ratios** — mostly 1:2 and 1:2.5,
-which are reached far more often than the 1:3.5 in force now — so it is not what a note may quote
-beside a 1:3.5 level. The same setups, each measured at every ratio a pick is made among (the last
-table of `scripts/setup-quality.py`):
+which are reached far more often than the 1:3.5 in force until 9 December 2026 or the 1:3 from then —
+so it is not what a note may quote beside such a level. The same setups, each measured at every ratio
+a pick is made among (the last table of `scripts/setup-quality.py`), with **no stop moved and
+followed for five hours** — exactly the exit of a setup since 9 December 2026, so these rates still
+hold for it and the note says "within five hours":
 
 | level | 5 or 6 confirmations | fewer | all setups |
 |---|---|---|---|
@@ -126,13 +255,13 @@ table of `scripts/setup-quality.py`):
 | 1:1.5 | 41% | 31% | 37% |
 | 1:2 | 29% | 20% | 26% |
 | 1:2.5 | 22% | 14% | 19% |
-| 1:3 | 16% | 9% | 13% |
-| **1:3.5 (now)** | **11%** | **7%** | **10%** |
+| **1:3 (from 9 December 2026)** | **16%** | **9%** | **13%** |
+| 1:3.5 (until 9 December 2026) | 11% | 7% | 10% |
 | 1:4 | 8% | 5% | 7% |
 
 The note and the AI's message quote the row of the ratio they show (`GRADE_TEST` in
-`lib/analysis/grade.ts`): this quarter "reached a 1:3.5 level about 11 times in 100, those with fewer
-about 7". Only the 451 setups that really had a 1:3.5 target (July to December 2026): 9.6% of 291
+`lib/analysis/grade.ts`): from 9 December 2026 "reached a 1:3 level within five hours about 16 times
+in 100, those with fewer about 9" (until then the 1:3.5 row, "about 11 … about 7"). Only the 451 setups that really had a 1:3.5 target (July to December 2026): 9.6% of 291
 with five or six confirmations, 5.0% of 160 with fewer. It is a small edge and it was the third look
 at the same data, so the note says what the test found and promises nothing.
 
@@ -180,6 +309,8 @@ A higher-timeframe candle is only read once it has closed.
 
 ## The rules
 
+*Old rules: not live from `AI_LED_FROM` — see [AI-led trading](#ai-led-trading-from-ai_led_from).*
+
 All of it is in `lib/analysis/trend.ts`, shared by the scanner, the backtest and the chart.
 
 **Market structure**, as it is usually taught: a *swing high* is a high with three lower highs
@@ -222,9 +353,9 @@ Conditions 3 to 6 and 9 come from the losing trades, 8 from the support and resi
 | --- | --- |
 | Entry | at market, at the close of the 15-minute candle |
 | Stop loss | just beyond the support (buy) or resistance (sell) zone behind the entry, plus 0.2 ATR, when there is one and that puts the stop between 0.75 and 2 ATR away. Otherwise just beyond the high of the last two candles for a sell (their low for a buy) — the small pullback the trade is leaving behind — plus 0.2 ATR, never closer than 0.75 ATR or further than 2 ATR. The distance is 1R. A pullback entry's stop goes 0.2 ATR beyond the pullback's own low (buy) or high (sell), never closer than 0.75 ATR; a pullback whose stop would be more than 2 ATR away is not traded |
-| Take profit | the risk × the ratio picked for the quarter the trade is entered in: the one of 1, 1.5, 2, 2.5, 3, 3.5 and 4 that made the most over the three years before that quarter. **1:3.5 until 1 January 2027.** A trade open when a quarter turns keeps its own. It was 3 × the risk for every trade until 7 December 2026 ([the target](#the-target-the-best-ratio-picked-from-the-past-7-december-2026)) |
-| Profit lock | each trade has one of two, named in its signal. **Fast stop:** once price has gone 0.4R the trade's way the stop is moved to 0.2R in profit. **Later stop:** to 0.3R in profit once price has gone 1R. The later stop is given while the rules — run with the fast stop on three 15-minute charts of gold (starting on the quarter hour, 5 and 10 minutes after it) — made money over the last 14 days, with at least four trades closed; the fast stop otherwise. A one-minute check sends the Telegram message as soon as price touches the trigger, and the stop is moved by hand straight away |
-| Time limit | closed at market at the close of the 20th candle — five hours |
+| Take profit | the risk × the ratio of `lib/analysis/target.ts`: **1:3 for the setups entered from 9 December 2026** (the owner's choice, with the profit lock removed), then the ratio picked for each quarter from 1 January 2027 — the one of 1, 1.5, 2, 2.5, 3, 3.5 and 4 that made the most over the three years before that quarter, scored with no profit lock and the five hours. A trade open when a quarter turns keeps its own. It was 3 × the risk for every trade until 7 December 2026, then 1:3.5 ([the target](#the-target-the-best-ratio-picked-from-the-past-7-december-2026)) |
+| Profit lock | **none since 9 December 2026: the stop stays where it is** ([why](#no-profit-lock-9-december-2026)). A setup entered before keeps the lock it was sent with: each trade had one of two, named in its signal. **Fast stop:** once price has gone 0.4R the trade's way the stop is moved to 0.2R in profit. **Later stop:** to 0.3R in profit once price has gone 1R. The later stop is given while the rules — run with the fast stop on three 15-minute charts of gold (starting on the quarter hour, 5 and 10 minutes after it) — made money over the last 14 days, with at least four trades closed; the fast stop otherwise. A one-minute check sends the Telegram message as soon as price touches the trigger, and the stop is moved by hand straight away |
+| Time limit | closed at market at the close of the 20th candle — five hours — if neither level is hit (unchanged on 9 December 2026) |
 | Positions | **one trade at a time**; no new signal until it has closed |
 | No duplicates | within 60 minutes of the last trade's entry, no new trade on the same side within 1R of that entry's price |
 | Size | 0.5% of the account per trade (`RISK_PCT`, `ACCOUNT_BALANCE`, default $500) |
@@ -606,8 +737,11 @@ what another ratio would have made, and then chose to let the past pick it.
 1 October) the target ratio is the one of 1, 1.5, 2, 2.5, 3, 3.5 and 4 that made the most R in total
 over the three years before that day, at real bid/ask cost, counting only trades that had closed by
 then. That ratio is used for every setup entered in the quarter. A trade open when the quarter turns
-keeps the target it was entered with. Nothing else changes: the entries, the stop, the profit lock,
-the meter and the five-hour limit are what they were.
+keeps the target it was entered with. Nothing else changed then: the entries, the stop, the profit lock,
+the meter and the five-hour limit were what they were. (On 9 December 2026 the profit lock was removed
+— see [No profit lock](#no-profit-lock-9-december-2026) — and with it the target of the setups
+entered from then became 1:3, until the pick of 1 January 2027, which is scored with no profit lock
+and the five hours.)
 
 **Tested as if live**, at real bid/ask cost (OANDA's 1-minute bid and ask candles: a buy fills at the
 ask and is stopped by the bid, a stop pays one more spread of slippage), windows ending 7 December
@@ -639,12 +773,13 @@ with 1:3.
 
 **The picks.** 1:4 for the six quarters from October 2021 to March 2023, 1:2 from April 2023, 1:2.5
 from July 2023, 1:2 for the four quarters from October 2023, 1:2.5 for the seven from October 2024,
-and **1:3.5 since July 2026**. The bid/ask data start in July 2019, so the first four picks had 2.2 to
+and **1:3.5 from July 2026** (until 9 December 2026). The bid/ask data start in July 2019, so the first four picks had 2.2 to
 2.9 years behind them instead of three; and in the memory of the first seven every ratio had lost
 (mostly the wide spreads of 2020), so the six 1:4 picks and the first 1:2 were the least bad, not
 proven. Before the first pick the target is 1:3.
 
-**Now: 1:3.5, for every setup entered until 1 January 2027.** The panel on the dashboard and the note
+**Now: 1:3.5 for the setups entered until `NO_LOCK_LIVE_FROM` (9 December 2026), and 1:3 from then
+— the owner's choice with the profit lock removed, not a pick — until the pick of 1 January 2027.** The panel on the dashboard and the note
 of each setup name the ratio; the feed says "reached the target", and each stored setup keeps the
 ratio it was entered with.
 
@@ -667,6 +802,232 @@ picker names it.
 and say so; they stay until the owner approves storing a run of the rules as they are now. The
 five-year figures for the grade (`lib/analysis/grade.ts`) were counted again, one rate for each
 ratio a pick is made among, and the note quotes the rate of the ratio it shows.
+
+### No profit lock (9 December 2026)
+
+The owner asked on 8 December 2026 to "remove lock profit until TP or SL". Both halves were tested
+as if live — no lock and no time limit, and no lock with the five-hour close kept — and on
+9 December the owner chose the second. For every gold setup **entered at or after
+`NO_LOCK_LIVE_FROM`** (`lib/analysis/lock.ts`; 10 December 2026, 06:45 UTC):
+
+- **No profit lock: the stop stays where it is; closed at market after 5 hours if neither level is
+  hit.** No stop move and no record of a touch; the 20-candle close is unchanged.
+- **The target is 1:3** (an entry of the owner's in `TARGET_PICKS` with the same `liveFrom`). The
+  quarterly pick goes on from 1 January 2027, scored with this exit
+  ([scripts/target-pick](scripts/target-pick/README.md)).
+- **Everything else is unchanged**: every entry rule and gate, the structure stop, one trade at a
+  time, no duplicate entries. The meter is no longer read for a new setup.
+- **Setups already flagged keep their rules.** A stored row keeps the stop rule written in its
+  `tp_basis` (the meter's lock, 1:3.5). The engine is `structure-scalp-v14` (v13 before).
+
+**Tested as if live** at real bid/ask cost (OANDA's 1-minute bid and ask: a buy fills at the ask
+and is stopped by the bid, a stop pays one more spread), one trade at a time and no duplicate
+entries, every window ending at the last complete minute (9 December 2026 01:45 UTC), trades
+counted by entry time. **Before**: the rules as they were (1:3.5 since July 2026, the
+meter's profit lock, five hours). **Now**: the whole five years with no profit lock, the five-hour
+close and a 1:3 target. Trades · won · R · pips (1 pip = $0.10):
+
+| window | before (profit lock) | now (no profit lock, five hours, 1:3) |
+|---|---|---|
+| 5 years | 738 · 67% · +138.3R · +18,087 | **657 · 49% · +198.3R · +27,412** |
+| 1 year | 354 · 67% · +65.7R · +11,322 | **308 · 48% · +98.2R · +18,518** |
+| 3 months | 87 · 68% · +22.5R · +3,526 | **76 · 49% · +22.8R · +2,908** |
+| 2 weeks | 13 · 62% · +4.5R · +754 | **12 · 33% · −0.6R · +66** |
+| 1 week | 3 · 33% · −1.8R · −158 | **2 · 0% · −2.1R · −188** |
+
+- **Risk.** Worst drawdown: five years 14.6R now against 11.9R before; one year 14.6R against
+  5.9R; three months 10.5R against 5.9R. Longest losing run: five years 10 against 6 (nine runs of
+  five or more losses and two of eight or more, against one of five); one year 10 against 4; three
+  months 10 against 3; two weeks 4 against 3. Worst 30 days −13.2R against −10.7R.
+- **Year by year** (12-month blocks, oldest first): now +11.5R (52% won), +3.2R (47%), +20.0R
+  (57%), +65.4R (48%), +98.2R (48%); before +8.0R, +1.5R, +18.8R, +44.3R, +65.7R. Ahead in every
+  block, and positive in all five.
+- **How trades end** (five years, now): 280 at the stop, 98 at the target, 279 at the five-hour
+  close; the average win +1.62R, the average loss −0.97R (before: +0.76R and −0.97R).
+- **How long trades last** (on the clock, entry to exit): now a median 3.8 hours (3.6 hours of
+  trading), nine in ten within 5.0 hours, the longest 54.0 hours (a trade held over a weekend; ten
+  were); before a median 1.1 hours, nine in ten within 5.0, the longest 56.0 hours.
+- **Trades a trading day**: 0.51 now against 0.57 before over five years, 1.18 against 1.36 over
+  the last year. Neither reaches two a day.
+- **More profit, and it holds up.** Paired by week over the five years the new exit made +60.0R
+  more than before (t 2.33), ahead in 99.1% of resamples, 95% range +9R to +111R. With stop
+  slippage doubled it makes +180.4R (before +107.0R), with every entry two minutes late +181.9R
+  (before +120.7R). Removing the five-hour close as well made less (+171.1R, 35% won, drawdown
+  29.5R, trades up to eight days long), so the close was kept.
+- **Fewer wins.** About half the trades win instead of two in three: a trade that has gone 0.4R
+  the right way can now come back to the stop. The two-week and one-week windows are too short to
+  say anything either way.
+- **The engine's own backtest** (`scripts/backtest.ts --exit=new`, mid prices and a flat cost, to
+  the same minute) finds the same 1,206 setups with the same levels, takes 652 of the same 658
+  trades and ends all but 9 of those the same way; it shows more (+242.5R, 50% won). Of the
+  +44R gap, +20.5R is the flat cost against the real bid/ask on the 642 trades that end the
+  same way, +25.0R the 9 trades that end differently (at mid a stop or a target is reached first
+  that the bid or the ask did not reach first: 3 target instead of stop, 2 target instead of the
+  five-hour close, 4 the close instead of stop), and -1.2R the trades only one of the two took. So
+  the flat cost alone overstates about 20R over five years, in every figure the engine reports.
+
+`scripts/backtest.ts` runs as live (the profit lock before `NO_LOCK_LIVE_FROM`, none after);
+`--exit=new` gives every trade the new exit (no lock, five hours, 1:3), `--exit=old` the profit lock
+and the quarterly picks of before.
+
+**Bitcoin is unchanged** (its lock at +0.6R → +0.2R, 72 hours, 1:3): removing its lock and time
+limit was tested and was not better — a little more R on the live chart (+39.9R against +33.2R at
+$45 a coin, five years) but not significant, behind on 4-hour candles starting one to three hours
+later, and the win rate fell from 59% to 31%; removing only the lock did worse (+24.6R).
+
+## Two more gold strategies: trendline touch and Fibonacci retracement (9 December 2026)
+
+*Old rules: not live from `AI_LED_FROM` — see [AI-led trading](#ai-led-trading-from-ai_led_from).*
+
+The owner, 8 December 2026: "add trendline touch strategy and fibonacci retracement and make sure the
+technical analysis is on point" — each its **own strategy**, with its own setups sent to Telegram, and
+**"build, no test"**. Both were built from about twenty practitioner sources and a skeptic's review
+(the build spec of 8 December 2026). **Neither has been tested: no backtest was run, no result is
+claimed, and every note says "Not tested".** Gold only; Bitcoin is untouched.
+
+**What they share with the trend scalp, and what not**
+
+- Each is a strategy of its own: its own rows (`strategy` `trendline` with keys `tltouch:…`, and
+  `fibonacci` with keys `fibret:…`), **at most one open setup of its own** (so up to three gold
+  setups — trend scalp, trendline, Fibonacci — can be followed at once, even on opposite sides), its
+  own re-entry rule, and **one attempt per line / per leg** (a line or leg on which a setup was sent is
+  spent, whatever became of it; so is a line that runs within the touch band of one already sent — the
+  same line on the chart, such as the fan of lines drawn through one swing — while a line already sent
+  never hides a setup on another line). No rule looks across strategies: the trend scalp is unchanged.
+- The **exit is the gold exit since `NO_LOCK_LIVE_FROM`**: no profit lock (the stop stays where it
+  is), closed at market after **five hours** (20 fifteen-minute candles) if neither level is hit,
+  followed minute by minute like the trend scalp. Their rows carry the same exit sentences in
+  `tp_basis`. The target is a **fixed 3 × the risk** — never the trend scalp's quarterly pick, which is
+  made from the trend scalp's own backtest. Neither strategy flags anything before `NO_LOCK_LIVE_FROM`.
+- Both read the **15-minute chart** for the entry and draw on the **1-hour chart**; the **4-hour
+  structure** must point the setup's way. The 1-hour structure and the daily trend are shown in the
+  note, not required (on a pullback to a rising line the close-based 1-hour read has usually already
+  turned down: 57 % of first touches; about a third of Fibonacci pullbacks).
+- Both refuse what the trend scalp refuses, read in the **setup's own direction**: a fresh 1-hour
+  supply (demand) zone inside or less than 1R ahead, a candle that just closed through a
+  support/resistance zone, a candle of 2.5 ATR or more, costs over 6 % of the risk. No quiet hours
+  (a touch of a line or a level is a pullback entry, which the trend scalp also takes at any hour).
+  News is not read (no calendar): the notes list it under "Not checked".
+- Each note is headed **TRENDLINE TOUCH** or **FIBONACCI RETRACEMENT**, gives the drawing's numbers,
+  the two reference prices with the 1:3 ratio, the checks met, "Not tested", the exit, and a link that
+  opens the 1-hour chart with that strategy's drawing (`/?asOf=…&focus=trendline|fibonacci`). No
+  grade: the grade is built from the trend scalp's own test. The AI's second reading follows, with a
+  picture of the **1-hour chart** with the line or leg drawn from the rules' own numbers and a
+  section "THE DRAWING" with those numbers; its instructions name what these rules checked and quote no
+  test numbers.
+- The phone notice names the strategy and says "Not tested".
+- Each can be switched off without a code change: `GOLD_STRATEGIES=trend,trendline,fibonacci`
+  (default all three; a changed setting counts from the next deployment).
+
+### Trendline touch — how the line is drawn and the touch is taken
+
+1. **The line** (closed 1-hour candles): through two 1-hour swing lows (up line) or swing highs (down
+   line) — a swing is the trend scalp's: 3 candles each side, used only once known, 3 candles later —
+   **wick to wick**, never bodies. The second point is higher (up) / lower (down) than the first and
+   at least **6 hours** after it; the first is no older than **480 hours**. Between the two points no
+   candle **body** crosses the line and no wick pokes through it by more than **0.15 × the 1-hour
+   ATR**. It is no steeper than **45° on a 400-candle chart** drawn 1.8 times wider than tall. A line
+   drawn again through its own touches is the same line, not a new one.
+2. **Its life**: a **1-hour close through it kills it**. A later 1-hour swing within **0.25 × the
+   1-hour ATR** of it (or through it and closed back) is a touch, counted when at least 6 hours after
+   the last. The **3rd and the 4th touch** are traded (the two points are touches 1 and 2), never the
+   5th.
+3. **The touch** (15-minute candles): price comes into the band; the touch is read for 4 candles,
+   at least 6 hours after the last touch, 18 hours after the first point, and 6 hours after the last
+   touch read. A 15-minute close through the line ends that touch with no setup (the line lives until
+   a 1-hour close goes through). No setup if the touch went more than **0.5 × the 15-minute ATR**
+   through the line.
+4. **The entry**: the close of a **pin bar** at the line (wick ≥ 2 × the body, close in the third away
+   from it), an **engulfing candle**, or a **close beyond the touch candle** — with the 4-hour
+   structure.
+5. **The stop**: beyond the line AND the touch's own low (high), plus 0.2 ATR; between 0.75 and 2 ATR
+   away, else no setup — never widened. **Target 3R.** The note also shows, in R, the last 1-hour
+   swing high (low) ahead and the parallel channel line (not used for the exit).
+
+Choices, and the numbers no source gives (ours): the 480-hour age, the 0.15-ATR pierce band, the
+slope cap's 400 candles and 1.8 aspect, the 18-hour age at the touch, the 4-candle touch window.
+Where sources split: the 3rd touch (Tori, Aron) and the 4th (the classical view that the 3rd only
+validates the line) are both traded, once per line; a confirmation candle is required (most sources)
+rather than entering at the touch (Tori, TradeZella); the line is drawn on the 1-hour chart, not on
+Tori's 4-hour (her 4-hour execution would break the 15-minute rule). Tori and most sources would
+also exit on a 1-hour close through the line; this record ends at the stop, the target or after five
+hours.
+
+### Fibonacci retracement — how the leg is drawn and the pullback is taken
+
+1. **The leg** (closed 1-hour candles): the latest 1-hour **break of structure** in the leg's
+   direction (the trend scalp's structure read). **A (100 %)** is the origin of that break — the
+   lowest low (buy) / highest high (sell) since the last swing before it, its wick. **B (0 %)** is the
+   extreme since the break, moved while price makes new extremes **before** it pulls back to 61.8 %,
+   and frozen once it has (a candle that makes a new extreme cannot also reach the zone). The leg is
+   **2 to 6 × the 1-hour ATR** (ours).
+2. **One tool**: the levels B − r × (B − A) at 23.6, 38.2, 50, 61.8, 65, 70.5 and 78.6 %, and the
+   extensions 127.2 % and 161.8 % beyond B.
+3. **The zone is 61.8–78.6 %.** Sources split four ways (38.2–61.8 classical, 50–61.8 the most cited,
+   61.8–65 the golden pocket, 62–79 ICT's OTE). This one is **forced by the stop and the target, not
+   the most-cited zone**: with the stop beyond 100 % and the owner's 1:3, only entries at about 60 %
+   or deeper can reach 3R before the 161.8 % extension.
+4. **What ends a leg**: a 1-hour or 15-minute **close** beyond A voids it (a wick does not); price back
+   at B after the zone was reached expires it; a newer break replaces it. A 1-hour break the other way
+   that stays beyond A does **not** end it: A is the protected point, swings inside the impulse are
+   internal structure.
+5. **The entry**: a 15-minute **pin bar**, **engulfing candle** or **change of character** (within 8
+   candles of the zone) closing inside the zone or just above it, not deeper than 78.6 %, with the
+   4-hour structure, and **at least one other level in the zone** (every source: a lone Fib level is
+   weak) — a support/resistance zone, a 1-hour demand (supply) zone first touched by this pullback, the
+   level the break broke, the 1-hour EMA20 or EMA50, or a live trendline of the trendline strategy;
+   the note names each.
+6. **The stop**: beyond A plus 0.2 ATR, at least 0.75 ATR away (else no setup, never widened); no
+   upper limit in 15-minute ATR — the structural stop is the method's, and the leg cap bounds it
+   (ours). **Target 3R, only when that is not beyond the 161.8 % extension.** The note also shows 0 %
+   and 127.2 % in R.
+
+**Evidence:** Fibonacci ratios alone have not been shown to matter: 40,243 FX corrections had no peaks
+at the Fib levels, and only 17 % went deeper than 61.8 % (forexop; Merrill). Any edge comes from the
+trend, the structure, the confirmation and the confluence. **This strategy has not been tested.**
+
+### How often they fire (occurrence counts, not results)
+
+**These are counts of how often the rules fire, not results: no outcome, no R, no win rate was
+measured.** OANDA gold candles to 9 December 2026 07:00 UTC, read as the scanner reads them (its
+windows of 500 fifteen-minute, 1,000 one-hour, 300 daily and 300 four-hour candles at every
+15-minute close; the newest candle only), with the new-exit gate lifted so history can be read, and
+the send rules applied (one open setup per strategy until its stop, its target or its five hours; the
+re-entry rule; one attempt per line / leg).
+
+| Setups that would have been sent | 5 years | 1 year | 3 months | 2 weeks | 1 week |
+|---|---|---|---|---|---|
+| Trendline touch | 142 (2.4 a month) | 78 (6.5 a month) | 20 | 2 | 1 |
+| Fibonacci retracement | 198 (3.3 a month) | 52 (4.3 a month) | 15 | 2 | 1 |
+
+- **Trendline touch:** 146 distinct lines gave a setup candle in five years (a line already sent, or
+  the same line on the chart as one already sent, gives none); 4 were not sent because a setup was
+  followed or by the re-entry rule. 111 of the 142 were 3rd touches, 31 4th; pin bar 68, close beyond
+  the touch candle 46, engulfing 28; 75 buys, 67 sells. By year: 7, 3, 12, 48 and 72 (2022 to 2026) —
+  most of them in the last two years.
+- **Fibonacci retracement:** 198 legs (540 setup candles: a leg often gives several, and only the
+  first is sent); pin bar 121, engulfing 74, change of character 3; 108 buys, 90 sells; the median
+  close at 67.6 % of the leg, the median stop 2.8 fifteen-minute ATR away (one in ten over 5.2). By
+  year: 28, 24, 52, 46 and 48.
+- **No repaint:** over the last three months, every candle's read on the scan of its own close equals
+  its read on the next scan (the window moved on by one candle) — 7,201 candles to 9 December 2026, no
+  setup appeared, disappeared or changed (left aside: the window-relative candle numbers, a 15-minute
+  ATR differing in its 15th decimal, and twice the B time of a leg already void once its hour left
+  the five-day 15-minute window); and in the hand-built checks
+  every candle's read from the candles up to it equals its read from the whole series. A Fibonacci leg
+  is walked on the 15-minute candles for every hour the scan's 15-minute window covers (1-hour candles
+  only for older hours), so "zone reached", B and the expiry never change when an hour closes.
+
+### What the owner should know
+
+- **SOUL.md rule 1** says one trade at a time; the owner's brief of 8 December says one open setup
+  per strategy — up to three at once. The build follows the brief; rule 1 is the owner's to update.
+- **The old copy of the site ("tori-v3")** still writes `fibonacci` rows with no variant into the
+  same table. These rules never read them (every query filters by the key prefix), but the copy
+  settles every open row by its own 15-minute rules; the one-minute check normally ends a setup first
+  (within five hours), but when it is late the copy's result stands. Only stopping the copy fixes that.
+- Expect **few Fibonacci setups** (about 1 correction in 6 reaches 61.8 %, and the 3R-within-161.8 %
+  rule removes more).
 
 ## Four ways gold is usually traded, tested
 
@@ -736,6 +1097,10 @@ five years, but a lower win rate, a deeper drawdown and up to three trades open 
 is in the git history (`lib/analysis/trendline.ts`, `lib/analysis/zones.ts`, `lib/strategies.ts`).
 
 ## Bitcoin (BTC/USD): a separate system, shown on its own page
+
+> **Old rules: not live from `BTC_AI_FROM`.** From that moment the AI decides Bitcoin's trades (see
+> [Bitcoin AI trades](#bitcoin-ai-trades-from-btc_ai_from)); the day-break rules below announce no new
+> trade, and the ones announced before it are followed to their end.
 
 The **Bitcoin** page (`/btc`, also the BTC/USD button on the dashboard) shows a second system
 with its own rules: the page reads the rules on live candles and shows what they are waiting
@@ -1085,12 +1450,16 @@ npx tsx --env-file=.env.local scripts/backtest.ts --save     # …and stored for
 npx tsx --env-file=.env.local scripts/backtest.ts --fixed    # today's meter length for all five years — knows the future, for checking the code only
 npx tsx --env-file=.env.local scripts/backtest.ts --15min    # trades followed on 15-minute candles, the stop moved at the next candle (as before 27 November 2026)
 npx tsx --env-file=.env.local scripts/backtest.ts --target=3 # one fixed target ratio for every trade instead of the quarterly picks — a test, never stored
+npx tsx --env-file=.env.local scripts/backtest.ts --exit=new # one exit for every trade (new = no profit lock, five hours, 1:3; old = the profit lock and the quarterly picks) — a test, never stored
 npx tsx --env-file=.env.local scripts/backtest.ts --dump=.cache/target-pick/run.json   # also write the trades and every setup as JSON, for the target pick (scripts/target-pick/README.md)
 ```
 
 Without a flag every trade has the target picked for its quarter
 ([the target](#the-target-the-best-ratio-picked-from-the-past-7-december-2026)), in the meter's
-shadow trades and in the choice of the stop rule too. **The table below, and the results stored
+shadow trades and in the choice of the stop rule too, and **the exit it had live**: a setup entered
+from `NO_LOCK_LIVE_FROM` (9 December 2026) on has no profit lock, one entered before has the lock
+([No profit lock](#no-profit-lock-9-december-2026)); every trade is closed after five hours if neither
+level is hit. Each line gives R and pips. **The table below, and the results stored
 for the Backtests page, are from before that change** — the fixed 1:3 target (structure-scalp-v12),
 at a flat cost. The page says so above its tables. They stay until the owner approves storing a
 run of the rules as they are now (`--save`); nothing has been stored since the change.
@@ -1190,7 +1559,10 @@ In pips: five years +26,989, one year +17,738, three months +4,603, two weeks +2
 ```bash
 npx tsx --tsconfig tsconfig.json --env-file=.env.local scripts/audit-live.ts   # the LIVE site against the provider's raw candles and a calculation written from scratch: candles, swings and labels, breaks of structure, moving averages, day levels, entry and stop levels, the Bitcoin page (51 checks)
 npx tsx --tsconfig tsconfig.json scripts/verify-btc.ts     # the Bitcoin system: the 4-hour chart, yesterday's levels, the trend line, entry, stop, exits, one trade at a time, and that the page reads what the backtest reads
-npx tsx --tsconfig tsconfig.json scripts/verify-trend.ts   # swings, structure, filters, support/resistance, supply/demand, oversized candles, entries (the pullback among them), stop, the target picked each quarter, profit lock, the stop moved within minutes, backtest, settlement, send rules, duplicates
+npx tsx --tsconfig tsconfig.json scripts/verify-trend.ts   # swings, structure, filters, support/resistance, supply/demand, oversized candles, entries (the pullback among them), stop, the target picked each quarter, profit lock, the stop moved within minutes, backtest, settlement, send rules, duplicates; the three strategies' identity, own rows, notes and follow
+npx tsx --tsconfig tsconfig.json scripts/verify-trendline.ts   # the trendline touch on hand-built markets: the line's points and drawing rules, lineAtTime, touches, the touch read, the rejection candles, stop, target, the mirror, no look-ahead
+npx tsx --tsconfig tsconfig.json scripts/verify-fib.ts     # the Fibonacci retracement on hand-built markets: the leg, B, levels, size, void/expired/replaced, the zone, each confluence, the triggers, stop, target inside 161.8 %, one attempt per leg, the mirror, no look-ahead
+npx tsx --tsconfig tsconfig.json --env-file=<file with OANDA_API_KEY> scripts/audit-drawings.ts   # real candles, read-only: every line and leg the two strategies draw now, every setup they would flag in the scan's window, and the repaint check — no outcomes
 ```
 
 ## Routes
@@ -1201,7 +1573,7 @@ npx tsx --tsconfig tsconfig.json scripts/verify-trend.ts   # swings, structure, 
 - `/backtests` — stored backtest runs of the live rules and the quick run
 - `/login` — Supabase auth
 - `/api/candles` — OANDA candle proxy (key stays server-side)
-- `/api/analysis` — everything the chart draws, from the same code the scanner runs (`&to=<ISO time>` for a past moment)
+- `/api/analysis` — everything the chart draws, from the same code the scanner runs (`&to=<ISO time>` for a past moment): the trend scalp's read, and since 9 December 2026 the trendline and Fibonacci reads (the lines as points at the candles of the view shown, the leg and its levels) and the stored drawings of their open setups. `/?focus=trendline|fibonacci` opens the 1-hour chart with that drawing on
 - `/api/btc` — everything the Bitcoin page shows, from the code its backtest runs
 - `/api/scan` — run a scan (GET = scheduled, POST = dashboard)
 - `/api/watch` — the one-minute check of the open trade (GET, scheduled every minute)

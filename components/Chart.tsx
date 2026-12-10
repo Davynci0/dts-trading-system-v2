@@ -222,6 +222,11 @@ export default function Chart({
   const drawingsRaw = useSyncExternalStore(subscribeDrawings, () => readDrawings(drawingsKey), () => "[]");
   const drawings = useMemo(() => parseDrawings(drawingsRaw), [drawingsRaw]);
   const timeMap = useMemo(() => new TimeMap(candles.map((c) => c.time), TF_SECONDS[timeframe] ?? 900), [candles, timeframe]);
+  /** the latest map, read by the overlay at each draw (its AI trendline sits at any moment, not only a candle's open) */
+  const timeMapRef = useRef(timeMap);
+  useEffect(() => {
+    timeMapRef.current = timeMap;
+  }, [timeMap]);
 
   // the latest values, for the chart's own event handlers (set up once). The tool and the
   // first point change in the same place as their state, never from an effect: an effect
@@ -488,9 +493,13 @@ export default function Chart({
       (overlay.sdZones?.length ?? 0) > 0 ||
       (overlay.emas?.length ?? 0) > 0 ||
       (overlay.quiet?.length ?? 0) > 0 ||
+      (overlay.ai?.length ?? 0) > 0 ||
+      (overlay.trendlines?.length ?? 0) > 0 ||
+      (overlay.fibs?.length ?? 0) > 0 ||
+      overlay.aiDraw != null ||
       overlay.dayLevels != null;
     if (has) {
-      const p = new OverlayPrimitive(overlay);
+      const p = new OverlayPrimitive(overlay, () => timeMapRef.current);
       series.attachPrimitive(p);
       overlayRef.current = p;
     }

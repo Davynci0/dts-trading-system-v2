@@ -3,6 +3,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { isLiveSignal } from "@/lib/types";
 import { chartPath, SITE_URL } from "@/lib/site";
 import { GRADE_A_CONFIRMATIONS } from "@/lib/analysis/grade";
+import { NO_LOCK_SENTENCE } from "@/lib/analysis/lock";
 
 /**
  * The phone notice: Web Push to every device that installed the app and
@@ -177,13 +178,41 @@ export function setupNotice(s: { id: string; direction: "long" | "short"; close:
   };
 }
 
+/**
+ * The notice of a trendline-touch or Fibonacci-retracement setup (since 9
+ * December 2026): one push, no repeats, with the strategy's name and "not
+ * tested" — those strategies have no backtest, so no grade. Tapping it opens
+ * the chart of that moment on the strategy's drawing.
+ */
+export function strategyNotice(s: { id: string; strategy: "trendline" | "fibonacci"; direction: "long" | "short"; close: number; closedAt: number; trigger: string }): AlarmPayload {
+  const at = new Date(s.closedAt * 1000).toISOString().slice(11, 16);
+  return {
+    kind: "setup",
+    title: `Potential setup — gold, ${s.direction === "long" ? "buy" : "sell"} side · ${s.strategy === "trendline" ? "Trendline touch" : "Fibonacci"}`,
+    body: `${s.trigger[0].toUpperCase()}${s.trigger.slice(1)} ${s.strategy === "trendline" ? "at a 1-hour trendline" : "in the 61.8–78.6 % zone"}. Candle closed ${at} UTC at ${px(s.close)}. Not tested. A flag for your own analysis, not a trade.`,
+    tag: `setup-${s.id}`,
+    url: chartPath(s.closedAt, s.strategy),
+  };
+}
+
+/**
+ * The notice of an AI trade (AI-led design §4.5, since AI_LED_FROM): one calm push per trade, no repeats, nothing
+ * to acknowledge — the same as a setup notice. The words are made by lib/ai-led/messages.ts (noticeWords); tapping
+ * it opens the market's LIVE page, where the open AI trade is drawn (a past moment, "?asOf=", draws no AI trade).
+ */
+export function aiTradeNotice(s: { id: string; title: string; body: string; closedAt: number; /** the page to open (default: the live gold chart) */ url?: string }): AlarmPayload {
+  return { kind: "setup", title: s.title, body: s.body, tag: `ai-trade-${s.id}`, url: s.url ?? "/" };
+}
+
 /** The alarm text of a trade (not sent since 7 December 2026). */
 export function tradeAlarm(s: { id: string; direction: "long" | "short"; entry: number; stop_loss: number; take_profit: number; tp_basis?: string | null }, n: number): AlarmPayload {
   const later = /touches \+1R/.test(s.tp_basis ?? "");
+  // a row sent since NO_LOCK_LIVE_FROM has no profit lock: the stop stays where it is
+  const fixed = (s.tp_basis ?? "").includes(NO_LOCK_SENTENCE);
   return {
     kind: "trade",
     title: `${n > 1 ? `(${n}/${ALARM_REPEATS}) ` : ""}🚨 TRADE OPEN — ${s.direction === "long" ? "BUY" : "SELL"} GOLD`,
-    body: `Entry ${px(s.entry)} · Stop ${px(s.stop_loss)} · Target ${px(s.take_profit)} · ${later ? "later stop: move it at +1R" : "fast stop: move it at +0.4R"}. Tap to stop the alarm.`,
+    body: `Entry ${px(s.entry)} · Stop ${px(s.stop_loss)} · Target ${px(s.take_profit)} · ${fixed ? "no profit lock: the stop stays where it is; closed after 5 hours" : later ? "later stop: move it at +1R" : "fast stop: move it at +0.4R"}. Tap to stop the alarm.`,
     tag: `trade-${s.id}`,
     url: "/",
     signalId: s.id,

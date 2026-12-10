@@ -4,5 +4,10 @@
  */
 export const SITE_URL = "https://dts-trading-system-v2.vercel.app";
 
-/** The dashboard with the chart as it stood when a 15-minute candle closed (`closedAt`, epoch seconds). */
-export const chartPath = (closedAt: number): string => `/?asOf=${new Date(closedAt * 1000).toISOString().replace(".000Z", "Z")}`;
+/**
+ * The dashboard with the chart as it stood when a 15-minute candle closed
+ * (`closedAt`, epoch seconds). `focus` opens it on the 1-hour chart with that
+ * strategy's drawing on (the trendline and Fibonacci notes).
+ */
+export const chartPath = (closedAt: number, focus?: "trendline" | "fibonacci"): string =>
+  `/?asOf=${new Date(closedAt * 1000).toISOString().replace(".000Z", "Z")}${focus ? `&focus=${focus}` : ""}`;

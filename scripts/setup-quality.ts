@@ -62,7 +62,8 @@ async function main() {
   // the stop rule, chosen quarter by quarter from the past only — exactly as the live backtest chooses it
   const options: { name: string; lock?: (t: number) => ProfitLock }[] = [{ name: "fast" }, ...METER_LENGTHS.map((d) => ({ name: `meter ${d}`, lock: meterOf(ledger, d).lock }))];
   const cost = tradeCost(PAIR);
-  const past = options.map((o) => TREND_METER_OFFSETS.flatMap((off) => runTrendBacktest({ ...base, m15: charts[off], from: MEMORY_START, minutes: minuteOf, lock: o.lock })));
+  // (the choice of the stop rule measures the profit lock itself: always the old exit, as it was made live)
+  const past = options.map((o) => TREND_METER_OFFSETS.flatMap((off) => runTrendBacktest({ ...base, m15: charts[off], from: MEMORY_START, minutes: minuteOf, lock: o.lock, exit: () => "old" })));
   const picks: number[] = [];
   for (let k = 0; START + k * STEP < END; k++) {
     const cut = START + k * STEP;

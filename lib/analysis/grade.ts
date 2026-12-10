@@ -31,7 +31,7 @@ export type AiVerdict = "supports" | "rejects" | "skipped" | "error" | null | un
 /** Confirmations a setup needs before the AI's approval can make it grade A. */
 export const GRADE_A_CONFIRMATIONS = 5;
 
-/** Of 100 setups with no stop moved, how many reached a level before the first level: with five or more confirmations, with fewer, and all together. */
+/** Of 100 setups with no stop moved, how many reached a level before the first level within five hours (the test's follow): with five or more confirmations, with fewer, and all together. */
 export interface GradeRate {
   enough: number;
   short: number;
@@ -67,14 +67,17 @@ export function setupGrade(met: number, ai: AiVerdict): SetupGrade | null {
 /**
  * What the test found for the setup's own ratio, in words — the rate of the
  * level the note shows, never an average over other ratios. For a ratio that
- * was not measured it says so and gives the +1R figures.
+ * was not measured it says so and gives the +1R figures. The test followed
+ * each setup with no stop moved for five hours, so the words say "within five
+ * hours" — which is exactly the exit of a setup since NO_LOCK_LIVE_FROM (no
+ * profit lock, closed after five hours): the rates describe its own record.
  */
 export function gradeTested(targetR: number): string {
   const at = gradeRate(targetR);
   const one = GRADE_TEST[1];
   return at
-    ? `In the five-year test, setups with ${GRADE_A_CONFIRMATIONS} or more confirmations reached a ${targetLabel(targetR)} level about ${at.enough} times in 100, those with fewer about ${at.short}`
-    : `In the five-year test, setups with ${GRADE_A_CONFIRMATIONS} or more confirmations reached a 1:1 level about ${one.enough} times in 100, those with fewer about ${one.short}; a ${targetLabel(targetR)} level was not measured`;
+    ? `In the five-year test, setups with ${GRADE_A_CONFIRMATIONS} or more confirmations reached a ${targetLabel(targetR)} level within five hours about ${at.enough} times in 100, those with fewer about ${at.short}`
+    : `In the five-year test, setups with ${GRADE_A_CONFIRMATIONS} or more confirmations reached a 1:1 level within five hours about ${one.enough} times in 100, those with fewer about ${one.short}; a ${targetLabel(targetR)} level was not measured`;
 }
 
 /**

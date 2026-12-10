@@ -1,8 +1,8 @@
 import type { createAdminClient } from "@/lib/supabase/admin";
 import { fetchCandles } from "@/lib/oanda";
 import { TREND_LOCK_ACT_SECONDS, TREND_MAX_HOLD_BARS } from "@/lib/analysis/trend";
-import { FAST_LOCK, lockOf, type ProfitLock } from "@/lib/analysis/lock";
-import { strategyOf } from "@/lib/types";
+import { FAST_LOCK, holdBarsOf, lockOf, type ProfitLock } from "@/lib/analysis/lock";
+import { aiStrategyOf, strategyOf } from "@/lib/types";
 
 export interface SettleInput {
   direction: "long" | "short";
@@ -27,7 +27,7 @@ const CANDLE_MS = 15 * 60 * 1000;
 /** A trade of a removed strategy that has a fixed stop and target is closed at market after this many 15-minute candles (five trading days). */
 const LEGACY_MAX_HOLD_BARS = 480;
 
-export { lockOf, lockSentence, LATE_LOCK, type ProfitLock } from "@/lib/analysis/lock";
+export { holdBarsOf, lockOf, lockSentence, LATE_LOCK, type ProfitLock } from "@/lib/analysis/lock";
 /** The fast stop: the lock a trade has unless its signal says otherwise. */
 export const LIVE_LOCK: ProfitLock = FAST_LOCK;
 
@@ -107,6 +107,10 @@ export type MinuteExit = "stop" | "lock" | "target" | "time";
  *    stop" message went out plus the time to act on it. Until a message has
  *    gone out the stop stays where it was, whatever price has touched.
  *
+ * `lock` null = no profit lock (a gold setup since NO_LOCK_LIVE_FROM): the
+ * stop stays where it is and no touch is ever recorded; the time limit holds
+ * as before.
+ *
  * `minutes` may end with the candle still forming. `now` (epoch seconds) is
  * needed to close a trade on the clock when no later candle has arrived yet.
  * Returns the settlement, or null while the trade is open; where the stop
@@ -115,14 +119,14 @@ export type MinuteExit = "stop" | "lock" | "target" | "time";
 export function followTradeMinutes(
   s: SettleInput,
   minutes: { time: number; open: number; high: number; low: number; close: number }[],
-  opts: { lock: ProfitLock; maxHoldBars?: number; delaySeconds?: number; movedAt?: number | null; now?: number; /** seconds after the quarter hour at which the trade's 15-minute candles start (0 on the usual chart) */ gridOffset?: number }
+  opts: { lock: ProfitLock | null; maxHoldBars?: number; delaySeconds?: number; movedAt?: number | null; now?: number; /** seconds after the quarter hour at which the trade's 15-minute candles start (0 on the usual chart) */ gridOffset?: number }
 ): { settlement: Settlement | null; stop: number; how: MinuteExit | null; touchedAt: number | null } {
   const maxHoldBars = opts.maxHoldBars ?? TREND_MAX_HOLD_BARS;
   const long = s.direction === "long";
   const dir = long ? 1 : -1;
   const risk = Math.abs(s.entry - s.stop_loss);
-  const lockTrigger = s.entry + dir * opts.lock.at * risk;
-  const lockStop = s.entry + dir * opts.lock.to * risk;
+  const lockTrigger = opts.lock ? s.entry + dir * opts.lock.at * risk : NaN;
+  const lockStop = opts.lock ? s.entry + dir * opts.lock.to * risk : NaN;
   const r = (price: number) => (risk > 0 ? (dir * (price - s.entry)) / risk : 0);
   let stop = s.stop_loss;
   let movedAt = opts.movedAt ?? null;
@@ -142,7 +146,7 @@ export function followTradeMinutes(
       bucket = b;
       bars++;
     }
-    if (movedAt != null && c.time >= movedAt && dir * (lockStop - stop) > 0) stop = lockStop;
+    if (opts.lock && movedAt != null && c.time >= movedAt && dir * (lockStop - stop) > 0) stop = lockStop;
     if (long ? c.low <= stop : c.high >= stop) {
       const price = long ? Math.min(stop, c.open) : Math.max(stop, c.open);
       return { settlement: { outcome: r(price) > 0 ? "win" : "loss", r: risk > 0 ? r(price) : -1, hitTime: c.time, hitPrice: price }, stop, how: stop === s.stop_loss ? "stop" : "lock", touchedAt };
@@ -150,7 +154,7 @@ export function followTradeMinutes(
     if (long ? c.high >= s.take_profit : c.low <= s.take_profit) {
       return { settlement: { outcome: "win", r: risk > 0 ? Math.abs(s.take_profit - s.entry) / risk : 0, hitTime: c.time, hitPrice: s.take_profit }, stop, how: "target", touchedAt };
     }
-    if (touchedAt == null && (long ? c.high >= lockTrigger : c.low <= lockTrigger)) {
+    if (opts.lock && touchedAt == null && (long ? c.high >= lockTrigger : c.low <= lockTrigger)) {
       touchedAt = c.time;
       if (movedAt == null && opts.delaySeconds != null) movedAt = c.time + opts.delaySeconds;
     }
@@ -227,12 +231,20 @@ interface Row extends Omit<SettleInput, "firedAt"> {
 let lastRun = 0;
 
 /**
- * Settles every open signal. A trade of the live rules is followed minute by
- * minute (followTradeMinutes): the touch of the lock trigger is recorded on the
- * row as soon as it is seen, and the trade is then scored with the stop moved
- * from that record on. Nothing is sent — since 7 December 2026 the record is
+ * Settles every open signal. A trade of the live rules (any of the three gold
+ * strategies: their rows carry the same exit sentences) is followed minute by
+ * minute (followTradeMinutes) with the stop rule and the time limit its row
+ * was sent with (lockOf, holdBarsOf): for a trade with a profit lock the touch
+ * of the lock trigger is recorded on the row as soon as it is seen, and the
+ * trade is then scored with the stop moved from that record on; a trade sent
+ * since NO_LOCK_LIVE_FROM has no lock, so nothing is recorded on it but its
+ * end, at its stop, its target or after its five hours. Nothing is sent — since 7 December 2026 the record is
  * kept silently, "as if taken". Anything else, and a live trade whose minute
- * candles cannot be read, is followed on 15-minute candles as before.
+ * candles cannot be read, is followed on 15-minute candles as before — except
+ * an AI trade (lib/ai-led), which starts inside a 15-minute candle: it waits
+ * for its minute candles while they reach back to its entry, and its held
+ * time is counted from its own entry (aiGridOffset), its end stored as the
+ * real moment (aiEndTime).
  * Throttled so polling the feed doesn't hammer OANDA.
  *
  * `fast` is the one-minute check (/api/watch): only the open trades of the
@@ -255,8 +267,12 @@ export async function scoreOpenSignals(
     .limit(100);
   if (error || !data?.length) return 0;
 
-  /** a trade of the live rules, which is followed minute by minute */
-  const isLive = (r: Row) => r.trail_distance == null && strategyOf(r) === "trend";
+  /**
+   * a trade of the live rules — the trend scalp, the trendline touch or the Fibonacci retracement (told apart by the
+   * variant's prefix, never by the name alone) — or, since AI_LED_FROM, a trade the AI decided ("ai:" key, read back by
+   * aiStrategyOf): followed minute by minute with the stop rule and the time close its row was stored with
+   */
+  const isLive = (r: Row) => r.trail_distance == null && (strategyOf(r) !== null || aiStrategyOf(r) !== null);
   const byPair = new Map<string, Row[]>();
   for (const r of data as Row[]) {
     if (opts.fast && !isLive(r)) continue;
@@ -296,26 +312,37 @@ export async function scoreOpenSignals(
     for (const r of rows) {
       const firedAt = new Date(r.created_at).getTime();
       let res: Settlement | null;
+      const ai = aiStrategyOf(r) !== null;
       if (byMinute(r)) {
         // the moved stop counts from the minute the touch was recorded, plus the time the backtest allows to act on it
         const sentAt = r.trail_stop != null && r.trail_checked_at ? Date.parse(r.trail_checked_at) / 1000 : null;
         const lock = lockOf(r.tp_basis);
         const followed = followTradeMinutes({ ...r, firedAt }, minutes!, {
           lock,
+          maxHoldBars: holdBarsOf(r.tp_basis),
           movedAt: sentAt != null ? Math.floor(sentAt / 60) * 60 + TREND_LOCK_ACT_SECONDS : null,
           now: Date.now() / 1000,
+          // an AI trade starts inside a 15-minute candle: its held quarter-hours are counted from its own entry, so the
+          // time close comes exactly 5 hours (or 72 hours of trading) after it — never up to 14 minutes early
+          ...(ai ? { gridOffset: aiGridOffset(firedAt) } : {}),
         });
         res = followed.settlement;
         // price has touched the lock trigger of a trade that is still open: record it once, silently
-        if (!res && followed.touchedAt != null && r.trail_stop == null) {
+        if (!res && lock && followed.touchedAt != null && r.trail_stop == null) {
           const dir = r.direction === "long" ? 1 : -1;
           const lockStop = r.entry + dir * lock.to * Math.abs(r.entry - r.stop_loss);
           await supabase.from("signals").update({ trail_stop: lockStop, trail_checked_at: new Date().toISOString() }).eq("id", r.id).is("trail_stop", null).select("id");
         }
-        // stored as the open of the 15-minute candle that closed the trade, as the send rules read it
-        if (res?.hitTime != null) res = { ...res, hitTime: Math.floor(res.hitTime / (CANDLE_MS / 1000)) * (CANDLE_MS / 1000) };
+        // stored as the open of the 15-minute candle that closed the trade, as the send rules read it — an AI trade's as
+        // the real moment (the minute that reached its stop or target; for the time close, the end of its last quarter-hour)
+        if (res?.hitTime != null) res = { ...res, hitTime: ai ? aiEndTime(res) : Math.floor(res.hitTime / (CANDLE_MS / 1000)) * (CANDLE_MS / 1000) };
       } else if (!candles.length) {
         continue;
+      } else if (ai) {
+        // an AI trade whose minute candles could not be read: never the candle of its entry (aiOn15m)
+        const followed = aiOn15m({ ...r, firedAt }, candles, Date.now());
+        if (followed === "wait") continue;
+        res = followed;
       } else if (r.trail_distance != null) {
         const followed = settleTrailing(
           { direction: r.direction, entry: r.entry, stop_loss: r.stop_loss, trail_distance: r.trail_distance, take_profit: r.take_profit, trail_stop: r.trail_stop ?? r.stop_loss, checkedAt: startOf(r) },
@@ -326,12 +353,14 @@ export async function scoreOpenSignals(
           .from("signals")
           .update({ trail_stop: followed.trailStop, ...(res ? {} : { trail_checked_at: new Date(followed.checkedAt).toISOString() }) })
           .eq("id", r.id);
-      } else if (strategyOf(r) === "trend") {
+      } else if (strategyOf(r) !== null || aiStrategyOf(r) !== null) {
+        // the stop rule and the time limit the row was sent with (no profit lock since NO_LOCK_LIVE_FROM; the trendline and
+        // Fibonacci rows are stored with the same sentences) — never the five-day close of the removed strategies
         const lock = lockOf(r.tp_basis);
-        const followed = followTrade({ ...r, firedAt }, candles, { maxHoldBars: TREND_MAX_HOLD_BARS, lock });
+        const followed = followTrade({ ...r, firedAt }, candles, { maxHoldBars: holdBarsOf(r.tp_basis), lock });
         res = followed.settlement;
         // the profit lock has moved the stop of a trade that is still open: record it once, silently
-        if (!res && followed.stop !== r.stop_loss && r.trail_stop == null) {
+        if (!res && lock && followed.stop !== r.stop_loss && r.trail_stop == null) {
           await supabase.from("signals").update({ trail_stop: followed.stop }).eq("id", r.id).is("trail_stop", null).select("id");
         }
       } else {
@@ -355,6 +384,33 @@ export async function scoreOpenSignals(
 
 /** A trade of the live rules lasts five hours: minute candles are not read further back than this. */
 const MINUTE_REACH_MS = 6 * 24 * 3600 * 1000;
+/** an AI trade waits for its minute candles until this long before they stop reaching back to its entry */
+const AI_WAIT_MARGIN_MS = 3600 * 1000;
+
+/**
+ * Where an AI trade's 15-minute buckets start, in seconds after the quarter hour: at its own entry (its `created_at`
+ * is a whole minute — the minute after the price was read, or a limit's fill minute + 60 s). Pure.
+ */
+export const aiGridOffset = (firedAtMs: number): number => (((Math.floor(firedAtMs / 60_000) * 60) % 900) + 900) % 900;
+/**
+ * An AI trade on the 15-minute candles (its minute candles could not be read). The candle it was entered in also holds
+ * prices from before the entry (and, for a limit, its fill minute), which must never be scored. While the minute
+ * candles still reach back to its entry it waits for them ("wait": the next run reads them again); past that reach,
+ * only the whole candles after its entry are scored, its held candles counted from the first of them. The settlement's
+ * `hitTime` is the end moment as stored (aiEndTime). Pure.
+ */
+export function aiOn15m(s: SettleInput & { tp_basis: string | null }, candles: { time: number; open: number; high: number; low: number; close: number }[], nowMs: number): Settlement | null | "wait" {
+  if (s.firedAt > nowMs - MINUTE_REACH_MS + AI_WAIT_MARGIN_MS) return "wait";
+  const after = candles.filter((c) => c.time * 1000 >= s.firedAt);
+  const res = followTrade(s, after, { maxHoldBars: holdBarsOf(s.tp_basis), lock: lockOf(s.tp_basis) }).settlement;
+  return res ? { ...res, hitTime: aiEndTime(res) } : null;
+}
+
+/**
+ * The moment an AI trade ended, as stored in `outcome_at` (the close line's "held" time is read from it): the minute
+ * that reached its stop or target, or — for the time close — the end of its last held quarter-hour. Pure.
+ */
+export const aiEndTime = (s: Settlement): number => (s.outcome === "expired" ? (s.hitTime ?? 0) + CANDLE_MS / 1000 : s.hitTime ?? 0);
 
 /** 1-minute candles from `fromMs` to now, the forming one included, paged — and where they really start. */
 async function fetchM1Since(pair: string, fromMs: number) {

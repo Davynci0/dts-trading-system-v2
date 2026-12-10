@@ -1,6 +1,6 @@
 "use client";
 
-import { lockOf } from "@/lib/analysis/lock";
+import { holdBarsOf, lockOf, NEW_EXIT_WORDS } from "@/lib/analysis/lock";
 import { targetLabel, targetROfRow } from "@/lib/analysis/target";
 import { strategyOf, type Signal } from "@/lib/types";
 import { entryLines, isSwingLevel } from "@/lib/display/gold";
@@ -39,6 +39,8 @@ export interface TrendSummary {
   /** … the day the next pick is due (YYYY-MM-DD), whether it is overdue, and the years of trades a pick is made from */
   targetNextDue?: string;
   targetOverdue?: boolean;
+  /** the ratio in force is the owner's own choice, not a quarterly pick */
+  targetOwner?: boolean;
   targetMemoryYears?: number;
   /** the profit lock, in R: at `lockAtR` in favour the stop moves to `lockToR` in profit */
   lockAtR: number;
@@ -60,6 +62,8 @@ export interface TrendSummary {
   candleAtr: number | null;
   maxCandleAtr: number;
   sdAheadR: number;
+  /** the exit of a setup entered now (lib/analysis/lock.ts): "new" = no profit lock, the stop stays where it is; "old" = the profit lock. Closed after `holdHours` either way */
+  exit?: "new" | "old";
   holdHours: number;
   readAt: number;
   setup: { direction: "long" | "short"; entry: number; stopLoss: number; takeProfit: number; trigger: string; lockTrigger: number; lockStop: number } | null;
@@ -73,7 +77,8 @@ const shape = (t: number) => (t === 1 ? "bullish" : t === -1 ? "bearish" : "not 
  * The system at a glance: what it is waiting for in one sentence, the six
  * trend confirmations and the four entries (always in view — a phone shows no
  * hover text), the conditions that are still missing, and the setup it is
- * following silently ("as if taken") with the time that record has left. The
+ * following silently ("as if taken") with its exit — its profit lock, none
+ * since NO_LOCK_LIVE_FROM, and the time that record has left. The
  * other conditions already met, the levels and the rules are folded away.
  */
 export default function TrendTracker({ trend, signals, price, digits = 2 }: { trend: TrendSummary | null; signals: Signal[]; price: number | null; digits?: number }) {
@@ -100,6 +105,10 @@ export default function TrendTracker({ trend, signals, price, digits = 2 }: { tr
   const sixCheck = trend?.checks.find((c) => c.label.startsWith("Trend confirmations")) ?? null;
   const entryCheck = trend?.checks.find((c) => c.label.startsWith("Entry:")) ?? null;
   const entries = trend && trend.dailyTrend !== 0 ? entryLines(up, trend, px) : [];
+  // the open record's own exit, as its row was stored: its profit lock (null = none) and its time limit in 15-minute candles
+  const openLock = open ? lockOf(open.tp_basis) : null;
+  const openHoldBars = open ? holdBarsOf(open.tp_basis) : 0;
+  const newExit = trend?.exit === "new";
 
   return (
     <div className="rounded-lg border border-neutral-800 bg-neutral-900 p-4">
@@ -178,15 +187,17 @@ export default function TrendTracker({ trend, signals, price, digits = 2 }: { tr
               </div>
               {open.trail_stop != null ? (
                 <div className="mt-0.5 font-mono text-emerald-300">The record&apos;s level moved from {px(open.stop_loss)} — it now ends in profit</div>
-              ) : (
+              ) : openLock ? (
                 <div className="mt-0.5 text-[10px] text-neutral-400">
-                  At {px(open.entry + (open.direction === "long" ? 1 : -1) * lockOf(open.tp_basis).at * Math.abs(open.entry - open.stop_loss))} the record moves its level to{" "}
-                  {px(open.entry + (open.direction === "long" ? 1 : -1) * lockOf(open.tp_basis).to * Math.abs(open.entry - open.stop_loss))}, the way the backtest does
+                  At {px(open.entry + (open.direction === "long" ? 1 : -1) * openLock.at * Math.abs(open.entry - open.stop_loss))} the record moves its level to{" "}
+                  {px(open.entry + (open.direction === "long" ? 1 : -1) * openLock.to * Math.abs(open.entry - open.stop_loss))}, the way the backtest does
                 </div>
+              ) : (
+                <div className="mt-0.5 text-[10px] text-neutral-400">No profit lock: the stop stays where it is</div>
               )}
               <div className="mt-0.5 text-[10px] text-neutral-400">
                 {price != null && `Now ${px(price)} · ${(((open.direction === "long" ? 1 : -1) * (price - open.entry)) / Math.abs(open.entry - open.stop_loss)).toFixed(2)}R · `}
-                the record ends by {clock(new Date(open.created_at).getTime() + trend.holdHours * 3600_000)} if neither level is reached
+                the record ends by {clock(new Date(open.created_at).getTime() + openHoldBars * 900_000)} if neither level is reached
               </div>
               <div className="mt-0.5 text-[10px] text-neutral-500">Followed silently, as if taken — a flag for your own analysis, not a trade.</div>
             </div>
@@ -270,7 +281,15 @@ export default function TrendTracker({ trend, signals, price, digits = 2 }: { tr
             <summary className="cursor-pointer text-neutral-400 hover:text-neutral-200">How the rules work</summary>
             <p className="mt-2 text-[11px] leading-relaxed text-neutral-500">
             Read on the 15-minute candle that closed at {clock(trend.readAt * 1000)}. Support/resistance zones are where {trend.srTouches} or more 1-hour swing highs or lows of the last {trend.srDays} days sit together; a candle that has just closed through one is not traded. Nor is a candle {trend.maxCandleAtr} ATR long or longer, or a {up ? "buy with a fresh 1-hour supply" : "sell with a fresh 1-hour demand"} zone less than {trend.sdAheadR}R ahead (a zone is a small base that price left with a strong candle, fresh until price comes back to it). The stop goes just beyond the {up ? "support" : "resistance"} zone behind the entry, or else beyond the {up ? "low" : "high"} of the last two candles
-            {stopSwing != null ? ` (${px(stopSwing)})` : ""}, never closer than {trend.minRiskAtr} ATR or further than {trend.maxRiskAtr} ATR. Take-profit {targetLabel(trend.targetR)} for a setup entered now: every three months the ratio that made the most over the {trend.targetMemoryYears ?? 3} years before is picked for the next three{trend.targetNextDue ? ` (the next pick ${trend.targetOverdue ? "was" : "is"} due ${trend.targetNextDue})` : ""}, and a trade keeps the ratio it was entered with; the stop is moved into profit once price has gone the trade&apos;s way — to +{trend.lockToR}R at +{trend.lockAtR}R (the fast stop), or to +{trend.lateLockToR}R at +{trend.lateLockAtR}R (the later stop) while the rules have made money over the last {trend.meterDays} days; each signal says which, and a message comes within a minute of the touch; closed at market after {trend.holdHours} hours. One trade at a time, and no new trade on the same side within {trend.reentryR}R of the last entry for {trend.reentryMinutes} minutes; about three in four close in profit when the stop is moved within minutes.
+            {stopSwing != null ? ` (${px(stopSwing)})` : ""}, never closer than {trend.minRiskAtr} ATR or further than {trend.maxRiskAtr} ATR. Take-profit {targetLabel(trend.targetR)} for a setup entered now:{" "}
+            {trend.targetOwner
+              ? `the owner's choice, with the profit lock removed, until the ${trend.targetNextDue ? `pick of ${trend.targetNextDue}` : "next quarterly pick"}; from then on, every three months the ratio that made the most over the ${trend.targetMemoryYears ?? 3} years before is picked for the next three`
+              : `every three months the ratio that made the most over the ${trend.targetMemoryYears ?? 3} years before is picked for the next three${trend.targetNextDue ? ` (the next pick ${trend.targetOverdue ? "was" : "is"} due ${trend.targetNextDue})` : ""}`}
+            , and a trade keeps the ratio it was entered with;{" "}
+            {newExit
+              ? `${NEW_EXIT_WORDS}.`
+              : `the stop is moved into profit once price has gone the trade's way — to +${trend.lockToR}R at +${trend.lockAtR}R (the fast stop), or to +${trend.lateLockToR}R at +${trend.lateLockAtR}R (the later stop) while the rules have made money over the last ${trend.meterDays} days; closed at market after ${trend.holdHours} hours.`}{" "}
+            One trade at a time, and no new trade on the same side within {trend.reentryR}R of the last entry for {trend.reentryMinutes} minutes.
             </p>
           </details>
         </>

@@ -20,8 +20,13 @@
  */
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { askReview, parseReview, REVIEW_SYSTEM, reviewCaption, reviewMessage, reviewNote, reviewPrompt, reviewSetup, type ReviewedSetup, type ReviewPicture, type ReviewResult } from "../lib/ai/review";
-import { loadChartCandles, readOf, tryChartPng, type ChartCandles } from "../lib/chart-image";
+import { askReview, parseReview, REVIEW_SYSTEM, reviewCaption, reviewMessage, reviewNote, reviewPrompt, reviewSetup, reviewSystem, type ReviewedSetup, type ReviewPicture, type ReviewResult } from "../lib/ai/review";
+import { buildChartScene, formingHour, loadChartCandles, readOf, tryChartPng, type ChartCandles } from "../lib/chart-image";
+import { lineAtTime, trendlineStateAt } from "../lib/analysis/trendline";
+import { fibPrice, fibStateAt } from "../lib/analysis/fibonacci";
+import { fibDrawing, fibNoteOf, trendlineDrawing, trendlineNoteOf } from "../lib/engine/strategies";
+import { strategyNoteMessage } from "../lib/telegram";
+import { fibMarket, readsAt, trendlineMarket } from "./strategy-market";
 import { closedCandles } from "../lib/analysis/execution";
 import { CAPTION_LIMIT, setupMessage, type SetupNote } from "../lib/telegram";
 import type { Candle } from "../lib/types";
@@ -336,6 +341,81 @@ async function offline() {
       done < deadline && done - t6 < 10_000 && updates[0]?.vision_verdict === "error" && /no answer within \d+ seconds/.test(String(updates[0]?.vision_note)) && tg("sendPhoto").length === 0 && tg("sendMessage").length === 1,
       `${done - t6} ms; ${l6}`
     );
+
+    // the hour still forming, from its 15-minute candles: none when the newest 15-minute candle is in a closed hour, or after a gap
+    {
+      const h = 1_796_000_400;
+      const c = (time: number, open: number, high: number, low: number, close: number): Candle => ({ time, open, high, low, close, volume: 1 });
+      const m15 = [c(h - 900, 9, 10, 8, 9), c(h, 10, 12, 9, 11), c(h + 900, 11, 15, 7, 8)];
+      const f = formingHour(m15, c(h - 3600, 1, 1, 1, 1));
+      check(
+        "the forming hour is its 15-minute candles so far (open of the first, high and low of all, close of the last), and is absent when that hour has closed or the newest candle is not after the last closed hour",
+        f?.time === h && f.open === 10 && f.high === 15 && f.low === 7 && f.close === 8 && formingHour(m15.slice(0, 1), c(h - 3600, 1, 1, 1, 1)) === null && formingHour(m15, c(h, 1, 1, 1, 1)) === null,
+        JSON.stringify(f)
+      );
+    }
+
+    // 6. a trendline and a Fibonacci setup: the 1-hour picture with the line / the leg, and their own review
+    for (const kind of ["trendline", "fibonacci"] as const) {
+      const mk = kind === "trendline" ? trendlineMarket() : fibMarket();
+      const r = readsAt(mk, mk.i);
+      const NEW = { exitAt: () => "new" as const };
+      const tlState = kind === "trendline" ? trendlineStateAt(r.tl, r.s, r.i, "XAU_USD", NEW) : null;
+      const fibState = kind === "fibonacci" ? fibStateAt(r.tl, r.s, r.i, "XAU_USD", NEW) : null;
+      const setup = (tlState?.setup ?? fibState?.setup)!;
+      const drawing = tlState ? trendlineDrawing(r.tl, tlState.setup!) : fibDrawing(fibState!.setup!);
+      const chartCandles: ChartCandles = { m15: mk.m15.slice(0, mk.i + 1), h1: r.tl.h1, daily: [] };
+      const levels = { side: setup.direction === "long" ? ("buy" as const) : ("sell" as const), entry: setup.entry, stop: setup.stopLoss, target: setup.takeProfit, time: setup.time, label: "SETUP" };
+      const drawings = { trendlines: drawing.trendlines, fib: drawing.fib, trigger: drawing.trigger, triggerAt: drawing.triggerAt, strategy: drawing.strategy, h4Dir: drawing.h4Dir };
+      const scene = buildChartScene({ instrument: "XAU_USD", candles: chartCandles, view: "H1", drawings, setup: levels });
+      const header = scene.texts.slice(0, 3).map((t) => t.text).join(" | ");
+      if (tlState) {
+        const line = tlState.setup!.line;
+        check(
+          "a trendline setup's picture is the 1-hour chart, from before A, with the line drawn from lineAtTime through A, B and the touches, all inside the plot; the header names the strategy, the 1-hour view, the 15-minute trigger and the 4-hour structure the rules require (the 1-hour shown, not required)",
+          scene.info.view === "H1" && scene.info.trendlines === 1 && scene.info.anchorsInPlot && scene.info.tradedPoints.length > 20 && scene.info.tradedPoints.every((p) => Math.abs(p.price - lineAtTime(r.tl, line, p.time)) < 1e-9) &&
+            scene.info.candles >= 120 && scene.info.candles <= 500 && header.includes("1-hour chart (the line is drawn here)") && header.includes("trigger: 15-minute pin bar") && header.includes("Strategy: Trendline touch (not tested)") && header.includes("4-hour structure up (required)") && header.includes("(shown, not required)"),
+          `${scene.info.candles} candles; ${header.slice(0, 120)}`
+        );
+      } else {
+        const leg = fibState!.setup!.leg;
+        check(
+          "a Fibonacci setup's picture is the 1-hour chart with the six level lines, the zone between 61.8 % and 78.6 %, and the extensions beyond B",
+          scene.info.view === "H1" && scene.info.fibLevels === 6 && !!scene.info.fibZone && Math.abs(scene.info.fibZone[0] - fibPrice(leg, 0.786)) < 1e-9 && Math.abs(scene.info.fibZone[1] - fibPrice(leg, 0.618)) < 1e-9 && scene.info.fibExt.length === 2 && scene.info.fibExt.every((p) => p > leg.b.price) && header.includes("1-hour chart (the leg is drawn here)") && header.includes("4-hour structure up (required)"),
+          header.slice(0, 120)
+        );
+      }
+      // the hour still forming is drawn (faded) up to the trigger, so the entry does not float beside the last closed candle;
+      // a Fibonacci picture always holds both extensions (the 161.8 % one bounds the 1:3 target)
+      const formed = formingHour(chartCandles.m15, chartCandles.h1[chartCandles.h1.length - 1]);
+      check(
+        `the ${kind} picture: the 1-hour candle still forming at the trigger is drawn with the trigger's close${kind === "fibonacci" ? ", and both extensions are inside the price range" : ""}`,
+        scene.info.forming === (formed != null) && (!formed || (Math.abs(scene.info.lastClose! - setup.entry) < 1e-9 && formed.close === setup.entry)) &&
+          (kind === "trendline" || scene.info.fibExt.every((p) => p >= scene.info.priceLow && p <= scene.info.priceHigh)),
+        `forming ${scene.info.forming}, last close ${scene.info.lastClose}, entry ${setup.entry}`
+      );
+      const note = tlState ? trendlineNoteOf("XAU_USD", tlState.setup!, tlState.setup!, tlState.checks, { zones: [], sdZones: [] }) : fibNoteOf("XAU_USD", fibState!.setup!, fibState!.setup!, fibState!.checks, { zones: [], sdZones: [] });
+      const noteText = strategyNoteMessage(note, true);
+      const reviewed: ReviewedSetup = { pair: "XAU_USD", direction: setup.direction, closedAt: setup.time, confirmed: 9, of: 10, targetR: 3, exit: "new", strategy: kind, drawing, levels: { entry: setup.entry, stop: setup.stopLoss, target: setup.takeProfit } };
+      openrouter = async () => completion(withBetter);
+      telegram = async () => new Response('{"ok":true}', { status: 200 });
+      reset();
+      let png: Uint8Array | null = null;
+      let asked: Parameters<ReviewPicture>[0] | null = null;
+      const picture: ReviewPicture = async (o, ms) => ((asked = o), (png = await tryChartPng({ instrument: "XAU_USD", candles: o.candles, setup: o.setup, view: o.view, drawings: o.drawings }, ms)));
+      const l = await reviewSetup(db, `row-${kind}`, reviewed, noteText, chartCandles, { picture });
+      const req = or()[0];
+      const sysText = (req?.json?.messages as { role: string; content: unknown }[] | undefined)?.find((m) => m.role === "system")?.content;
+      const prompt = req ? userParts(req).find((p) => p.type === "text")?.text ?? "" : "";
+      const caption = String(tg("sendPhoto")[0]?.form?.get("caption") ?? "");
+      const after = String(tg("sendMessage")[0]?.json?.text ?? "");
+      check(
+        `the ${kind} review: the 1-hour picture with the drawing is drawn and sent, the model gets its own instructions and THE DRAWING's numbers, and no message gives a grade (not tested)`,
+        !!png && (png as Uint8Array).length > 10_000 && (asked as Parameters<ReviewPicture>[0] | null)?.view === "H1" && sysText === reviewSystem(kind) && prompt.includes("THE DRAWING") && prompt.includes(drawing.words[1]) && prompt.includes("the 1-hour chart as it stood") &&
+          caption.includes(kind === "trendline" ? "Trendline touch" : "Fibonacci retracement") && !/grade [AB]\b/i.test(caption + after) && (caption + after).includes("not tested, so no grade") && after.includes("This strategy has not been tested") && l.includes("not tested, no grade"),
+        l
+      );
+    }
   } finally {
     globalThis.fetch = realFetch;
     unhush();

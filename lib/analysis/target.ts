@@ -31,7 +31,15 @@
  * trades, 67% won, +139.0R; one year 352, 67%, +66.4R — LESS than the fixed
  * 1:3 it replaces (+145.9R and +81.1R). It is the owner's choice; the README
  * has the table.
+ *
+ * 9 December 2026 (the owner's decision, with the removal of the profit lock:
+ * lib/analysis/lock.ts): setups entered from NO_LOCK_LIVE_FROM on have the
+ * target 1:3 — the owner's own choice inside the quarter of 1 October 2026,
+ * counting from that same moment. The quarterly picks go on from 1 January
+ * 2027, scored with the new exit: no profit lock, closed at market after five
+ * hours (scripts/target-pick).
  */
+import { NO_LOCK_LIVE_FROM } from "./lock";
 
 /** The ratios a pick is made among: the take-profit this many times the risk. */
 export const TARGET_OPTIONS = [1, 1.5, 2, 2.5, 3, 3.5, 4] as const;
@@ -54,6 +62,8 @@ export interface TargetPick {
    * the pick before. Left out on the tested picks.
    */
   liveFrom?: string;
+  /** not a pick from the past but the owner's own choice, inside a quarter that already had its pick: it starts no new quarter, so no pick is due on its `from` */
+  owner?: boolean;
 }
 
 /**
@@ -84,6 +94,8 @@ export const TARGET_PICKS: readonly TargetPick[] = [
   { from: "2026-04-01", r: 2.5 },
   { from: "2026-07-01", r: 3.5 },
   { from: "2026-10-01", r: 3.5 },
+  // not a pick from the past: the owner's 1:3 for the setups that have no profit lock (lib/analysis/lock.ts), from the same moment
+  { from: "2026-10-01", r: 3, liveFrom: NO_LOCK_LIVE_FROM, owner: true },
 ];
 
 /** 00:00 UTC of a YYYY-MM-DD day, in epoch seconds. */
@@ -143,16 +155,19 @@ export interface TargetNow {
   nextDue: string;
   /** true when that day has come and the newer pick does not count yet (not added, or not live yet): the last pick is still used */
   overdue: boolean;
+  /** the ratio in force is the owner's own choice (TargetPick.owner), not a pick from the past */
+  owner: boolean;
 }
 
 /** The pick in force at `seconds` (now, unless told otherwise), since when, and when the next one is due. `picks` is for the checks only. */
 export function targetNow(seconds: number = Date.now() / 1000, picks?: readonly TargetPick[]): TargetNow {
   const starts = picks ? startsOf(picks) : STARTS;
   const now = pickAt(seconds, starts);
-  const next = starts[(now?.index ?? -1) + 1];
+  // the next quarterly pick: an entry of the owner's own inside a quarter that already had its pick (the same `from`) is no pick that falls due
+  const next = starts.slice((now?.index ?? -1) + 1).find((s) => !s.pick.owner && (now == null || s.due > now.due));
   // after the last pick in the list, the next is due when that pick's own quarter ends
   const due = next ? next.due : now ? nextQuarterStart(now.due) : nextQuarterStart(seconds);
-  return { r: now?.pick.r ?? TARGET_DEFAULT_R, since: now ? dayOf(now.at) : null, nextDue: dayOf(due), overdue: seconds >= due };
+  return { r: now?.pick.r ?? TARGET_DEFAULT_R, since: now ? dayOf(now.at) : null, nextDue: dayOf(due), overdue: seconds >= due, owner: now?.pick.owner === true };
 }
 
 /**

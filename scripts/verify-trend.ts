@@ -73,14 +73,21 @@ import {
   withTarget,
 } from "../lib/analysis/trend";
 import { nextQuarterStart, pickStart, TARGET_DEFAULT_R, TARGET_MEMORY_YEARS, TARGET_OPTIONS, TARGET_PICKS, targetLabel, targetNow, targetRAt, targetROfRow, type TargetPick } from "../lib/analysis/target";
-import { ENGINE_VERSION, PREVIOUS_ENGINE_VERSION } from "../lib/engine/version";
+import { ENGINE_VERSION, PREVIOUS_ENGINE_VERSION, PREVIOUS_ENGINE_VERSIONS } from "../lib/engine/version";
 import { tradeCost } from "../lib/analysis/instruments";
 import { entryTypeOf, runTrendBacktest, trendSetupWindows, TREND_ENTRY_TYPES } from "../lib/backtest/trend";
-import { followTrade, followTradeMinutes, LATE_LOCK, LIVE_LOCK, lockOf, lockSentence, settleSignal } from "../lib/engine/outcomes";
+import { followTrade, followTradeMinutes, holdBarsOf, LATE_LOCK, LIVE_LOCK, lockOf, lockSentence, scoreOpenSignals, settleSignal } from "../lib/engine/outcomes";
 import { chartFromFive, meterOf } from "../lib/analysis/meter";
-import { FAST_LOCK } from "../lib/analysis/lock";
+import { exitRuleAt, FAST_LOCK, HOLD_BARS, holdSentence, NEW_EXIT_NOTE_WORDS, NEW_EXIT_WORDS, NO_LOCK_FROM, NO_LOCK_LIVE_FROM, NO_LOCK_LIVE_FROM_WORDS, NO_LOCK_SENTENCE } from "../lib/analysis/lock";
 import { deliverNote, lastEntryOf, noteClaimKey, scanLogKey, sendBlock, setupNoteOf, setupRow, type EarlierSignal } from "../lib/engine/scanner";
-import { isLiveSignal, strategyOf, TREND_STRATEGY, type Candle } from "../lib/types";
+import { isLiveSignal, keyCloseOf, signalCloseOf, STRATEGY_IDS, STRATEGY_KEY_PREFIX, STRATEGY_NAMES, strategyOf, TREND_STRATEGY, type Candle } from "../lib/types";
+import { strategyBlock, type StoredSignal } from "../lib/engine/scanner";
+import { anchorBlock, anchorClaimKey, anchorOf, goldStrategies, setupRowFib, setupRowTl } from "../lib/engine/strategies";
+import { reviewSystem } from "../lib/ai/review";
+import { fibMessage, NOT_TESTED, trendlineMessage, type FibNote, type TrendlineNote } from "../lib/telegram";
+import { strategyNotice } from "../lib/push";
+import type { TrendlineSetup } from "../lib/analysis/trendline";
+import type { FibSetup } from "../lib/analysis/fibonacci";
 import { enteredAt, entryLines, isSwingLevel, nextCandleEntries, QUIET_BAND_LABEL, rowEntryType, rowRead, setupsAt } from "../lib/display/gold";
 
 /** --preview: the checks run silently and three notes are printed at the end */
@@ -798,8 +805,8 @@ console.log("\nsend rules");
 
   // ── the two stops and the meter (structure-scalp-v12) ──
   check("the two stops are the constants: fast +0.4R -> +0.2R, later +1R -> +0.3R", FAST_LOCK.at === TREND_LOCK_AT_R && FAST_LOCK.to === TREND_LOCK_TO_R && LIVE_LOCK === FAST_LOCK && LATE_LOCK.at === TREND_LATE_LOCK_AT_R && LATE_LOCK.to === TREND_LATE_LOCK_TO_R);
-  check("a stored trade's stop rule is read back from its text — fast, later, and fast when there is none", lockOf(`3 × the risk; ${lockSentence(LATE_LOCK)} (4012.50); closed`).at === 1 && lockOf(`3 × the risk; ${lockSentence(LATE_LOCK)} (4012.50)`).to === 0.3 && lockOf(`3 × the risk; ${lockSentence(FAST_LOCK)} (4005.00)`).at === 0.4 && lockOf(null) === FAST_LOCK && lockOf("3 × the risk") === FAST_LOCK);
-  check("a trade stored before the meter (the old sentence) keeps the fast stop", lockOf("3 × the risk; the stop moves to +0.2R as soon as price touches +0.4R (4000.00); closed at market after 5 hours if neither is hit").at === 0.4);
+  check("a stored trade's stop rule is read back from its text — fast, later, and fast when there is none", lockOf(`3 × the risk; ${lockSentence(LATE_LOCK)} (4012.50); closed`)?.at === 1 && lockOf(`3 × the risk; ${lockSentence(LATE_LOCK)} (4012.50)`)?.to === 0.3 && lockOf(`3 × the risk; ${lockSentence(FAST_LOCK)} (4005.00)`)?.at === 0.4 && lockOf(null) === FAST_LOCK && lockOf("3 × the risk") === FAST_LOCK);
+  check("a trade stored before the meter (the old sentence) keeps the fast stop", lockOf("3 × the risk; the stop moves to +0.2R as soon as price touches +0.4R (4000.00); closed at market after 5 hours if neither is hit")?.at === 0.4);
   {
     const five = (k: number, o: number, h: number, l: number, c: number): Candle => ({ time: 3600 + k * 300, open: o, high: h, low: l, close: c, volume: 1 });
     const m5 = [five(0, 1, 2, 0.5, 1.5), five(1, 1.5, 3, 1, 2), five(2, 2, 2.5, 0.2, 1), five(3, 1, 4, 1, 3), five(4, 3, 3.5, 2, 2.5), five(5, 2.5, 5, 2.4, 4), five(6, 4, 4.5, 3.9, 4.2)];
@@ -919,7 +926,7 @@ const MARKS = /[*_`[\]]/;
   check(
     "the row stored now keeps the setup's own ratio: in r_multiple, in the take-profit and in the words — and the profit lock is still read back from those words",
     rowsNow.length > 600 &&
-      rowsNow.every(({ setup: u, row }) => row.r_multiple === u.targetR && row.take_profit === u.takeProfit && near(Math.abs(row.take_profit - row.entry), u.targetR * Math.abs(row.entry - row.stop_loss), 1e-9) && row.tp_basis.startsWith(`${u.targetR} × the risk; the stop moves to +`) && [0.4, 1].includes(lockOf(row.tp_basis).at) && targetROfRow(row) === u.targetR) &&
+      rowsNow.every(({ setup: u, row }) => row.r_multiple === u.targetR && row.take_profit === u.takeProfit && near(Math.abs(row.take_profit - row.entry), u.targetR * Math.abs(row.entry - row.stop_loss), 1e-9) && row.tp_basis.startsWith(`${u.targetR} × the risk; the stop moves to +`) && [0.4, 1].includes(lockOf(row.tp_basis)?.at ?? NaN) && holdBarsOf(row.tp_basis) === TREND_MAX_HOLD_BARS && targetROfRow(row) === u.targetR) &&
       new Set(rowsNow.map((x) => x.row.r_multiple)).size >= 2 &&
       hashNow === "b99aa6ca16821374101f78755ec568aa2c9e3971738e65f6ffc3fead959d63c6",
     `${rowsNow.length} rows, ratios ${[...new Set(rowsNow.map((x) => x.row.r_multiple))].join(", ")}, ${hashNow}`
@@ -1020,10 +1027,10 @@ const MARKS = /[*_`[\]]/;
     );
     check(
       "the grade line quotes the rate measured for the ratio it is given — 11 against 7 in 100 at 1:3.5, 29 against 20 at 1:2 — and says so when a ratio was not measured",
-      gradeTested(3.5) === "In the five-year test, setups with 5 or more confirmations reached a 1:3.5 level about 11 times in 100, those with fewer about 7" &&
-        gradeTested(2).includes("reached a 1:2 level about 29 times in 100, those with fewer about 20") && gradeTested(2.5).includes("a 1:2.5 level about 22 times in 100, those with fewer about 14") &&
-        gradeTested(2.75).includes("reached a 1:1 level about 53 times in 100, those with fewer about 48; a 1:2.75 level was not measured") &&
-        TARGET_OPTIONS.every((r) => gradeSentence(6, 6, "follows", r).includes(`a ${targetLabel(r)} level about ${GRADE_TEST[r].enough} times in 100, those with fewer about ${GRADE_TEST[r].short} — a small edge, not a promise.`)) &&
+      gradeTested(3.5) === "In the five-year test, setups with 5 or more confirmations reached a 1:3.5 level within five hours about 11 times in 100, those with fewer about 7" &&
+        gradeTested(2).includes("reached a 1:2 level within five hours about 29 times in 100, those with fewer about 20") && gradeTested(2.5).includes("a 1:2.5 level within five hours about 22 times in 100, those with fewer about 14") &&
+        gradeTested(2.75).includes("reached a 1:1 level within five hours about 53 times in 100, those with fewer about 48; a 1:2.75 level was not measured") &&
+        TARGET_OPTIONS.every((r) => gradeSentence(6, 6, "follows", r).includes(`a ${targetLabel(r)} level within five hours about ${GRADE_TEST[r].enough} times in 100, those with fewer about ${GRADE_TEST[r].short} — a small edge, not a promise.`)) &&
         // one sentence for each ratio, none shared: the mixed average of every setup at its own ratio (19 against 12) is quoted for none
         new Set(TARGET_OPTIONS.map((r) => gradeTested(r))).size === TARGET_OPTIONS.length && !TARGET_OPTIONS.some((r) => /about 19 times in 100, those with fewer about 12/.test(gradeTested(r)))
     );
@@ -1031,7 +1038,7 @@ const MARKS = /[*_`[\]]/;
     check(
       "the note says what the grade will be and what it depends on, promises nothing, and never calls a setup grade A before the AI has answered",
       graded.some((g) => g.enough) && graded.some((g) => !g.enough) &&
-        graded.every((g) => (g.enough ? g.follows.includes("\nGrade: A if the AI approves, B if it does not — ") && g.off.includes("the AI review is not set up, and grade A needs its approval") : g.follows.includes("\nGrade: B — ") && g.off.includes("\nGrade: B — ") && g.follows.includes("grade A needs 5 or more and the AI's approval")) && g.follows.includes(`reached a ${targetLabel(g.r)} level about ${GRADE_TEST[g.r].enough} times in 100, those with fewer about ${GRADE_TEST[g.r].short}`) && g.follows.includes(`\n${targetLabel(g.r)} reference level: `) && g.follows.includes("a small edge, not a promise") && !/Grade A\b/.test(g.follows + g.off)) &&
+        graded.every((g) => (g.enough ? g.follows.includes("\nGrade: A if the AI approves, B if it does not — ") && g.off.includes("the AI review is not set up, and grade A needs its approval") : g.follows.includes("\nGrade: B — ") && g.off.includes("\nGrade: B — ") && g.follows.includes("grade A needs 5 or more and the AI's approval")) && g.follows.includes(`reached a ${targetLabel(g.r)} level within five hours about ${GRADE_TEST[g.r].enough} times in 100, those with fewer about ${GRADE_TEST[g.r].short}`) && g.follows.includes(`\n${targetLabel(g.r)} reference level: `) && g.follows.includes("a small edge, not a promise") && !/Grade A\b/.test(g.follows + g.off)) &&
         new Set(graded.map((g) => g.r)).size > 1 &&
         !ORDER_WORDS.test(gradeSentence(6, 6, "follows", 3.5) + gradeSentence(3, 6, "follows", 2) + gradeSentence(5, 6, "off", 2.5)) && !MARKS.test(gradeSentence(6, 6, "follows", 3.5) + gradeSentence(3, 6, "off", 2.5)),
       `${graded.filter((g) => g.enough).length} with five or more, ${graded.filter((g) => !g.enough).length} with fewer; ratios ${[...new Set(graded.map((g) => g.r))].sort((a, b) => a - b).map(targetLabel).join(", ")}`
@@ -1092,7 +1099,8 @@ console.log("\nthe target, picked each quarter");
   check(
     "the picks are calendar-quarter starts in order, each one of the ratios a pick is made among",
     TARGET_PICKS.length >= 21 &&
-      TARGET_PICKS.every((p, k) => /^\d{4}-(01|04|07|10)-01$/.test(p.from) && (k === 0 || p.from > TARGET_PICKS[k - 1].from) && (TARGET_OPTIONS as readonly number[]).includes(p.r)) &&
+      // a second entry in the same quarter (the owner's 1:3 of 8 December 2026) is allowed only with a later live time — the next check holds that
+      TARGET_PICKS.every((p, k) => /^\d{4}-(01|04|07|10)-01$/.test(p.from) && (k === 0 || p.from > TARGET_PICKS[k - 1].from || (p.from === TARGET_PICKS[k - 1].from && p.liveFrom != null)) && (TARGET_OPTIONS as readonly number[]).includes(p.r)) &&
       TARGET_OPTIONS.join() === "1,1.5,2,2.5,3,3.5,4" && TARGET_MEMORY_YEARS === 3 && TARGET_DEFAULT_R === 3
   );
   check(
@@ -1134,14 +1142,26 @@ console.log("\nthe target, picked each quarter");
   const B = at(2026, 7); // 1 July 2026 00:00 UTC: 1:2.5 until then, 1:3.5 from then
   const first = at(2021, 10);
   const lastPick = TARGET_PICKS[TARGET_PICKS.length - 1];
-  const lastStart = Date.parse(`${lastPick.from}T00:00:00Z`) / 1000;
+  const lastStart = pickStart(lastPick);
   check(
     "a ratio counts from 00:00 UTC of its quarter's first day: the old one a second before, the new one at the boundary and after it",
     targetRAt(B - 1) === 2.5 && targetRAt(B) === 3.5 && targetRAt(B + 1) === 3.5 && targetRAt(at(2023, 4) - 1) === 4 && targetRAt(at(2023, 4)) === 2 && targetRAt(at(2024, 10) - 900) === 2 && targetRAt(at(2024, 10)) === 2.5
   );
   check("before the first pick the target is the 1:3 the system had", targetRAt(first - 1) === 3 && targetRAt(0) === 3 && targetRAt(first) === 4);
   check("the last pick stays in force until a newer one is added, however long that takes", targetRAt(lastStart) === lastPick.r && targetRAt(nextQuarterStart(lastStart) + 1) === lastPick.r && targetRAt(lastStart + 10 * 365 * DAY) === lastPick.r);
-  check("on 7 December 2026 the target is 1:3.5", targetRAt(at(2026, 12, 7)) === 3.5 && targetRAt(at(2026, 10)) === 3.5 && targetRAt(at(2026, 12, 31) + DAY - 1) === 3.5);
+  check(
+    "on 7 December 2026 the target is 1:3.5, and from NO_LOCK_LIVE_FROM (the new exit) 1:3 — the same moment, for the scanner and the backtest alike",
+    targetRAt(at(2026, 12, 7)) === 3.5 && targetRAt(at(2026, 10)) === 3.5 && targetRAt(NO_LOCK_FROM - 1) === 3.5 && targetRAt(NO_LOCK_FROM) === 3 && targetRAt(at(2026, 12, 31) + DAY - 1) === 3 &&
+      lastPick.r === 3 && lastPick.from === "2026-10-01" && lastPick.liveFrom === NO_LOCK_LIVE_FROM && pickStart(lastPick) === NO_LOCK_FROM && targetNow(NO_LOCK_FROM).nextDue === "2027-01-01"
+  );
+  check(
+    "the owner's 1:3 inside the quarter of 1 October 2026 is no quarterly pick: before and after it the next pick is due 1 January 2027 and not overdue, and after it the page is told the ratio is the owner's choice",
+    lastPick.owner === true && TARGET_PICKS.filter((p) => p.owner).length === 1 &&
+      [at(2026, 11, 20), NO_LOCK_FROM - 60, NO_LOCK_FROM, NO_LOCK_FROM + DAY].every((t) => targetNow(t).nextDue === "2027-01-01" && !targetNow(t).overdue) &&
+      !targetNow(NO_LOCK_FROM - 60).owner && targetNow(NO_LOCK_FROM - 60).r === 3.5 && targetNow(NO_LOCK_FROM).owner && targetNow(NO_LOCK_FROM).r === 3 &&
+      targetNow(at(2027, 1, 2)).overdue && targetNow(at(2027, 1, 2)).nextDue === "2027-01-01" &&
+      sourceOf("components/TrendTracker.tsx").includes("trend.targetOwner") && sourceOf("app/api/analysis/route.ts").includes("targetOwner: target.owner")
+  );
   const mid = targetNow(at(2024, 11, 15));
   const early = targetNow(first - DAY);
   const current = targetNow(lastStart + DAY);
@@ -1150,8 +1170,8 @@ console.log("\nthe target, picked each quarter");
     "the page is told the pick in force, since when, and when the next one is due — and that it is overdue once that day has passed with no new pick",
     mid.r === 2.5 && mid.since === "2024-10-01" && mid.nextDue === "2025-01-01" && !mid.overdue &&
       early.r === 3 && early.since === null && early.nextDue === "2021-10-01" && !early.overdue &&
-      current.r === lastPick.r && current.since === lastPick.from && current.nextDue === new Date(nextQuarterStart(lastStart) * 1000).toISOString().slice(0, 10) && !current.overdue &&
-      overdue.r === lastPick.r && overdue.since === lastPick.from && overdue.nextDue === current.nextDue && overdue.overdue &&
+      current.r === lastPick.r && current.since === new Date(lastStart * 1000).toISOString().slice(0, 10) && current.nextDue === new Date(nextQuarterStart(lastStart) * 1000).toISOString().slice(0, 10) && !current.overdue &&
+      overdue.r === lastPick.r && overdue.since === current.since && overdue.nextDue === current.nextDue && overdue.overdue &&
       nextQuarterStart(at(2026, 12, 7)) === at(2027, 1) && nextQuarterStart(at(2026, 10)) === at(2027, 1) && nextQuarterStart(at(2026, 10) - 1) === at(2026, 10) && nextQuarterStart(at(2027, 2, 14)) === at(2027, 4)
   );
   check(
@@ -1272,24 +1292,217 @@ console.log("\nthe target, picked each quarter");
   );
   check(
     "nothing reads a fixed target: the constant is gone, the scanner stores and says the setup's own ratio, and the meter's shadow trades can be given a test's ratio",
-    mentioning(/\bTREND_TARGET_R\b/).length === 0 && (sourceOf("lib/engine/scanner.ts").match(/setup\.targetR/g) ?? []).length === 4 && sourceOf("lib/analysis/meter.ts").includes("target: opts.target") && sourceOf("lib/engine/meter.ts").includes("shadowLedger({ pair, m5, h1, daily: closed(data.daily, 86_400), from: from / 1000, minutes })"),
+    mentioning(/\bTREND_TARGET_R\b/).length === 0 && (sourceOf("lib/engine/scanner.ts").match(/setup\.targetR/g) ?? []).length === 5 && sourceOf("lib/analysis/meter.ts").includes("target: opts.target") && sourceOf("lib/engine/meter.ts").includes("shadowLedger({ pair, m5, h1, daily: closed(data.daily, 86_400), from: from / 1000, minutes })"),
     mentioning(/\bTREND_TARGET_R\b/).join()
   );
   const script = sourceOf("scripts/backtest.ts");
   check(
     "the backtest script takes --target, --dump and --mem-from, gives the ratio to every run of the rules, and refuses to store a run of one fixed ratio",
     script.includes('flag("target")') && script.includes('flag("dump")') && script.includes('flag("mem-from")') && (script.match(/target: targetOf/g) ?? []).length === 5 && (script.match(/runTrendBacktest\(|shadowLedger\(/g) ?? []).length === 5 &&
-      script.includes('if (SAVE && (COARSE || FIXED || TARGET_FIXED != null)) throw new Error') && (script.match(/\.insert\(/g) ?? []).length === 2 && script.indexOf(".insert(") > script.indexOf("async function save(") && script.lastIndexOf(".insert(") < script.indexOf("async function main(")
+      script.includes('if (SAVE && (COARSE || FIXED || TARGET_FIXED != null || EXIT_FIXED != null)) throw new Error') && (script.match(/\.insert\(/g) ?? []).length === 2 && script.indexOf(".insert(") > script.indexOf("async function save(") && script.lastIndexOf(".insert(") < script.indexOf("async function main(")
   );
   const picker = readFileSync(`${ROOT}scripts/target-pick/pick.py`, "utf8"); // Python: not among the sources read above
   check(
     "the picker leaves a trade out that is still open at the quarter's start — also one the bid/ask data end on — and answers only for quarters whose whole memory the dumps hold",
     picker.includes('if ran_out and y.how == "time": y.how = "open"; y.tx = float("inf")') && picker.includes("x.tx <= q)") && picker.includes("x.te < q < x.tx]") && picker.includes("left out, still open at the quarter's start") &&
-      picker.includes("def memory_gap(q, back):") && picker.includes("real_picks = {q: best for q, best, _, _, _ in rows if memory_gap(q, back)[0]}") && picker.includes("compared = [(q, r) for q, r in dumped if q in real_picks]") && picker.includes("liveFrom")
+      picker.includes("def memory_gap(q, back):") && picker.includes("real_picks = {q: best for q, best, _, _, _ in rows if memory_gap(q, back)[0]}") && picker.includes("compared = [(e[0], e[1]) for e in dumped if e[0] in real_picks]") && picker.includes("liveFrom")
   );
   check(
-    "the rules are structure-scalp-v13; the Backtests page shows the stored v12 runs, marked as from before the change, until a v13 run is stored",
-    ENGINE_VERSION === "structure-scalp-v13" && PREVIOUS_ENGINE_VERSION === "structure-scalp-v12" && sourceOf("app/api/backtests/latest/route.ts").includes("current.length ? current : liveRunsOf(PREVIOUS_ENGINE_VERSION)") && sourceOf("app/backtests/page.tsx").includes("These results are from before 7 December 2026")
+    "the dump's schedule keys each quarterly pick by its quarter's start (what the picker compares by), also a pick with a liveFrom, and leaves the owner's own entry out",
+    script.includes("const schedule = TARGET_RUN == null ? QUARTERLY_PICKS.map((p) => [Date.parse(`${p.from}T00:00:00Z`) / 1000, p.r, pickStart(p)]) : null;")
+  );
+  check(
+    "the rules are structure-scalp-v14; until a v14 run is stored the Backtests page shows the runs of the newest earlier version that has any (v13, else v12 — no v13 run was stored), marked as from before the change, v12's with its fixed 1:3",
+    ENGINE_VERSION === "structure-scalp-v14" && PREVIOUS_ENGINE_VERSION === "structure-scalp-v13" && PREVIOUS_ENGINE_VERSIONS.join() === "structure-scalp-v13,structure-scalp-v12" &&
+      sourceOf("app/api/backtests/latest/route.ts").includes("PREVIOUS_ENGINE_VERSIONS.find((v) => liveRunsOf(v).length > 0)") && sourceOf("app/backtests/page.tsx").includes("These results are of the rules before the last change") &&
+      sourceOf("app/backtests/page.tsx").includes('before === "structure-scalp-v12" ? ", and the target was a fixed 1:3')
+  );
+}
+
+// ───────────── no profit lock (9 December 2026): the stop stays where it is, closed after five hours, 1:3 ─────────────
+console.log("\nno profit lock (gold)");
+/** minute candles from `from` to `to` (epoch seconds) along `price(t)`, each opening at the last close — every minute, the market never shut */
+const minutePath = (from: number, to: number, price: (t: number) => number): Candle[] => {
+  const out: Candle[] = [];
+  let last = price(from);
+  for (let t = from; t < to; t += 60) {
+    const close = price(t + 60);
+    out.push({ time: t, open: last, high: Math.max(last, close) + 0.3, low: Math.min(last, close) - 0.3, close, volume: 1 });
+    last = close;
+  }
+  return out;
+};
+/** 15-minute candles of minute candles, on the clock */
+const quarterOf = (minutes: Candle[]): Candle[] => {
+  const out: Candle[] = [];
+  for (const c of minutes) {
+    const t = Math.floor(c.time / M15) * M15;
+    const last = out[out.length - 1];
+    if (last && last.time === t) {
+      last.high = Math.max(last.high, c.high);
+      last.low = Math.min(last.low, c.low);
+      last.close = c.close;
+    } else out.push({ ...c, time: t });
+  }
+  return out;
+};
+/** a buy from 100, the idea wrong at 90, the target at 130 (1:3): the old fast lock would trigger at 104 and move the stop to 102 */
+const longBuy = { direction: "long" as const, entry: 100, stop_loss: 90, take_profit: 130 };
+/** a price that rises through the old lock trigger (to about 112) within the first hour, then falls back to 101 — never to either level */
+const upAndBack = (t0: number) => (t: number) => 100 + 12 * Math.sin(Math.min(Math.PI, ((t - t0) / (3 * H1)) * Math.PI)) + (t - t0 > 3 * H1 ? 1 : 0);
+/** the tp_basis of a gold setup since NO_LOCK_LIVE_FROM, as the owner's decision words it */
+const NEW_BASIS = "3 × the risk; no profit lock: the stop stays where it is; closed at market after 5 hours if neither is hit";
+const OLD_BASIS = "3 × the risk; the stop moves to +0.2R as soon as price touches +0.4R (4004.00) — Fast stop: the meter could not be read; closed at market after 5 hours if neither is hit";
+{
+  check(
+    "one switch moment for gold (NO_LOCK_LIVE_FROM, a quarter hour): a setup entered at it or later has the new exit, one entered a second before the old one; the five hours are the same for both",
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00Z$/.test(NO_LOCK_LIVE_FROM) && NO_LOCK_FROM === Date.parse(NO_LOCK_LIVE_FROM) / 1000 && NO_LOCK_FROM % M15 === 0 && NO_LOCK_FROM > Date.UTC(2026, 11, 8) / 1000 &&
+      exitRuleAt(NO_LOCK_FROM - 1) === "old" && exitRuleAt(NO_LOCK_FROM) === "new" && exitRuleAt(NO_LOCK_FROM + 30 * DAY) === "new" &&
+      HOLD_BARS === TREND_MAX_HOLD_BARS && sourceOf("lib/analysis/trend.ts").includes("const exit = exitRuleAt(c.time + M15);"),
+    NO_LOCK_LIVE_FROM
+  );
+  // the switch must still be ahead when the deploy goes live: a moment already past would give the setups in between the new exit in the
+  // backtest while the code before sent them with the old one. A warning, not a failure: after the switch the moment is rightly in the past.
+  if (Date.now() / 1000 > NO_LOCK_FROM - 30 * 60 && Date.now() / 1000 < NO_LOCK_FROM + 14 * DAY) {
+    console.log(`  WARNING NO_LOCK_LIVE_FROM (${NO_LOCK_LIVE_FROM}) is ${Date.now() / 1000 > NO_LOCK_FROM ? "already past" : "less than 30 minutes ahead"}: if this code is not live yet, set it to a quarter-hour a few minutes after the deploy will be live (lib/analysis/lock.ts)`);
+  }
+  check(
+    "Bitcoin is not touched by the switch: its backtest, its notices, its page and its route read nothing of the gold exit",
+    ["lib/backtest/btc.ts", "lib/engine/btcNotices.ts", "lib/analysis/btc.ts", "app/api/btc/route.ts", "components/BtcDashboard.tsx", "scripts/backtest-btc.ts"].every((f) => sourceOf(f) !== "" && !/analysis\/lock|exitRuleAt|NO_LOCK_/.test(sourceOf(f)))
+  );
+  check(
+    "the new exit in the owner's words, the same everywhere it is said: no profit lock, the stop stays, closed at market after 5 hours (= the 20 candles) — in the note, the AI prompt and the review's chart picture without the order words \"at market\"; the switch named with its time of day",
+    NEW_EXIT_WORDS === "no profit lock: the stop stays where it is; closed at market after 5 hours if neither level is hit" && (TREND_MAX_HOLD_BARS * M15) / H1 === 5 &&
+      NEW_EXIT_NOTE_WORDS === "no profit lock: the stop stays where it is; closed after 5 hours if neither level is hit" && !ORDER_WORDS.test(NEW_EXIT_NOTE_WORDS) &&
+      sourceOf("lib/telegram.ts").includes("${NEW_EXIT_NOTE_WORDS}") && sourceOf("components/TrendTracker.tsx").includes("${NEW_EXIT_WORDS}") && sourceOf("app/api/analysis/route.ts").includes('exitWords: exit === "new" ? NEW_EXIT_WORDS : null') &&
+      REVIEW_SYSTEM.includes(NEW_EXIT_NOTE_WORDS) && REVIEW_SYSTEM.includes(`from ${NO_LOCK_LIVE_FROM_WORDS} on`) && NO_LOCK_LIVE_FROM_WORDS === `${NO_LOCK_LIVE_FROM.slice(0, 10)} ${NO_LOCK_LIVE_FROM.slice(11, 16)} UTC` && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC$/.test(NO_LOCK_LIVE_FROM_WORDS) &&
+      !REVIEW_SYSTEM.includes("The ratio changes every three months") && sourceOf("lib/ai/review.ts").includes('...(s.exit === "new" ? { exit: NEW_EXIT_NOTE_WORDS } : {})') && !sourceOf("lib/ai/review.ts").includes("NEW_EXIT_WORDS")
+  );
+  check(
+    "a stored row's exit is read back from its words: the new sentence gives no lock (lockOf null) and its five hours (holdBarsOf 20) — only that explicit sentence gives no lock",
+    lockSentence(null) === NO_LOCK_SENTENCE && holdSentence(5) === "closed at market after 5 hours if neither is hit" &&
+      lockOf(NEW_BASIS) === null && holdBarsOf(NEW_BASIS) === 20 &&
+      // words that only look like it are not it
+      lockOf("no profit lock") === FAST_LOCK && lockOf("the stop stays where it is") === FAST_LOCK
+  );
+  check(
+    "a row stored before keeps what it was sent with: its lock (fast, later, or fast when unreadable) and its hours (five, or five when unreadable)",
+    lockOf(OLD_BASIS)?.at === 0.4 && lockOf(OLD_BASIS)?.to === 0.2 && holdBarsOf(OLD_BASIS) === 20 &&
+      lockOf(`3.5 × the risk; ${lockSentence(LATE_LOCK)} (4010.00) — Later stop: …; closed at market after 5 hours if neither is hit`)?.at === 1 &&
+      lockOf(null) === FAST_LOCK && lockOf("3 × the risk") === FAST_LOCK && holdBarsOf(null) === 20 && holdBarsOf("3 × the risk") === 20 && holdBarsOf("…; closed at market after 3 hours if neither is hit") === 12 && holdBarsOf("closed at market after x hours") === 20
+  );
+
+  // the setup carries its exit, read at the moment it is entered — as its target is
+  check(
+    "every seeded setup (2024) has the old exit, by the close of its candle; a late one by the close it is entered on",
+    setups.every((x) => x.s.setup!.exit === "old" && x.s.setup!.exit === exitRuleAt(x.s.setup!.time + M15)) &&
+      setups.filter((x) => x.i + 1 < m15.length).slice(0, 50).every((x) => lateEntry(x.s.setup!, [m15[x.i + 1]])?.exit !== "new")
+  );
+  {
+    // the same candles moved by whole weeks so that the last setup's candle closes on either side of the switch
+    const x = setups[setups.length - 1];
+    const end = m15[x.i].time + M15;
+    const moved = (by: number) => {
+      const move = (cs: Candle[]) => cs.map((c) => ({ ...c, time: c.time + by }));
+      return trendStateAt(buildTrendSeries({ m15: move(m15.slice(0, x.i + 1)), h1: move(h1.filter((c) => c.time + H1 <= end)), daily: move(daily.filter((c) => c.time + DAY <= end)) }), x.i).setup;
+    };
+    const k = Math.ceil((NO_LOCK_FROM - end) / (7 * DAY));
+    const before = moved((k - 1) * 7 * DAY);
+    const after = moved(k * 7 * DAY);
+    const here = x.s.setup!;
+    check(
+      "the same setup a week apart across the switch: the same entry, stop and risk — before it the old exit and the quarter's 1:3.5, from it the new exit and 1:3",
+      !!before && !!after && before.time < NO_LOCK_FROM && after.time >= NO_LOCK_FROM && before.exit === "old" && after.exit === "new" && before.targetR === 3.5 && after.targetR === 3 &&
+        [before, after].every((u) => u.direction === here.direction && near(u.entry, here.entry) && near(u.stopLoss, here.stopLoss) && near(u.risk, here.risk) && near(u.takeProfit, u.entry + (u.direction === "long" ? 1 : -1) * u.targetR * u.risk)),
+      `${before?.exit} ${before?.targetR} then ${after?.exit} ${after?.targetR}`
+    );
+    // what the scanner stores and sends for the setup after the switch
+    const METERS: (MeterReading | null)[] = [null, { trades: 6, sum: 2.3, late: true, days: 14 }, { trades: 5, sum: -1.2, late: false, days: 14 }];
+    const rowsAfter = METERS.map((m) => setupRow(after!, x.s, m15[x.i], m));
+    const rowBefore = setupRow(before!, x.s, m15[x.i], null);
+    check(
+      'after the switch the stored row says it in words: "3 × the risk; no profit lock: the stop stays where it is; closed at market after 5 hours if neither is hit" — whatever the meter read; before it, as stored until now',
+      rowsAfter.every((r) => r.tp_basis === NEW_BASIS && r.r_multiple === 3 && lockOf(r.tp_basis) === null && holdBarsOf(r.tp_basis) === 20 && r.take_profit === after!.takeProfit) &&
+        rowBefore.tp_basis.startsWith("3.5 × the risk; the stop moves to +0.2R as soon as price touches +0.4R (") && rowBefore.tp_basis.endsWith("; closed at market after 5 hours if neither is hit") && lockOf(rowBefore.tp_basis)?.at === FAST_LOCK.at && lockOf(rowBefore.tp_basis)?.to === FAST_LOCK.to && holdBarsOf(rowBefore.tp_basis) === 20,
+      rowsAfter[0].tp_basis
+    );
+    const noteAfter = setupNoteOf("XAU_USD", after!, after!, x.s, m15[x.i]);
+    const noteBefore = setupNoteOf("XAU_USD", before!, before!, x.s, m15[x.i]);
+    const textAfter = setupMessage(noteAfter, true);
+    check(
+      "the note of a setup after the switch says its exit in the owner's words — no profit lock, the stop stays, closed after 5 hours — and no order words; one before still says five hours the old way",
+      noteAfter.holdHours === 5 && noteAfter.noLock === true && textAfter.includes(`Followed silently the way the backtest does — ${NEW_EXIT_NOTE_WORDS}. The result goes in the feed as if taken.`) && !ORDER_WORDS.test(textAfter) &&
+        noteBefore.holdHours === 5 && !noteBefore.noLock && setupMessage(noteBefore, true).includes("Followed silently for 5 hours the way the backtest does") && !setupMessage(noteBefore, true).includes("no profit lock")
+    );
+  }
+  check(
+    "the scanner reads the meter only for a setup of the old exit, and hands the AI review the setup's exit",
+    sourceOf("lib/engine/scanner.ts").includes('if (setup.exit === "old" && meter === undefined) {') && sourceOf("lib/engine/scanner.ts").includes("exit: setup.exit,") && sourceOf("lib/chart-image/scene.ts").includes("if (setup?.exit) header.push({ text: `Exit: ${setup.exit}`")
+  );
+  check(
+    "nothing of a trade without a time limit is left: no paging of long trades, no null time limit, no 'open for days'",
+    !/followOpenTrade|NO_LIMIT|maxHoldBars === null|maxHoldBars: null|no time limit|open for days/.test(["lib/engine/outcomes.ts", "lib/backtest/trend.ts", "lib/analysis/lock.ts", "lib/engine/scanner.ts", "lib/telegram.ts", "components/TrendTracker.tsx", "lib/ai/review.ts", "app/api/analysis/route.ts", "app/backtests/page.tsx", "scripts/backtest.ts"].map(sourceOf).join("\n"))
+  );
+
+  // following a trade with no profit lock: minute by minute and on 15-minute candles
+  const t0 = Date.UTC(2024, 0, 8, 8) / 1000; // a Monday, 08:00 UTC
+  const buy = { ...longBuy, firedAt: t0 * 1000 + 8000 };
+  const path = minutePath(t0, t0 + 8 * H1, upAndBack(t0));
+  const plain = followTradeMinutes(buy, path, { lock: null, now: t0 + 8 * H1 });
+  const locked = followTradeMinutes(buy, path, { lock: FAST_LOCK, delaySeconds: TREND_LOCK_DELAY_SECONDS, now: t0 + 8 * H1 });
+  check(
+    "no profit lock: price goes through the old lock trigger and comes back — the stop never moves, nothing is touched, and it is closed at market at the close of its 20th candle (five hours)",
+    path.some((c) => c.high >= 110) && path.every((c) => c.low > 90 && c.high < 130) && plain.how === "time" && plain.touchedAt == null && plain.stop === 90 && plain.settlement?.outcome === "expired" &&
+      plain.settlement.hitTime === t0 + 19 * M15 && near(plain.settlement.hitPrice!, path.find((c) => c.time === t0 + 5 * H1 - 60)!.close) &&
+      // the old rule on the same path: the stop is moved, and the trade ends at it
+      locked.how === "lock" && locked.touchedAt != null && locked.stop === 102,
+    `${plain.how} at ${plain.settlement?.hitPrice?.toFixed(2)}; old rule ${locked.how}`
+  );
+  const coarse = followTrade(buy, quarterOf(path), { lock: null });
+  check(
+    "…and the same on 15-minute candles: the stop stays at 90, closed at the close of the 20th candle",
+    coarse.stop === 90 && coarse.settlement?.outcome === "expired" && coarse.settlement.hitTime === t0 + 19 * M15 && near(coarse.settlement.hitPrice!, plain.settlement!.hitPrice!)
+  );
+  const toTarget = minutePath(t0, t0 + 8 * H1, (t) => (t >= t0 + 4 * H1 && t < t0 + 4 * H1 + 300 ? 131 : upAndBack(t0)(t)));
+  const won = followTradeMinutes(buy, toTarget, { lock: null, now: t0 + 8 * H1 });
+  check("a target reached in the fifth hour: a win at the target, +3R", won.how === "target" && won.settlement?.hitPrice === 130 && near(won.settlement.r, 3));
+}
+
+// the backtest, as live: each setup with the exit it had, the old one before the switch and the new one from it
+{
+  const oldRun = runTrendBacktest({ pair: "XAU_USD", m15, h1, daily, exit: () => "old" });
+  check("on the generated market (2024–25) the backtest as live is the old exit for every trade, exactly as before", JSON.stringify(oldRun) === JSON.stringify(trades) && trades.every((t) => t.exit === "old" && t.lockAt === TREND_LOCK_AT_R));
+  const newRun = runTrendBacktest({ pair: "XAU_USD", m15, h1, daily, exit: () => "new" });
+  check(
+    "--exit=new: no trade has a lock or ends at a moved stop, none is held past the five hours, one at a time",
+    newRun.length > 50 && newRun.every((t) => t.exit === "new" && t.lockAt === null && t.lockTo === null && ["stop", "target", "time", "open"].includes(t.outcome) && t.bars <= TREND_MAX_HOLD_BARS) &&
+      newRun.every((t, k) => k === 0 || t.entryTime >= newRun[k - 1].exitTime) && newRun.some((t) => t.outcome === "time") &&
+      newRun.filter((t) => t.outcome === "target").every((t) => near(t.exitPrice, t.takeProfit)) && newRun.filter((t) => t.outcome === "stop").every((t) => (t.direction === "long" ? t.exitPrice <= t.stopLoss : t.exitPrice >= t.stopLoss)),
+    `${newRun.length} trades: ${["stop", "target", "time", "open"].map((o) => `${o} ${newRun.filter((t) => t.outcome === o).length}`).join(", ")}`
+  );
+  // the switch placed in the middle of the generated market
+  const mid = trades[Math.floor(trades.length / 2)].entryTime;
+  const switched = runTrendBacktest({ pair: "XAU_USD", m15, h1, daily, exit: (t) => (t >= mid ? "new" : "old") });
+  const n = switched.findIndex((t) => t.entryTime >= mid);
+  check(
+    "a switch in the middle: every trade entered before it is the old run's trade, unchanged; every trade from it has the new exit",
+    n > 10 && JSON.stringify(switched.slice(0, n)) === JSON.stringify(trades.slice(0, n)) && switched.slice(n).every((t) => t.exit === "new" && t.lockAt === null) && switched.slice(0, n).every((t) => t.exit === "old"),
+    `${n} before, ${switched.length - n} after`
+  );
+  // the backtest's two ways of following a trade are one rule under the new exit too
+  const at = new Map(m15.map((c, k) => [c.time, k]));
+  const asMinutes = runTrendBacktest({ pair: "XAU_USD", m15, h1, daily, exit: () => "new", minutes: (t) => m15.slice(at.get(t)!, at.get(t)! + TREND_MAX_HOLD_BARS + 1) });
+  check(
+    "a trade with no profit lock followed on minute candles ends at the same candle, price and outcome as on 15-minute candles",
+    asMinutes.length === newRun.length && asMinutes.every((t, k) => t.entryTime === newRun[k].entryTime && t.outcome === newRun[k].outcome && near(t.exitPrice, newRun[k].exitPrice) && t.bars === newRun[k].bars && near(t.rAchieved, newRun[k].rAchieved)),
+    `${asMinutes.length} against ${newRun.length}`
+  );
+  // the meter's shadow trades and the quarterly choice of the stop rule measure the old exit, whatever the switch
+  const script = sourceOf("scripts/backtest.ts");
+  check(
+    "the meter's shadow trades are always of the old exit; the backtest script's --exit is one rule for the whole run (new = no lock, five hours, 1:3; old = the lock and the quarterly picks), refused with --save, and its dump says each trade's exit",
+    sourceOf("lib/analysis/meter.ts").includes('exit: () => "old" })') && script.includes('flag("exit")') && script.includes("exit: OLD_EXIT") && script.includes('EXIT_FIXED === "new" ? () => 3') &&
+      script.includes("QUARTERLY_PICKS = TARGET_PICKS.filter((p) => !p.owner)") && script.includes("exit: t.exit") && script.includes("hold: t.exitTime - t.entryTime")
   );
 }
 
@@ -1337,8 +1550,8 @@ console.log("\nthe gold chart and panel");
   );
   const layer = (id: string) => new RegExp(`\\{ id: "${id}",[^}]*on: (true|false) \\}`).exec(dash)?.[1];
   check(
-    "the layers the rules are built on are on by default — structure, both zones, the EMAs, the quiet hours; yesterday's levels are off; the choice is kept under a new key, so every browser gets them once",
-    ["trend", "position", "history", "structure", "zones", "sd", "emas", "quiet", "volume"].every((id) => layer(id) === "true") && layer("context") === "false" && dash.includes('"dts.chartLayers.v2"') && dash.includes("KEPT_FROM_V1")
+    "the layers the chart is read on are on by default — structure, both zones, the EMAs; yesterday's levels are on, and the old rules' next entry and quiet hours off (the approved AI-led plan, 9 Dec 2026, steps A and C); the choice is kept under a new key, so every browser gets them once",
+    ["position", "history", "structure", "zones", "sd", "emas", "volume"].every((id) => layer(id) === "true") && layer("context") === "true" && layer("trend") === "false" && layer("quiet") === "false" && dash.includes('"dts.chartLayers.v3"') && dash.includes("KEPT_FROM_V2") && !/KEPT_FROM_V2[^\n]*"(context|trend|quiet)"/.test(dash)
   );
   check(
     "the quiet-hours band says only the pullback is taken then, not that nothing is",
@@ -1383,8 +1596,212 @@ console.log("\nthe gold chart and panel");
   );
 }
 
+// ───────────── the three gold strategies (9 December 2026): each on its own rows, the trend scalp unchanged ─────────────
+console.log("\nthe three gold strategies: identity, send rules, rows, notes");
+{
+  check(
+    "a row is a strategy's only with its name AND its prefix: trendline + tltouch:, fibonacci + fibret:; the old copy's fibonacci rows (no variant, or tori-v3:…), a removed system's tl:… and crossed names are nobody's",
+    STRATEGY_IDS.join() === "trend,trendline,fibonacci" && STRATEGY_KEY_PREFIX.trendline === "tltouch:" && STRATEGY_KEY_PREFIX.fibonacci === "fibret:" &&
+      strategyOf({ strategy: "trendline", variant: "tltouch:1796716800:u:1796400000-1796500000" }) === "trendline" && strategyOf({ strategy: "fibonacci", variant: "fibret:1796716800:l:1796400000-1796500000" }) === "fibonacci" &&
+      strategyOf({ strategy: "fibonacci", variant: null }) === null && strategyOf({ strategy: "fibonacci" }) === null && strategyOf({ strategy: "fibonacci", variant: "tori-v3:fibonacci:1-2" }) === null && strategyOf({ strategy: "trendline", variant: "tl:bounce:up:1:2" }) === null &&
+      strategyOf({ strategy: "fibonacci", variant: "trend:1" }) === null && strategyOf({ strategy: "trend", variant: "tltouch:1" }) === null && strategyOf({ strategy: "trendline", variant: "fibret:1:l:1-2" }) === null && STRATEGY_NAMES.fibonacci === "Fibonacci retracement"
+  );
+  check(
+    "the close of a stored setup's candle is read from any live key: the candle's open (first after the prefix) + 15 minutes",
+    keyCloseOf("trend:1796716800") === 1796717700 && keyCloseOf("tltouch:1796716800:u:1-2") === 1796717700 && keyCloseOf("fibret:1796716800:l:1-2") === 1796717700 && keyCloseOf("tori-v3:fibonacci:1-2") === null && keyCloseOf(null) === null &&
+      signalCloseOf({ strategy: "fibonacci", variant: "fibret:1796716800:l:1-2" }) === 1796717700 && signalCloseOf({ strategy: "fibonacci", variant: null }) === null && signalCloseOf({ strategy: "trend", variant: "fibret:1796716800:l:1-2" }) === null &&
+      enteredAt({ strategy: "trendline", variant: "tltouch:1796716800:u:1-2", created_at: "2026-12-10T00:00:00Z" }) === 1796717700 && enteredAt({ strategy: "fibonacci", variant: null, created_at: "2026-12-10T00:00:00Z" }) === Date.parse("2026-12-10T00:00:00Z") / 1000
+  );
+  const T = 1796716800;
+  const stored = (strategy: string, variant: string | null, open = true): StoredSignal => ({ strategy, variant, direction: "long", status: "active", outcome: open ? null : "loss", outcome_at: open ? null : new Date((T - 3600) * 1000).toISOString(), entry: 100, stop_loss: 90 });
+  const tlOpen = stored("trendline", `tltouch:${T - 7200}:u:${T - 90000}-${T - 50000}`);
+  const tori = stored("fibonacci", null);
+  const trade = (prefix: string, rest = "") => ({ key: `${prefix}${T}${rest}`, direction: "short" as const, time: T + 900, entry: 200 });
+  check(
+    "one open setup PER strategy: an open trendline setup blocks a trendline flag, not a Fibonacci or a trend-scalp one; the old copy's open fibonacci row (no variant) blocks nothing",
+    strategyBlock([tlOpen], "trendline", trade("tltouch:", ":d:1-2"), false, true)?.includes("one trade at a time") === true && strategyBlock([tlOpen], "fibonacci", trade("fibret:", ":s:1-2"), false, true) === null && strategyBlock([tlOpen], "trend", trade("trend:")) === null &&
+      strategyBlock([tori], "fibonacci", trade("fibret:", ":s:1-2"), false, true) === null && strategyBlock([tori], "trend", trade("trend:")) === null && strategyBlock([stored("trend", `trend:${T - 1800}`)], "trend", trade("trend:"))?.includes("one trade at a time") === true
+  );
+  const closedLine = stored("trendline", `tltouch:${T - 86400}:u:${T - 900000}-${T - 500000}`, false);
+  check(
+    "one attempt per line / per leg: a line or leg already sent (whatever became of it) blocks a setup on it at another candle; another line does not; the key of the line claim",
+    strategyBlock([closedLine], "trendline", trade("tltouch:", `:u:${T - 900000}-${T - 500000}`), false, true)?.includes("one attempt per line") === true && strategyBlock([closedLine], "trendline", trade("tltouch:", `:u:${T - 900000}-${T - 400000}`), false, true) === null &&
+      anchorBlock([{ variant: `fibret:${T - 86400}:l:5-6` }], `fibret:${T}:l:5-6`)?.includes("one attempt per leg") === true && anchorOf("trend:1") === null && anchorOf(`tltouch:${T}:u:1-2`) === "tltouch:u:1-2" &&
+      anchorClaimKey(`tltouch:${T}:u:1-2`) === "note:tltouch:line:u:1-2" && anchorClaimKey(`fibret:${T}:l:3-4`) === "note:fibret:leg:l:3-4" && anchorClaimKey(`trend:${T}`) === null
+  );
+  check(
+    "each strategy can be switched off: GOLD_STRATEGIES lists the ones on (default: all three; unknown names ignored)",
+    [...goldStrategies({})].join() === "trend,trendline,fibonacci" && [...goldStrategies({ GOLD_STRATEGIES: "trend" })].join() === "trend" && [...goldStrategies({ GOLD_STRATEGIES: " trendline , fib , fibonacci" })].join() === "trendline,fibonacci" && [...goldStrategies({ GOLD_STRATEGIES: "" })].length === 3
+  );
+
+  // a trendline and a Fibonacci setup as their modules give them (the shape only matters here)
+  const line = { id: "u:1796400000-1796500000", dir: 1 as const, a: { index: 400, time: 1796400000, price: 4000, known: 0 }, b: { index: 420, time: 1796472000, price: 4010, known: 0 }, slope: 0.5, atr: 8, touch: 2, pierce: 1.2, slopeCap: 1.2, touches: [], created: 0, dead: null, channelOffset: 20 };
+  const tl: TrendlineSetup = { key: `tltouch:${T}:${line.id}`, anchor: line.id, direction: "long", time: T + 900, entry: 4030, stopLoss: 4020, takeProfit: 4060, targetR: 3, risk: 10, atr: 8, trigger: "pin bar", line, touchNo: 3, touches: [], touchLow: 4021.5, lineAtEntry: 4022.3, overshootAtr: 0, candleAtr: 1.1, structuralTarget: { price: 4055, r: 2.5, what: "the last 1-hour swing high" }, channel: { price: 4071, r: 4.1 }, h4Dir: 1, h1Dir: -1, dailyTrend: 1, exit: "new" };
+  const leg = { id: "l:1796400000-1796410800", dir: 1 as const, a: { time: 1796400000, price: 3990, index: 400 }, brk: { time: 1796410800, index: 403, level: 4020 }, b: { time: 1796421600, price: 4070, tf: "H1" as const, close: 1796425200 }, atr: 16, reachedAt: 0, endedAt: null, state: "in zone" as const };
+  const fib: FibSetup = { key: `fibret:${T}:${leg.id}`, anchor: leg.id, direction: "long", time: T + 900, entry: 4015, stopLoss: 3988.4, takeProfit: 4094.8, targetR: 3, risk: 26.6, atr: 8, trigger: "engulfing", leg, retracePct: 68.75, levels: [0, 0.236, 0.382, 0.5, 0.618, 0.65, 0.705, 0.786, 1].map((r) => ({ r, price: 4070 - r * 80 })), ext: [0.272, 0.618].map((r) => ({ r, price: 4070 + r * 80 })), zone: [4007.12, 4020.56], confluence: [{ name: "1-hour EMA50 4012.00", low: 4012, high: 4012 }], targets: { zero: { price: 4070, r: 2.07 }, ext127: { price: 4091.76, r: 2.89 }, ext162: { price: 4119.44, r: 3.93 } }, legAtr: 5, candleAtr: 1.2, h4Dir: 1, h1Dir: 1, dailyTrend: 1, exit: "new" };
+  const checks = [{ label: "4-hour structure up", met: true }, { label: "A rejection candle", met: true }];
+  const rowTl = setupRowTl(tl, checks);
+  const rowFib = setupRowFib(fib, checks);
+  check(
+    "a trendline or Fibonacci row carries the gold exit's own sentences — no profit lock (lockOf null) and five hours (holdBarsOf 20) — the fixed 3R, its checks and its entry candle",
+    [rowTl, rowFib].every((r) => lockOf(r.tp_basis) === null && holdBarsOf(r.tp_basis) === 20 && r.tp_basis.startsWith(`3 × the risk; ${NO_LOCK_SENTENCE}; ${holdSentence(5)}; `) && r.r_multiple === 3 && r.confidence === 2 && r.confirmations["Entry: " + (r === rowTl ? "pin bar" : "engulfing")] === true) &&
+      rowTl.tp_basis.includes("structural target: the last 1-hour swing high 4055.00 = 2.5R") && rowTl.sl_basis.startsWith("Below the 1-hour up line") && rowFib.sl_basis.startsWith("Below the leg's origin") && rowFib.tp_basis.includes("161.8 %"),
+    `${rowTl.tp_basis} | ${rowFib.tp_basis}`
+  );
+
+  // the notes: the strategy's name, the drawing's numbers, both reference prices, "not tested", the exit; no grade, no order words
+  const base = { pair: "XAU_USD", direction: "long" as const, close: 4030, closedAt: T + 900, wrongLevel: 4020, targetLevel: 4060, targetR: 3, stopWhy: "below the line", confirmations: checks, h4Dir: 1 as const, h1Dir: -1 as const, dailyTrend: 1 as const, zones: [{ low: 4040, high: 4044, touches: 3 }], sdZones: [], candleAtr: 1.1, holdHours: 5, chartUrl: "https://example.test/?asOf=x&focus=trendline", ai: "follows" as const };
+  const tn: TrendlineNote = { ...base, kind: "trendline", trigger: "pin bar", touchNo: 3, line: { a: { time: 1796400000, price: 4000 }, b: { time: 1796472000, price: 4010 }, slope: 0.5, slopeCap: 1.2, touches: [], atEntry: 4022.3 }, touchLow: 4021.5, overshootAtr: 0, structuralTarget: tl.structuralTarget, channel: tl.channel };
+  const fn: FibNote = { ...base, kind: "fibonacci", trigger: "engulfing", wrongLevel: 3988.4, targetLevel: 4094.8, close: 4015, leg: { a: { time: 1796400000, price: 3990 }, b: { time: 1796421600, price: 4070 }, brk: { time: 1796410800, level: 4020 } }, legAtr: 5, retracePct: 68.75, levels: fib.levels, ext: fib.ext, confluence: ["1-hour EMA50 4012.00 (a_b)"], targets: fib.targets };
+  const texts = [trendlineMessage(tn), trendlineMessage(tn, true), fibMessage(fn), fibMessage(fn, true)];
+  check(
+    "the trendline note: TRENDLINE TOUCH, the touch number, the line's A, B, slope and price under the candle, both reference prices, the ratio, the 1-hour read shown, 'not tested', the exit, no grade",
+    texts.slice(0, 2).every((t) => t.includes("TRENDLINE TOUCH") && t.includes("3rd touch of a 1-hour up line") && t.includes("4000.00") && t.includes("4010.00") && t.includes("0.50 per 1-hour candle (cap 1.20)") && t.includes("at 4022.30 under this candle") && t.includes("4020.00") && t.includes("4060.00") && t.includes(`${targetLabel(3)} reference level`) && t.includes("1-hour structure down") && t.includes(NOT_TESTED) && t.includes(NEW_EXIT_NOTE_WORDS) && t.includes("the last 1-hour swing high 4055.00 = 2.5R") && t.includes("channel line 4071.00 = 4.1R")),
+    texts[1].split("\n").slice(0, 4).join(" | ")
+  );
+  check(
+    "the Fibonacci note: FIBONACCI RETRACEMENT, the leg (A, B, the broken level), every level price, the confluence, the 161.8 % extension, the evidence sentence, 'not tested', the exit, no grade",
+    texts.slice(2).every((t) => t.includes("FIBONACCI RETRACEMENT") && t.includes("pullback to 69 % of a 1-hour up leg") && t.includes("3990.00") && t.includes("4070.00") && t.includes("broke 4020.00") && ["61.8 % 4020.56", "78.6 % 4007.12", "50 % 4030.00", "38.2 % 4039.44", "100 % 3990.00"].every((x) => t.includes(x)) && t.includes("161.8 % extension 4119.44") && t.includes("Fib ratios alone have no measured edge") && t.includes(NOT_TESTED) && t.includes(NEW_EXIT_NOTE_WORDS) && t.includes("bullish engulfing")),
+    texts[3].split("\n").slice(0, 3).join(" | ")
+  );
+  check(
+    "both notes: no grade, no 'of 6 confirmations', no order words, a ratio only from targetLabel, the read's text escaped in the formatted note and not in the plain one, under Telegram's 4096 characters",
+    texts.every((t) => !/grade|of 6 confirmations/i.test(t) && !ORDER_WORDS.test(t) && t.length < 4096) && texts[2].includes("(a\\_b)") && texts[3].includes("(a_b)") && MARKS.test(texts[0]) && !/\*|`/.test(texts[1]),
+    texts.map((t) => t.length).join(", ")
+  );
+  // the zones: nearest first, each with its distance; the zone the price is inside (the level the setup comes off) named apart, never "in the way"
+  const zoned = trendlineMessage({ ...tn, zones: [{ low: 4050, high: 4052, touches: 2 }, { low: 4028, high: 4033, touches: 4 }, { low: 4040, high: 4044, touches: 3 }] }, true).split("\n").find((l) => l.startsWith("Zones:")) ?? "";
+  const sellZoned = fibMessage({ ...fn, direction: "short", close: 4015, wrongLevel: 4040, targetLevel: 3940, zones: [{ low: 3950, high: 3960, touches: 2 }, { low: 3990, high: 4000, touches: 3 }, { low: 4010, high: 4020, touches: 4 }] }, true).split("\n").find((l) => l.startsWith("Zones:")) ?? "";
+  check(
+    "the trendline and Fibonacci notes' zones: the zone the price is inside is named as such, not as one in the way; the others nearest first, with how far",
+    zoned.startsWith("Zones: price is inside the S/R zone 4028.00–4033.00 (4 touches) · in the way to the 1:3 level: resistance 4040.00–4044.00 (3 touches), 10.00 above; resistance 4050.00–4052.00 (2 touches), 20.00 above ·") &&
+      sellZoned.includes("price is inside the S/R zone 4010.00–4020.00 (4 touches) · in the way to the 1:3 level: support 3990.00–4000.00 (3 touches), 15.00 below; support 3950.00–3960.00 (2 touches), 55.00 below ·") &&
+      trendlineMessage({ ...tn, zones: [{ low: 4028, high: 4033, touches: 4 }] }, true).includes("no other support/resistance zone before the 1:3 level") && trendlineMessage({ ...tn, zones: [] }, true).includes("Zones: no support/resistance zone before the 1:3 level"),
+    `${zoned} | ${sellZoned}`
+  );
+  check(
+    "the trendline and Fibonacci reviews do not reject on the 1-hour structure (it is only shown; they need the 4-hour), the trend scalp's still does",
+    REVIEW_SYSTEM.includes("the 4-hour or 1-hour structure is against it") && (["trendline", "fibonacci"] as const).every((id) => !reviewSystem(id).includes("4-hour or 1-hour structure is against it") && reviewSystem(id).includes("- the 4-hour structure is against it") && reviewSystem(id).includes("the 4-hour structure the rules require"))
+  );
+  const n1 = strategyNotice({ id: "x", strategy: "trendline", direction: "long", close: 4030, closedAt: T + 900, trigger: "pin bar" });
+  const n2 = strategyNotice({ id: "y", strategy: "fibonacci", direction: "short", close: 4030, closedAt: T + 900, trigger: "engulfing" });
+  check(
+    "the phone notice of a trendline or Fibonacci setup: the strategy, 'not tested', a flag not a trade, no grade; its link opens the 1-hour drawing",
+    n1.title === "Potential setup — gold, buy side · Trendline touch" && n2.title === "Potential setup — gold, sell side · Fibonacci" && [n1, n2].every((n) => n.body.includes("Not tested") && n.body.includes("A flag for your own analysis, not a trade") && !/grade|confirmations/i.test(n.body) && n.kind === "setup") && n1.url?.endsWith("&focus=trendline") === true && n2.url?.endsWith("&focus=fibonacci") === true && chartPath(T) === chartPath(T, undefined)
+  );
+  // the AI review's instructions: the trend scalp's exactly as before the build; the others share the core, with no test numbers and no order words
+  const hash = crypto.createHash("sha256").update(REVIEW_SYSTEM.replaceAll(NO_LOCK_LIVE_FROM_WORDS, "2026-12-09 12:00 UTC")).digest("hex"); // the switch moment, set at the deploy, aside
+  check(
+    "the trend scalp's review instructions are the ones of before 9 December 2026, to the byte; the trendline and Fibonacci ones keep its way of reading a chart and its answer, name what their rules checked, quote no test number and no order word",
+    reviewSystem("trend") === REVIEW_SYSTEM && hash === "8af05ac6935392adc958dcb5963960cc8827b766738533245060cbf8250e0924" &&
+      (["trendline", "fibonacci"] as const).every((id) => {
+        const t = reviewSystem(id);
+        return t.includes("The owner's way of reading a chart") && t.includes('"approve": true or false') && t.includes("This strategy has no test") && !ORDER_WORDS.test(t) && ![2, 2.5, 3, 3.5, 4].some((r) => t.includes(`about ${GRADE_TEST[r].all} in 100`)) && t.includes(NEW_EXIT_NOTE_WORDS);
+      }) && reviewSystem("trendline").includes("TRENDLINE TOUCH") && reviewSystem("fibonacci").includes("Fib ratios alone have no measured edge"),
+    hash
+  );
+  check(
+    "the new modules mention neither the auto-execution nor a tori-… key; the scanner reads each strategy's rows by name AND prefix; the trend scalp's send rules see only its own rows",
+    ["lib/analysis/trendline.ts", "lib/analysis/fibonacci.ts", "lib/analysis/patterns.ts", "lib/engine/strategies.ts", "lib/display/strategyRead.ts"].every((f) => sourceOf(f).length > 0 && !/autotrade/i.test(sourceOf(f)) && !/["'`]tori-/.test(sourceOf(f))) &&
+      sourceOf("lib/engine/scanner.ts").includes('.eq("strategy", id).like("variant", `${STRATEGY_KEY_PREFIX[id]}%`)') && sourceOf("lib/engine/scanner.ts").includes("return strategyBlock(rows, c.strategy, c.signal, c.late, c.anchorClaim != null);") && !sourceOf("lib/engine/scanner.ts").includes('.in("strategy"')
+  );
+}
+
 // ───────────── the checks that have to wait for something: the service worker and the Telegram fallback ─────────────
 void (async () => {
+  // the one-minute check of a trade with no profit lock (scoreOpenSignals), with a stand-in for OANDA and the database
+  console.log("\nthe one-minute check of a trade with no profit lock");
+  {
+    const realFetch = globalThis.fetch;
+    const realKey = process.env.OANDA_API_KEY;
+    const nowS = Math.floor(Date.now() / 1000);
+    type Ask = { granularity: string; from: number; to: number; returned: number };
+    const run = async (market: Candle[], rows: Record<string, unknown>[]) => {
+      const asked: Ask[] = [];
+      const updates: { id: unknown; patch: Record<string, unknown> }[] = [];
+      process.env.OANDA_API_KEY = "verify-only-not-a-key";
+      globalThis.fetch = (async (url: unknown) => {
+        const u = new URL(String(url));
+        const granularity = u.searchParams.get("granularity")!;
+        const from = Date.parse(u.searchParams.get("from") ?? "") / 1000;
+        const to = Date.parse(u.searchParams.get("to") ?? "") / 1000;
+        const size = granularity === "M1" ? 60 : M15;
+        const source = granularity === "M1" ? market : quarterOf(market);
+        const candles = source.filter((c) => c.time + size > from && c.time < to).map((c) => ({ time: new Date(c.time * 1000).toISOString(), complete: c.time + size <= nowS, volume: 1, mid: { o: String(c.open), h: String(c.high), l: String(c.low), c: String(c.close) } }));
+        asked.push({ granularity, from, to, returned: candles.length });
+        return new Response(JSON.stringify({ candles }), { status: 200, headers: { "content-type": "application/json" } });
+      }) as typeof fetch;
+      const chain = (result: () => unknown, onEnd?: () => void) => {
+        const q: Record<string, unknown> = {};
+        for (const m of ["select", "is", "gt", "order", "limit", "eq"]) q[m] = () => q;
+        q.then = (resolve: (v: unknown) => void) => {
+          onEnd?.();
+          resolve(result());
+        };
+        return q;
+      };
+      const db = {
+        from: () => ({
+          select: () => chain(() => ({ data: rows, error: null })),
+          update: (patch: Record<string, unknown>) => {
+            let id: unknown = null;
+            const q = chain(() => ({ data: [], error: null }), () => updates.push({ id, patch }));
+            q.eq = (col: string, v: unknown) => ((id = col === "id" ? v : id), q);
+            return q;
+          },
+        }),
+      } as unknown as Parameters<typeof scoreOpenSignals>[0];
+      try {
+        const settled = await scoreOpenSignals(db, { force: true, fast: true });
+        return { settled, asked, updates };
+      } finally {
+        globalThis.fetch = realFetch;
+        if (realKey == null) delete process.env.OANDA_API_KEY;
+        else process.env.OANDA_API_KEY = realKey;
+      }
+    };
+    const row = (id: string, tp_basis: string, at: number) => ({ id, pair: "XAU_USD", strategy: "trend", variant: `trend:${Math.floor(at / M15) * M15 - M15}`, created_at: new Date(at * 1000).toISOString(), ...longBuy, trail_distance: null, trail_stop: null, trail_checked_at: null, tp_basis });
+    // stored two hours ago (3 minutes into its entry candle); price has gone through the old lock trigger and come back
+    const young = Math.floor((nowS - 2 * H1) / M15) * M15 + 180;
+    const youngPath = minutePath(Math.floor(young / M15) * M15, nowS + 60, upAndBack(young));
+    const quiet = await run(youngPath, [row("a", NEW_BASIS, young)]);
+    check(
+      "a trade with no profit lock, two hours old, through the old lock trigger: nothing is recorded on it and it stays open",
+      youngPath.some((c) => c.time > young && c.high >= 105) && quiet.settled === 0 && quiet.updates.length === 0 && quiet.asked.length === 1 && quiet.asked[0].granularity === "M1",
+      quiet.asked.map((a) => `${a.granularity} ${a.returned}`).join(" · ")
+    );
+    // the same trade with the old rule's words: the touch is recorded once, silently
+    const oldQuiet = await run(youngPath, [row("b", OLD_BASIS, young)]);
+    check(
+      "…while a row of the old rule on the same prices has its touch recorded (the stop to +0.2R) — the old rows are followed exactly as before",
+      oldQuiet.updates.length === 1 && oldQuiet.updates[0].id === "b" && oldQuiet.updates[0].patch.trail_stop === 102,
+      JSON.stringify(oldQuiet.updates)
+    );
+    // stored seven hours ago: its five hours are over, it is closed at market at the close of its 20th candle
+    const old = Math.floor((nowS - 7 * H1) / M15) * M15 + 180;
+    const oldPath = minutePath(Math.floor(old / M15) * M15, nowS + 60, upAndBack(old));
+    const expired = await run(oldPath, [row("c", NEW_BASIS, old)]);
+    const u = expired.updates.find((x) => x.id === "c")?.patch ?? {};
+    const lastCandle = Math.floor(old / M15) * M15 + 19 * M15;
+    check(
+      "a trade with no profit lock open past its five hours is closed at the close of its 20th 15-minute candle, the stop never moved",
+      expired.settled === 1 && expired.updates.length === 1 && u.outcome != null && u.outcome_at === new Date(lastCandle * 1000).toISOString() &&
+        near(Number(u.outcome_price), oldPath.filter((c) => c.time < lastCandle + M15).at(-1)!.close) && !("trail_stop" in u),
+      JSON.stringify(u)
+    );
+    // a trendline and a Fibonacci row (their own prefixes, the same exit sentences) and an open row of the old copy (fibonacci, no variant)
+    const open = Math.floor(old / M15) * M15 - M15;
+    const tlRow = { ...row("tl", `${NEW_BASIS}; structural target: the last 1-hour swing high 110.00 = 1.0R`, old), strategy: "trendline", variant: `tltouch:${open}:u:1-2` };
+    const fibRow = { ...row("fib", `${NEW_BASIS}; Fib targets: 0 % 120.00 = 2.0R`, old), strategy: "fibonacci", variant: `fibret:${open}:l:1-2` };
+    const toriRow = { ...row("tori", "anything", old), strategy: "fibonacci", variant: null };
+    const both = await run(oldPath, [tlRow, fibRow, toriRow]);
+    check(
+      "a trendline and a Fibonacci row are followed by the one-minute check like the trend scalp's — no lock, closed at the close of their 20th candle, never the five-day close of the removed systems; the old copy's row is not touched",
+      both.settled === 2 && both.updates.length === 2 && both.updates.every((x) => (x.id === "tl" || x.id === "fib") && x.patch.outcome_at === new Date(lastCandle * 1000).toISOString() && !("trail_stop" in x.patch)) && both.asked.every((a) => a.granularity === "M1"),
+      JSON.stringify(both.updates.map((x) => x.id))
+    );
+  }
+
   // the service worker (public/sw.js), run here with a stand-in for the browser
   {
     type Shown = { title: string; opts: { requireInteraction: boolean; renotify: boolean; vibrate: number[]; tag: string } };
@@ -1473,9 +1890,9 @@ void (async () => {
     );
     check(
       "the second message quotes the test for the ratio of the setup it is about — 11 against 7 in 100 at 1:3.5, 29 against 20 at 1:2 — and the scanner hands it the note's ratio",
-      [res("supports"), res("rejects"), res("error", "x")].every((r) => msg(five, r).includes("Only the confirmations are tested (about 11 in 100 reach a 1:3.5 level with 5 or more, 7 with fewer).") && msg({ ...five, targetR: 2 }, r).includes("(about 29 in 100 reach a 1:2 level with 5 or more, 20 with fewer).") && !msg({ ...five, targetR: 2 }, r).includes("1:3")) &&
-        msg({ ...five, targetR: 2.75 }, res("supports")).includes("(about 53 in 100 reach a 1:1 level with 5 or more, 48 with fewer; a 1:2.75 level was not measured).") &&
-        sourceOf("lib/engine/scanner.ts").includes("of: c.note.confirmations.length, targetR: c.note.targetR }") && sourceOf("lib/telegram.ts").includes('gradeSentence(met, n.confirmations.length, n.ai ?? "off", n.targetR)')
+      [res("supports"), res("rejects"), res("error", "x")].every((r) => msg(five, r).includes("Only the confirmations are tested (about 11 in 100 reach a 1:3.5 level within five hours with 5 or more, 7 with fewer).") && msg({ ...five, targetR: 2 }, r).includes("(about 29 in 100 reach a 1:2 level within five hours with 5 or more, 20 with fewer).") && !msg({ ...five, targetR: 2 }, r).includes("1:3")) &&
+        msg({ ...five, targetR: 2.75 }, res("supports")).includes("(about 53 in 100 reach a 1:1 level within five hours with 5 or more, 48 with fewer; a 1:2.75 level was not measured).") &&
+        sourceOf("lib/engine/scanner.ts").includes("of: c.note.confirmations.length, targetR: c.note.targetR, exit: c.exit }") && sourceOf("lib/telegram.ts").includes('gradeSentence(met, n.confirmations.length, n.ai ?? "off", n.targetR)')
     );
     check("the AI review is off without its key, and can be switched off", !reviewAvailable({}) && reviewAvailable({ OPENROUTER_API_KEY: "k" }) && !reviewAvailable({ OPENROUTER_API_KEY: "k", AI_REVIEW: "off" }) && noteOf(few.i, false, "off")!.ai === "off" && noteOf(at.i)!.ai === "follows");
 

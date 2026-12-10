@@ -4,6 +4,7 @@ import { runBtcBacktest, type BtcTrade } from "@/lib/backtest/btc";
 import results from "@/lib/backtest/btc-results.json";
 import { fetchCandles } from "@/lib/oanda";
 import { sendTelegramMessage } from "@/lib/telegram";
+import { rulesLiveAt } from "@/lib/ai-led/config";
 import type { Candle } from "@/lib/types";
 
 /**
@@ -39,6 +40,13 @@ import type { Candle } from "@/lib/types";
  * the first message already gives the stop-move level. A trade whose first
  * message was not sent (it started before this went live, was found more than
  * four hours late, or was already over) gets no messages.
+ *
+ * From BTC_AI_FROM (lib/ai-led/config.ts, the AI-led design step D) the AI
+ * decides Bitcoin's trades: a rule trade that begins at or after that moment
+ * is never announced, and the candles are no longer read for it (neither
+ * after a 4-hour close nor every minute while it would be open). A rule trade
+ * announced before the switch keeps its stop-move and close messages to its
+ * end, exactly as before. With the far-future placeholder nothing changes.
  */
 
 const TIMEFRAME = "H4";
@@ -172,6 +180,8 @@ export async function runBtcNotices(
     force?: boolean;
     send?: (text: string) => Promise<void>;
     load?: (nowSec: number) => Promise<BtcCandles>;
+    /** for the checks only: a switch moment in place of BTC_AI_FROM (the constant stays a placeholder until the deploy) */
+    aiFrom?: number;
   } = {}
 ): Promise<string[]> {
   if (!supabase) return [];
@@ -188,7 +198,10 @@ export async function runBtcNotices(
   if (stateError) throw new Error(`btc state: ${stateError.message}`);
   const state = ((stateRows?.[0] as Row | undefined)?.payload ?? null) as Payload;
   const lastClose = Math.floor(nowSec / BTC_CHART_SECONDS) * BTC_CHART_SECONDS;
-  const entryDue = state?.checked !== lastClose && nowSec - lastClose <= ENTRY_RETRY_SECONDS;
+  /** a rule trade that began at this moment is announced: only before BTC_AI_FROM (from then the AI decides Bitcoin's trades) */
+  const announces = (entryTime: number) => (opts.aiFrom != null ? entryTime < opts.aiFrom : rulesLiveAt(BTC_PAIR, entryTime));
+  // a trade of a close at or after the switch would never be announced: that close is not read for one
+  const entryDue = state?.checked !== lastClose && nowSec - lastClose <= ENTRY_RETRY_SECONDS && announces(lastClose);
   if (!opts.force && !entryDue && state?.open !== true) return [];
 
   const loadMs = Math.min(LOAD_TIMEOUT_MS, left() - MIN_LEFT_TO_SEND_MS);
@@ -277,7 +290,7 @@ export async function runBtcNotices(
     const base = `btc:${t.entryTime}`;
     const fresh = nowSec - t.entryTime <= MAX_ENTRY_AGE_SECONDS;
     // a trade already over when it is first seen is not announced: there is nothing left to act on
-    if (!sent(`${base}:open`) && fresh && t.outcome === "open" && t.entryTime <= nowSec) await once(`${base}:open`, entryMessage(t, nowSec, priceNow), t);
+    if (!sent(`${base}:open`) && fresh && t.outcome === "open" && t.entryTime <= nowSec && announces(t.entryTime)) await once(`${base}:open`, entryMessage(t, nowSec, priceNow), t);
     // only a trade whose first message went out is followed
     if (!sent(`${base}:open`)) continue;
     if (closedOf(t)) {
@@ -292,7 +305,7 @@ export async function runBtcNotices(
   const open = trades.some(
     (t) =>
       (sent(`btc:${t.entryTime}:open`) && !sent(`btc:${t.entryTime}:close`) && !(closedOf(t) && nowSec - t.exitTime > MAX_EVENT_AGE_SECONDS)) ||
-      (!sent(`btc:${t.entryTime}:open`) && t.outcome === "open" && nowSec - t.entryTime <= MAX_ENTRY_AGE_SECONDS)
+      (!sent(`btc:${t.entryTime}:open`) && t.outcome === "open" && nowSec - t.entryTime <= MAX_ENTRY_AGE_SECONDS && announces(t.entryTime))
   );
   // the last close counts as read once its last hour and the 15-minute candle after it are in (or the market stayed shut)
   const lastH1 = candles.h1[candles.h1.length - 1];

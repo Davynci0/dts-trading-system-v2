@@ -35,20 +35,22 @@ export function outcomeWords(o: FollowResult, limitUntil: number | null): string
  * rules setup: it has no track record, and nothing here is counted with the
  * rules' setups.
  */
-export default function AISuggestionsCard({ data }: { data: AiSuggestionsData | null }) {
+export default function AISuggestionsCard({ data, stoppedSince }: { data: AiSuggestionsData | null; /** set once the AI decides the trades itself (AI_LED_FROM): the hourly suggestions stopped then; the card shows their history */ stoppedSince?: string | null }) {
   if (!data || data.configured === false) return null;
   const items = data.items ?? [];
   const look = data.lastLook;
   return (
     <div className="rounded-lg border border-purple-900/70 bg-neutral-900 p-4">
       <div className="mb-1 flex items-baseline justify-between gap-2">
-        <h2 className="text-sm font-semibold text-purple-200">AI suggestions</h2>
+        <h2 className="text-sm font-semibold text-purple-200">AI hourly suggestions{stoppedSince ? ` — stopped ${stoppedSince}` : ""}</h2>
         <span className="text-right text-[10px] text-neutral-500">
           today {data.today.sent} of {data.limits?.sentPerDay ?? 3} sent · {data.today.calls} looks
         </span>
       </div>
       <p className="mb-2 text-[10px] text-neutral-500">
-        As if taken — the AI&apos;s opinion, not tested. It looks once an hour while gold trades{data.on === false ? " (switched off now)" : ""}; not from the rules and not counted with them.
+        {stoppedSince
+          ? "History only: since the AI decides the trades itself (the AI strategy panels above), it no longer makes an hourly suggestion. As if taken — not tested, not counted with anything."
+          : `As if taken — the AI's opinion, not tested. It looks once an hour while gold trades${data.on === false ? " (switched off now)" : ""}; not from the rules and not counted with them.`}
       </p>
       {data.error && <p className="text-xs text-amber-400">{data.error}</p>}
       {look && (

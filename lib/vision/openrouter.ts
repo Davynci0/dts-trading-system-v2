@@ -69,6 +69,8 @@ export interface ImageQuestion {
   system?: string;
   /** the picture as PNG bytes (lib/chart-image), or already as base64; none = the question goes alone */
   png?: Uint8Array | null;
+  /** several pictures (PNG bytes), sent in this order before the text — e.g. the 15-minute and the 1-hour chart; empty ones are left out */
+  pngs?: (Uint8Array | null | undefined)[];
   imageBase64?: string | null;
   mimeType?: string;
   /** default: reviewModel(env) */
@@ -80,6 +82,10 @@ export interface ImageQuestion {
   signal?: AbortSignal;
   /** the name OpenRouter shows the call under */
   title?: string;
+  /** OpenRouter plugins, passed as given (e.g. the web search plugin with its engine pinned) */
+  plugins?: unknown[];
+  /** OpenRouter's reasoning setting, passed as given (e.g. { effort: "low" }) */
+  reasoning?: Record<string, unknown>;
   env?: Env;
 }
 
@@ -92,6 +98,8 @@ export interface ImageAnswer {
   model: string;
   /** whether a picture went with the question */
   withImage: boolean;
+  /** how many pictures went with it */
+  images?: number;
 }
 
 /**
@@ -108,8 +116,10 @@ export async function askWithImage(q: ImageQuestion): Promise<ImageAnswer> {
   const timeoutMs = q.timeoutMs ?? 35_000;
   const model = q.model ?? reviewModel(env);
   const b64 = q.imageBase64 ?? (q.png && q.png.byteLength > 0 ? Buffer.from(q.png).toString("base64") : null);
+  const more = (q.pngs ?? []).filter((p): p is Uint8Array => !!p && p.byteLength > 0).map((p) => Buffer.from(p).toString("base64"));
+  const images = [...(b64 ? [b64] : []), ...more];
   const content: unknown[] = [];
-  if (b64) content.push({ type: "image_url", image_url: { url: `data:${q.mimeType ?? "image/png"};base64,${b64}` } });
+  for (const img of images) content.push({ type: "image_url", image_url: { url: `data:${q.mimeType ?? "image/png"};base64,${img}` } });
   content.push({ type: "text", text: q.text });
   const timeout = AbortSignal.timeout(timeoutMs);
   const signal = q.signal ? AbortSignal.any([q.signal, timeout]) : timeout;
@@ -127,6 +137,8 @@ export async function askWithImage(q: ImageQuestion): Promise<ImageAnswer> {
         model,
         max_tokens: q.maxTokens ?? 6000,
         usage: { include: true },
+        ...(q.plugins ? { plugins: q.plugins } : {}),
+        ...(q.reasoning ? { reasoning: q.reasoning } : {}),
         messages: [...(q.system ? [{ role: "system", content: q.system }] : []), { role: "user", content }],
       }),
       signal,
@@ -149,6 +161,7 @@ export async function askWithImage(q: ImageQuestion): Promise<ImageAnswer> {
     finishReason: json.choices?.[0]?.finish_reason ?? null,
     costUsd: typeof json.usage?.cost === "number" ? json.usage.cost : undefined,
     model,
-    withImage: !!b64,
+    withImage: images.length > 0,
+    images: images.length,
   };
 }

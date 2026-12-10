@@ -1,6 +1,7 @@
 import { after, NextRequest, NextResponse } from "next/server";
 import { runScan } from "@/lib/engine/scanner";
 import { runBtcNotices } from "@/lib/engine/btcNotices";
+import { runAiLed } from "@/lib/ai-led/runner";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { isAuthorizedMutation } from "@/lib/apiGuard";
 import { PAIRS, type Pair } from "@/lib/types";
@@ -27,6 +28,11 @@ async function handle(req: NextRequest, body: Record<string, unknown> | null, so
     after(async () => {
       const btc = await runBtcNotices(createAdminClient(), { deadline: started + maxDuration * 1000 - 4000 }).catch((e: Error) => [`btc error: ${e.message.slice(0, 160)}`]);
       if (btc.length) console.log(`[btc-telegram] ${btc.join(" | ")}`);
+    });
+    // a back-up for a missed one-minute check: the AI-led close read of each market (no AI call, nothing sent)
+    after(async () => {
+      const led = await runAiLed(createAdminClient(), { mode: "read-only", deadline: started + maxDuration * 1000 - 4000 }).catch((e: Error) => [`ai-led error: ${e.message.slice(0, 160)}`]);
+      if (led.length) console.log(`[ai-led] ${led.join(" | ")}`);
     });
   }
   return NextResponse.json(summary);

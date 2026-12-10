@@ -15,6 +15,7 @@ import {
   type TrendTrigger,
 } from "@/lib/analysis/trend";
 import { followTradeMinutes, type ProfitLock } from "@/lib/engine/outcomes";
+import type { ExitRule } from "@/lib/analysis/lock";
 import type { MinuteWindow } from "@/lib/backtest/minutes";
 
 /**
@@ -25,6 +26,13 @@ import type { MinuteWindow } from "@/lib/backtest/minutes";
  * tested first, then the take-profit, then the profit lock moves the stop for
  * the candles that follow, then the time limit. One trade at a time
  * (TREND_MAX_OPEN) and no duplicate entry of the last one (reentryBlock).
+ *
+ * THE EXIT is the one the live rules gave the setup, by the close of its
+ * signal candle as its target (exitRuleAt, lib/analysis/lock.ts): a trade
+ * entered from NO_LOCK_LIVE_FROM on has no profit lock — the stop stays where
+ * it is — and is closed at market after five hours if neither level is hit;
+ * one entered before has the profit lock as well. `exit` applies one rule to
+ * the whole history instead, for a test.
  *
  * Each trade has the target the live rules give it: the ratio picked for the
  * quarter its signal candle closes in (lib/analysis/target.ts), so a trade
@@ -59,10 +67,12 @@ export interface TrendTrade {
   trigger: TrendTrigger;
   /** how many of the six trend confirmations it had */
   confirmed: number;
-  /** the profit lock the trade had: the R at which its stop is moved (0.4 the fast stop, 1 the later one) … */
-  lockAt: number;
+  /** the exit rule it had: "new" = no profit lock, "old" = the profit lock; both closed after five hours */
+  exit: ExitRule;
+  /** the profit lock the trade had: the R at which its stop is moved (0.4 the fast stop, 1 the later one; null = no lock, the new exit) … */
+  lockAt: number | null;
   /** … and the R it is moved to */
-  lockTo: number;
+  lockTo: number | null;
   /** the open of the 15-minute candle the trade closed in (epoch seconds); for a trade still open, of the last candle */
   exitCandle: number;
 }
@@ -86,8 +96,14 @@ export function runTrendBacktest(opts: {
   minutes?: (entryTime: number) => Candle[] | undefined;
   /** seconds from the minute of the touch to the moved stop; TREND_LOCK_DELAY_SECONDS unless a test says otherwise */
   lockDelaySeconds?: number;
-  /** the profit lock of the trade entered at this time; the fast stop when not given (see lib/analysis/meter.ts) */
+  /** the profit lock of an old-rule trade entered at this time; the fast stop when not given (see lib/analysis/meter.ts) */
   lock?: (entryTime: number) => ProfitLock;
+  /**
+   * The exit rule of the trade entered at this time (the close of its signal candle): when not given, the setup's
+   * own (exitRuleAt, as live) — the old rule before NO_LOCK_LIVE_FROM, the new one from it. A test passes one rule
+   * for the whole history (scripts/backtest.ts --exit).
+   */
+  exit?: (entryTime: number) => ExitRule;
   /**
    * The target in R of the trade entered at this time — the close of its signal candle, as targetRAt is asked.
    * The picks of lib/analysis/target.ts when not given, as live; a test of one ratio passes its own.
@@ -126,9 +142,11 @@ export function runTrendBacktest(opts: {
     if (!opts.noBlock && reentryBlock(last, { direction: setup.direction, time: m15[i + 1].time, entry: setup.entry })) continue;
 
     const e = i + 1;
-    const lock = opts.lock?.(m15[e].time) ?? { at: TREND_LOCK_AT_R, to: TREND_LOCK_TO_R };
-    const lockTrigger = setup.entry + dir * lock.at * setup.risk;
-    const lockStop = setup.entry + dir * lock.to * setup.risk;
+    // the exit the live rules gave this setup (by the close of its signal candle, as its target), or the one rule of a test
+    const rule = opts.exit ? opts.exit(m15[e].time) : setup.exit;
+    const lock: ProfitLock | null = rule === "new" ? null : (opts.lock?.(m15[e].time) ?? { at: TREND_LOCK_AT_R, to: TREND_LOCK_TO_R });
+    const lockTrigger = lock ? setup.entry + dir * lock.at * setup.risk : NaN;
+    const lockStop = lock ? setup.entry + dir * lock.to * setup.risk : NaN;
     let stop = setup.stopLoss;
     let exitPrice = NaN;
     let outcome: TrendTrade["outcome"] = "open";
@@ -165,7 +183,7 @@ export function runTrendBacktest(opts: {
         break;
       }
       // the profit lock: a candle that reaches the trigger moves the stop for the candles after it
-      if (dir === 1 ? c.high >= lockTrigger : c.low <= lockTrigger) stop = lockStop;
+      if (lock && (dir === 1 ? c.high >= lockTrigger : c.low <= lockTrigger)) stop = lockStop;
       // the close of the last candle the trade may be held for
       if (k - e + 1 >= TREND_MAX_HOLD_BARS) {
         exitPrice = c.close;
@@ -192,8 +210,9 @@ export function runTrendBacktest(opts: {
       outcome,
       trigger: setup.trigger,
       confirmed: setup.confirmed,
-      lockAt: lock.at,
-      lockTo: lock.to,
+      exit: rule,
+      lockAt: lock?.at ?? null,
+      lockTo: lock?.to ?? null,
       exitCandle: m15[k].time,
     });
     open.push({ exitIndex: outcome === "open" ? Infinity : k, dir });

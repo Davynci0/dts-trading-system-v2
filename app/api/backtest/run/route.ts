@@ -10,6 +10,7 @@ import { isAuthorizedMutation } from "@/lib/apiGuard";
 import { EXECUTION_TIMEFRAME } from "@/lib/analysis/execution";
 import { ENGINE_VERSION } from "@/lib/engine/version";
 import { targetLabel, targetNow } from "@/lib/analysis/target";
+import { NO_LOCK_LIVE_FROM } from "@/lib/analysis/lock";
 import type { Candle } from "@/lib/types";
 
 export const maxDuration = 300;
@@ -63,6 +64,7 @@ export async function POST(req: NextRequest) {
     const windows = new Map(TREND_METER_OFFSETS.flatMap((off) => trendSetupWindows({ pair, m15: charts[off], h1, daily, from: shadowFrom })).map((w) => [w.entry, w]));
     const minutes = await fetchMinuteWindows(pair, [...windows.values()]);
     const meter = meterOf(shadowLedger({ pair, m5, h1, daily, from: shadowFrom, charts, minutes: (t) => minutes.get(t) }));
+    // each setup with the exit it had live: the profit lock (chosen by the meter) before NO_LOCK_LIVE_FROM, none from it; five hours either way
     trades = runTrendBacktest({ pair, m15, h1, daily, from: from / 1000, minutes: (t) => minutes.get(t), lock: meter.lock });
   } catch (e) {
     return NextResponse.json({ error: (e as Error).message }, { status: 502 });
@@ -90,7 +92,7 @@ export async function POST(req: NextRequest) {
         pairs: [pair],
         timeframes: [EXECUTION_TIMEFRAME],
         config: { engine: ENGINE_VERSION, system: "market-structure scalp", days: TRADED_DAYS },
-        notes: `Quick run · last ${TRADED_DAYS} days · market-structure scalp, the target picked each quarter (now ${targetLabel(targetNow(to / 1000).r)}), one trade at a time`,
+        notes: `Quick run · last ${TRADED_DAYS} days · market-structure scalp, the target picked each quarter (now ${targetLabel(targetNow(to / 1000).r)}), closed within five hours; from ${NO_LOCK_LIVE_FROM} no profit lock (the stop stays where it is) · one trade at a time`,
       })
       .select("id")
       .single();
