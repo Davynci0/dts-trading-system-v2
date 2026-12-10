@@ -135,7 +135,7 @@ function aggregate(fine: Candle[], seconds: number, offset = 0): Candle[] {
 }
 
 async function offline() {
-  for (const k of ["OANDA_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "OPENROUTER_API_KEY", "OPENROUTER_REVIEW_MODEL", "AI_REVIEW"]) delete process.env[k];
+  for (const k of ["OANDA_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "OPENROUTER_API_KEY", "AI_REVIEW"]) delete process.env[k];
   // a generated market, 30 weeks of 15-minute candles
   const WEEK_OPEN = Date.UTC(2024, 0, 7, 22) / 1000;
   const m15: Candle[] = [];
@@ -214,7 +214,7 @@ async function offline() {
     if (url.startsWith("https://api.telegram.org/")) return telegram(url, init);
     throw new Error(`no network in these checks: ${url.slice(0, 60)}`);
   }) as typeof fetch;
-  const completion = (content: string) => new Response(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content } }], usage: { cost: 0.0211 } }), { status: 200 });
+  const completion = (content: string) => new Response(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content } }], usage: { cost: 0.0211 }, model: "anthropic/claude-sonnet-5.5" }), { status: 200 });
   const updates: Record<string, unknown>[] = [];
   const db = { from: () => ({ update: (row: Record<string, unknown>) => ({ eq: () => (updates.push(row), Promise.resolve({ error: null })) }) }) } as unknown as Parameters<typeof reviewSetup>[0];
   const reset = () => {

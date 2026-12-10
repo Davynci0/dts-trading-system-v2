@@ -41,3 +41,21 @@ export function engulfing(prev: Bar, c: Bar, dir: 1 | -1): boolean {
 export function brokeTouchCandle(prev: Bar, c: Bar, dir: 1 | -1): boolean {
   return dir === 1 ? c.close > prev.high && c.close > c.open : c.close < prev.low && c.close < c.open;
 }
+
+export type RejectionCandle = "pin bar" | "engulfing" | "break of the touch candle";
+
+/**
+ * The rejection candle at `q` of a touch (or of a retest) that began at `start`, or null, in this order: a pin bar that
+ * is in the band itself; an engulfing candle in the band, or whose candle before was; a close beyond the touch candle
+ * (the one before, in the band). `valueAt` = the line under candle `k`, `band` = how near counts as touching,
+ * `dir` = the side price is turned back to. One test for the old trendline rule, the touch and the retest.
+ */
+export function rejectionAt(candles: Bar[], q: number, start: number, dir: 1 | -1, valueAt: (k: number) => number, band: number): RejectionCandle | null {
+  const c = candles[q];
+  const prev = q >= 1 ? candles[q - 1] : null;
+  const near = (k: number) => (dir === 1 ? candles[k].low <= valueAt(k) + band : candles[k].high >= valueAt(k) - band);
+  if (near(q) && pinBar(c, dir)) return "pin bar";
+  if (prev && (near(q) || near(q - 1)) && engulfing(prev, c, dir)) return "engulfing";
+  if (prev && q - 1 >= start && near(q - 1) && brokeTouchCandle(prev, c, dir)) return "break of the touch candle";
+  return null;
+}

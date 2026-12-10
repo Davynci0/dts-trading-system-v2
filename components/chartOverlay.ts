@@ -2,7 +2,10 @@
 
 import type { ISeriesPrimitive, IPrimitivePaneView, Logical, SeriesAttachedParameter, Time } from "lightweight-charts";
 import type { TimeMap } from "@/components/chartDrawings";
-import type { AiDrawingView } from "@/lib/ta/types";
+import { leanOf, wrongSide } from "@/lib/ai-led/messages";
+import { labelWords, LABELS, LEVEL, whenUtc } from "@/lib/ai-led/format";
+import { edgeLabels, fitting, nameTexts, type EdgeLabel } from "@/components/chartLabels";
+import type { AiDrawingView, AiDrawn, LineStep } from "@/lib/ta/types";
 
 // CanvasRenderingTarget2D is from the bundled 'fancy-canvas' dep (not re-exported)
 // — use a structural type for the slice of its API we rely on.
@@ -14,30 +17,6 @@ interface RenderTarget {
 }
 
 export interface OverlayData {
-  /** the system's read: the levels a 15-minute close has to break for an entry, and the swing a stop would go beyond */
-  trend?: {
-    direction: "long" | "short";
-    /**
-     * the last swing and each channel; `armed` is false while price is already beyond the level.
-     * `kind` "close" (the default): a close beyond the level is an entry. "momentum": a close beyond
-     * it counts only on a momentum candle, so it is drawn as a plain level, with no BUY/SELL promise.
-     */
-    levels: { label: string; price: number; armed: boolean; kind?: "close" | "momentum" }[];
-    /** a momentum candle of this many ATR in the trend's direction is an entry at any price (gold); absent where there is no such entry */
-    momentumAtr?: number | null;
-    /** … and shorter than this many ATR: a longer candle is not traded */
-    momentumMaxAtr?: number | null;
-    /** the broken swing the pullback entry is waiting at */
-    pullback?: { level: number; touched: boolean } | null;
-    /** false while the trend readings do not agree */
-    ready: boolean;
-    /** true in the hours when only the pullback entry is traded and nothing else stands in the way */
-    pullbackOnly?: boolean;
-    /** the high (sell) / low (buy) of the last two candles: a new trade's stop goes just beyond it */
-    stopSwing?: number | null;
-    /** the candle an entry is read on, as the tag names it (default "15-min") */
-    candleName?: string;
-  } | null;
   /** support/resistance zones: bands where several 1-hour swing highs/lows sit */
   zones?: { low: number; high: number; touches: number }[];
   /** the 15-minute market structure: each swing with its label, and each close beyond a swing */
@@ -49,26 +28,23 @@ export interface OverlayData {
   dayLevels?: { high: number; low: number } | null;
   /** the moving averages of the chart shown (20-, 50-, 200-EMA) */
   emas?: { period: number; points: { time: number; value: number }[] }[];
-  /** stretches of candles in which only some entries are taken — on gold, the pullback only (first and last candle open time) */
-  quiet?: { from: number; to: number; bars: number; label: string }[];
-  /** fresh 1-hour supply (sell) and demand (buy) zones */
+  /** fresh 1-hour supply and demand zones */
   sdZones?: { kind: "demand" | "supply"; low: number; high: number; known: number; /** open time of the chart candle the band starts at */ from?: number }[];
-  /** the open trade's plan (entry/SL/TP), drawn as a position tool — the system holds one at a time */
-  positions?: {
-    /** the trade's name as shown on the chart */
+  /** the ideas being followed: three thin lines each — from where, where it is wrong, the possible target. No boxes: this is analysis, not a position tool */
+  ideas?: {
+    /** what it is about, as the tag names it ("TRENDLINE REJECTION") */
     label: string;
-    /** the strategy it belongs to ("trend", "trendline", "fibonacci"); none = the chart's own one (the trend scalp, Bitcoin's) */
-    strategy?: string;
     direction: "long" | "short";
-    entry: number;
-    stopLoss: number;
-    takeProfit: number;
-    /** where the stop stands now, once the profit lock has moved it */
-    stopNow?: number | null;
+    from: number;
+    wrongAt: number;
+    target: number;
+    /** a setup of the hourly AI scan: its levels are named Entry, Stop loss and Take profit, as in its message */
+    setup?: boolean;
+    /** where the wrong level stands now, when the old Bitcoin rules have moved it */
+    wrongNow?: number | null;
     startTime: number;
-    rMultiple: number;
   }[];
-  /** settled signals: entry → the bar/price where the trade closed */
+  /** ideas that have ended: from where → the bar and price they ended at */
   history?: {
     direction: "long" | "short";
     entry: number;
@@ -79,28 +55,9 @@ export interface OverlayData {
     r: number;
   }[];
   /**
-   * the AI's own setup suggestions (lib/ai/suggest.ts) — an opinion, not the tested rules — drawn in their own
-   * style, dashed purple and marked "AI", so they are never taken for a rules setup
-   */
-  ai?: {
-    side: "buy" | "sell";
-    entry: number;
-    stop: number;
-    target: number;
-    entryType: "market" | "limit";
-    /** open time of the chart candle the lines start at */
-    startTime: number;
-    /** open time of the candle it ended on; null while it waits or runs (the lines go to the right edge) */
-    endTime: number | null;
-    /** reward/risk, for the target's tag */
-    ratio: number;
-    /** what has happened to it, in a word or two (e.g. "waiting", "hit target") */
-    state: string;
-  }[];
-  /**
-   * the trendline-touch strategy's 1-hour lines: polylines through the points the route sent (from the rules' own
-   * lineAtTime — never re-projected here), the touches numbered; "traded" = the line of an open setup, drawn bright.
-   * `tf` "H4": a 4-hour line (lib/ta/lines4h.ts) — drawn thicker and dashed, tagged "4h"; "H1" (or none) thin, "1h".
+   * the 1-hour and 4-hour trendlines of lib/ta: polylines through the points the route sent (never re-projected here),
+   * the touches numbered. `tf` "H4": thicker and dashed, tagged "4h"; "H1" thin, "1h". A line closed through is dotted,
+   * with a small x where it was broken. `step`/`tag`: what price is doing at it, named on the line; `bright`: now.
    */
   trendlines?: {
     id: string;
@@ -110,9 +67,15 @@ export interface OverlayData {
     a: { time: number; price: number };
     b: { time: number; price: number };
     touches: { time: number; price: number; n: number }[];
-    state: "watching" | "touching" | "spent" | "traded";
-    /** an open setup's line: the touch it was flagged on, drawn as a filled pin with its number */
-    traded?: { time: number; price: number; n: number };
+    state: "watching" | "touching";
+    step?: LineStep;
+    tag?: string;
+    /** how many touches it has had, the one at it now included */
+    count?: number;
+    bright?: boolean;
+    /** the line behind the open trendline idea */
+    followed?: boolean;
+    broke?: { time: number; price: number };
   }[];
   /** the Fibonacci-retracement strategy's leg: its levels, the 61.8–78.6 % zone shaded, the extensions dashed */
   fibs?: {
@@ -125,7 +88,6 @@ export interface OverlayData {
     ext: { r: number; price: number }[];
     zone: [number, number];
     state: string;
-    traded?: boolean;
     /** false = not the newest break's leg: drawn dimmed */
     primary?: boolean;
   }[];
@@ -135,15 +97,19 @@ export interface OverlayData {
    * zone hatched, and its bias top left. `stale`: not updated at the last hourly close — dashed and faded.
    */
   aiDraw?: (AiDrawingView & { stale: boolean }) | null;
+  /**
+   * the AI scan's drawing (lib/ai-led/shown.ts), the most important object first: one colour per meaning, each point on
+   * its own candle, a name for the first few only. `stale`: the AI has not answered since — faded.
+   */
+  aiScan?: { drawn: AiDrawn[]; badge: string; stale: boolean } | null;
   /** price display precision on labels */
   digits?: number;
 }
 
 export const EMPTY_OVERLAY: OverlayData = {};
 
-/** One colour per idea, used the same way on the chart and in the panels: blue for the trend entries, green/red for direction and results. */
+/** One colour per kind of drawing, used the same way on the chart and in the panels; green/red for direction and results. */
 export const CHART_COLORS = {
-  trend: "56,189,248", // sky blue — the breakout levels
   zone: "245,158,11", // amber — support and resistance
   demand: "45,212,191", // teal — fresh demand
   supply: "251,113,133", // rose — fresh supply
@@ -154,9 +120,9 @@ export const CHART_COLORS = {
   ink: "229,231,235",
   win: "8,153,129", // TradingView's green and red, as the candles
   loss: "242,54,69",
-  ai: "168,85,247", // purple — the AI's own suggestions, not the rules
-  trendline: "34,211,238", // cyan — the trendline-touch strategy's lines
-  fib: "253,230,138", // pale gold — the Fibonacci strategy's levels
+  ai: "168,85,247", // purple — the AI's own drawing
+  trendline: "34,211,238", // cyan — the trendlines
+  fib: "253,230,138", // pale gold — the Fibonacci levels
   fibZone: "212,175,55", // gold — its 61.8–78.6 % zone
 } as const;
 
@@ -164,22 +130,32 @@ const rgba = (rgb: string, alpha: number) => `rgba(${rgb},${alpha})`;
 const FONT = '600 10px ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif';
 const FONT_SMALL = '600 9px ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif';
 
+/** room between the names at the right edge and the edge, for the short lines that join a moved name to its own line */
+const EDGE_GAP = 16;
+const EDGE_GAP_PHONE = 8;
+
 interface PaneSource {
   timeToX(time: number): number | null;
   /** any moment, not only a candle's open (between two candles, or to the right of the last one) */
   timeToXAny(time: number): number | null;
   priceToY(price: number): number | null;
+  /** the corner the chart's legend covers at the top left: its right and its bottom */
+  legend(): { right: number; bottom: number };
+  /** the candles as they stand on the pane: the right edge of the last one, and whether one of them is in a box */
+  lastRight(): number;
+  onCandle(x0: number, y0: number, x1: number, y1: number): boolean;
 }
 
 /**
- * Draws the entry levels, the level a stop would sit beyond, the open trade
- * and the closed trades on the candle pane. The visual rules:
+ * Draws the technical analysis, the ideas being followed and the ones that
+ * have ended on the candle pane. The visual rules:
  *
- *  - a LEVEL is a line with a tag; entry levels are drawn only while a trade
- *    is possible, and of those only the nearest one price has not passed;
- *  - an open trade is its entry, stop and target lines over a soft
- *    profit/loss shading;
- *  - labels never overprint each other: one that finds no room is dropped.
+ *  - an idea is three thin lines with their tags, never a filled box;
+ *  - a trendline says on itself what price is doing at it (its step);
+ *  - labels never overprint each other: one that finds no room is dropped,
+ *    the steps and the ideas being placed first;
+ *  - the names at the right edge stand in the order of their prices, each one
+ *    that had to move joined to its own line.
  *
  * All coordinates come straight from the detection engine.
  */
@@ -201,10 +177,12 @@ class OverlayPaneView implements IPrimitivePaneView {
           const Y = (p: number) => source.priceToY(p);
 
           // ── labels: collected while drawing, laid out at the end ─────────
-          interface Label { text: string; x: number; y: number; rgb: string; align: "left" | "right"; prio: number; small?: boolean; dim?: boolean }
+          interface Label { text: string; x: number; y: number; rgb: string; align: "left" | "right"; prio: number; small?: boolean; dim?: boolean; /** other places to try when the first has no room */ alt?: { x: number; y: number }[]; /** at its own line or not at all */ stay?: boolean; /** never on a candle */ clear?: boolean }
           const labels: Label[] = [];
-          const tag = (text: string, x: number, y: number, rgb: string, align: "left" | "right", prio: number, opts: { small?: boolean; dim?: boolean } = {}) =>
+          const tag = (text: string, x: number, y: number, rgb: string, align: "left" | "right", prio: number, opts: { small?: boolean; dim?: boolean; alt?: { x: number; y: number }[]; stay?: boolean; clear?: boolean } = {}) =>
             labels.push({ text, x, y, rgb, align, prio, ...opts });
+          /** the names at the right edge (the AI's objects and the ideas' levels): `y` = the height of their own line */
+          const edge: (EdgeLabel & { /** the ways to write it, the fullest first */ texts: string[]; rgb: string; small?: boolean; dim?: boolean })[] = [];
 
           // ── primitives ───────────────────────────────────────────────────
           const line = (x0: number, x1: number, y: number, rgb: string, alpha: number, width = 1, dash: number[] = []) => {
@@ -235,19 +213,6 @@ class OverlayPaneView implements IPrimitivePaneView {
             ctx.arc(x, y, radius, 0, Math.PI * 2);
             ctx.fill();
           };
-          const side = (direction: "long" | "short") => (direction === "long" ? "BUY" : "SELL");
-
-          // ── the quiet hours (only the pullback entry): a faint band behind everything ──
-          for (const q of data.quiet ?? []) {
-            const [xa, xb] = [X(q.from), X(q.to)];
-            if (xa == null || xb == null) continue;
-            const half = q.bars > 1 ? (xb - xa) / (q.bars - 1) / 2 : 3;
-            ctx.fillStyle = rgba(C.muted, 0.09);
-            ctx.fillRect(xa - half, 0, xb - xa + 2 * half, mediaSize.height);
-            // only where the band starts inside the view — a label pushed in from off-screen would pile up at the edge
-            if (xb - xa > 60 && xa - half >= 0 && xa < W) tag(q.label, xa - half + 4, 12, C.muted, "left", 8, { small: true, dim: true });
-          }
-
           // ── yesterday's high and low ─────────────────────────────────────
           // ── the moving averages: the 20-EMA brightest, the 200-EMA the heaviest ──
           for (const e of data.emas ?? []) {
@@ -320,7 +285,7 @@ class OverlayPaneView implements IPrimitivePaneView {
             ctx.textAlign = "left";
           }
 
-          // ── results: settled trades ──────────────────────────────────────
+          // ── results: the ideas that have ended ───────────────────────────
           for (const h of data.history ?? []) {
             const [xA, xB, yA, yB] = [X(h.startTime), X(h.endTime), Y(h.entry), Y(h.exitPrice)];
             if (xA == null || xB == null || yA == null || yB == null || xB < 0) continue;
@@ -329,7 +294,7 @@ class OverlayPaneView implements IPrimitivePaneView {
             dot(xA, yA, rgb, 2.5);
             dot(xB, yB, rgb, 4);
             const result = `${h.r >= 0 ? "+" : "−"}${Math.abs(h.r).toFixed(1)}R`;
-            tag(`${h.direction === "long" ? "BUY" : "SELL"} ${result}`, xB + 7, yB - 3, rgb, "left", 4, { small: true });
+            tag(`${leanOf(h.direction)} ${result}`, xB + 7, yB - 3, rgb, "left", 4, { small: true });
           }
 
           // ── support and resistance: a band per zone, behind everything else ──
@@ -363,25 +328,26 @@ class OverlayPaneView implements IPrimitivePaneView {
             tag(`${z.kind === "demand" ? "DEMAND" : "SUPPLY"} 1H ${fmt(z.low)}–${fmt(z.high)} · fresh`, x0 + 4, top + (z.kind === "demand" ? h + 10 : -3), rgb, "left", 2, { small: true, dim: true });
           }
 
-          // ── the trendline-touch strategy: its 1-hour lines through the route's points, the touches numbered ──
+          // ── the trendlines through the route's points, the touches numbered, what price is doing named on the line ──
           for (const l of data.trendlines ?? []) {
-            const bright = l.state === "traded" || l.state === "touching";
-            const alpha = l.state === "spent" ? 0.3 : bright ? 0.95 : 0.6;
+            const closed = l.step === "broken" || l.step === "retesting" || l.step === "held" || l.step === "failed";
+            const bright = l.bright === true || l.state === "touching";
+            const alpha = bright ? 0.95 : closed ? 0.45 : 0.6;
             const four = l.tf === "H4";
             ctx.save();
             ctx.strokeStyle = rgba(C.trendline, alpha);
             ctx.lineWidth = (bright ? 2 : 1.2) + (four ? 1 : 0);
-            ctx.setLineDash(four ? [9, 5] : l.state === "spent" ? [4, 4] : []);
+            ctx.setLineDash(closed ? [2, 4] : four ? [9, 5] : []);
             ctx.beginPath();
             let started = false;
-            let lastXY: [number, number] | null = null;
+            const drawn: [number, number][] = [];
             for (const p of l.points) {
               const [x, y] = [X(p.time), Y(p.price)];
               if (x == null || y == null) continue;
               if (started) ctx.lineTo(x, y);
               else ctx.moveTo(x, y);
               started = true;
-              lastXY = [x, y];
+              drawn.push([x, y]);
             }
             ctx.stroke();
             ctx.restore();
@@ -397,33 +363,33 @@ class OverlayPaneView implements IPrimitivePaneView {
               ctx.lineWidth = 1;
               if (bright) tag(String(p.n), x - 3, y + (l.dir === 1 ? 16 : -8), C.trendline, "left", 2.5, { small: true });
             }
-            // the touch an open setup was flagged on: a filled pin with its number
-            const tr = l.traded;
-            const [xT, yT] = tr ? [X(tr.time), Y(tr.price)] : [null, null];
-            if (tr && xT != null && yT != null) {
-              ctx.fillStyle = rgba(C.trendline, 0.95);
-              ctx.beginPath();
-              ctx.arc(xT, yT, 5, 0, Math.PI * 2);
-              ctx.fill();
-              tag(String(tr.n), xT - 3, yT + (l.dir === 1 ? 17 : -9), C.trendline, "left", 2, { small: true });
+            // where it was broken: a small x
+            const [xK, yK] = l.broke ? [X(l.broke.time), Y(l.broke.price)] : [null, null];
+            if (xK != null && yK != null) {
+              segment(xK - 4, yK - 4, xK + 4, yK + 4, C.trendline, alpha, 1.8);
+              segment(xK - 4, yK + 4, xK + 4, yK - 4, C.trendline, alpha, 1.8);
             }
-            const ordinal = (n: number) => (n === 3 ? "3rd" : n === 2 ? "2nd" : `${n}th`);
-            if (lastXY && l.state !== "spent")
+            const lastXY = drawn[drawn.length - 1];
+            if (lastXY) {
+              const dy = l.dir === 1 ? 14 : -4;
+              // a step's name finds room somewhere along the line
+              const alt = l.tag ? [0.9, 0.8, 0.7, 0.55, 0.4].flatMap((f) => { const q = drawn[Math.floor(f * (drawn.length - 1))]; return [{ x: q[0], y: q[1] + dy }, { x: q[0], y: q[1] + (l.dir === 1 ? -4 : 14) }]; }) : undefined;
               tag(
-                `${tr ? `TRADED ${l.dir === 1 ? "UP" : "DOWN"} LINE · ${ordinal(tr.n)} touch` : `${l.state === "traded" ? "TRADED " : ""}${l.dir === 1 ? "UP" : "DOWN"} LINE · ${2 + l.touches.length} touches`}${l.tf ? ` · ${four ? "4h" : "1h"}` : ""}`,
+                `${l.followed ? "LINE OF THE OPEN IDEA · " : ""}${l.dir === 1 ? "RISING" : "FALLING"} LINE · ${l.count ?? 2 + l.touches.length} touches${l.tf ? ` · ${four ? "4h" : "1h"}` : ""}${l.tag ? ` · ${l.tag}` : ""}`,
                 Math.min(lastXY[0] - 4, W - 4),
-                lastXY[1] + (l.dir === 1 ? 14 : -4),
+                lastXY[1] + dy,
                 C.trendline,
                 "right",
-                bright ? 2 : 6,
-                { small: true, dim: !bright }
+                l.tag && bright ? 1.5 : l.tag ? 2 : 6,
+                { small: true, dim: !bright, alt }
               );
+            }
           }
 
-          // ── the Fibonacci strategy: the leg, its levels, the zone shaded, the extensions dashed ──
+          // ── the Fibonacci leg: its levels, the zone shaded, the extensions dashed ──
           for (const f of data.fibs ?? []) {
             const xa = Math.max(X(f.a.time) ?? 0, 0);
-            const alpha = (f.traded || f.state === "in zone" ? 0.9 : 0.55) * (f.primary === false ? 0.45 : 1);
+            const alpha = (f.state === "in zone" ? 0.9 : 0.55) * (f.primary === false ? 0.45 : 1);
             const [z0, z1] = [Y(f.zone[1]), Y(f.zone[0])];
             if (z0 != null && z1 != null) {
               ctx.fillStyle = rgba(C.fibZone, f.primary === false ? 0.07 : 0.16);
@@ -434,7 +400,7 @@ class OverlayPaneView implements IPrimitivePaneView {
               const y = Y(lv.price);
               if (y == null) continue;
               line(xa, W, y, C.fib, alpha * 0.8, 1);
-              tag(`${Number((lv.r * 100).toFixed(1))} % ${fmt(lv.price)}`, W - 4, y - 3, C.fib, "right", 3, { small: true, dim: !(f.traded || f.state === "in zone") });
+              tag(`${Number((lv.r * 100).toFixed(1))} % ${fmt(lv.price)}`, W - 4, y - 3, C.fib, "right", 3, { small: true, dim: f.state !== "in zone" });
             }
             for (const e of f.ext) {
               const y = Y(e.price);
@@ -449,7 +415,7 @@ class OverlayPaneView implements IPrimitivePaneView {
               segment(xK - 30, yK, xK + 8, yK, C.fib, alpha, 1.2, [4, 2]);
               tag(`BOS ${fmt(f.brk.level)}`, xK - 30, yK + (f.dir === 1 ? -3 : 13), C.fib, "left", 4, { small: true });
             }
-            tag(`FIB ${f.dir === 1 ? "UP" : "DOWN"} LEG · ${f.traded ? "traded" : f.state}`, xa + 4, (Y(f.dir === 1 ? f.b.price : f.a.price) ?? 12) - 6, C.fib, "left", 4, { small: true, dim: !(f.traded || f.state === "in zone") });
+            tag(`FIB ${f.dir === 1 ? "UP" : "DOWN"} LEG · ${f.state}`, xa + 4, (Y(f.dir === 1 ? f.b.price : f.a.price) ?? 12) - 6, C.fib, "left", 4, { small: true, dim: f.state !== "in zone" });
           }
 
           // ── the AI's own drawing: purple, every tag marked AI; dashed and faded when not updated ──
@@ -512,119 +478,170 @@ class OverlayPaneView implements IPrimitivePaneView {
             tag(`AI bias: ${d.bias}${note ? ` — ${note}` : ""}${d.stale ? ` · from ${at(d.close)} (not updated)` : ` · ${at(d.close)}`}`, 8, mediaSize.height - 6, C.ai, "left", 1, { dim: d.stale });
           }
 
-          // ── the entry levels: what a 15-minute close has to break ─────────
-          if (data.trend) {
-            const t = data.trend;
-            const up = t.direction === "long";
-            // nothing is drawn while no trade is possible: a level that cannot be traded is only noise.
-            // Of the levels a close beyond is an entry at, only the nearest one that price has not passed yet is drawn.
-            const armed = t.ready ? t.levels.filter((l) => l.armed) : [];
-            const nearest = (ls: typeof armed) => (ls.length ? ls.reduce((a, b) => ((up ? b.price < a.price : b.price > a.price) ? b : a)) : null);
-            const entryLevel = nearest(armed.filter((l) => (l.kind ?? "close") === "close"));
-            const candle = t.candleName ?? "15-min";
-            const yEntry = entryLevel ? Y(entryLevel.price) : null;
-            if (entryLevel && yEntry != null) {
-              line(0, W, yEntry, C.trend, 0.7, 1, [8, 4]);
-              tag(`${side(t.direction)} if a ${candle} candle closes ${up ? "above" : "below"} ${fmt(entryLevel.price)}`, 8, yEntry + (up ? -3 : 13), C.trend, "left", 3, { small: true });
+          // ── the AI scan's drawing: areas, then lines, then the points on their candles ──
+          if (data.aiScan) {
+            const { drawn, stale, badge } = data.aiScan;
+            const fade = stale ? 0.5 : 1;
+            const tones = { line: C.trendline, support: C.demand, resistance: C.supply, swing: "248,250,252" } as const;
+            const dashes = { solid: [], dashed: [8, 5], dotted: [2, 4] } as const;
+            const any = (t: number) => source.timeToXAny(t);
+            const narrow = W < 520;
+            const most = narrow ? LABELS.narrow : LABELS.wide;
+            let named = 0;
+            // in UTC, as the panel and the AI's own words are (the axis below is on the viewer's clock)
+            const clock = narrow ? null : (sec: number) => whenUtc(sec, Date.now() / 1000);
+            /** the name of an object at the right edge, for the first few that are in the pane */
+            const name = (d: AiDrawn, y: number, k: number) => {
+              // the place of a setup always has its name: at the edge, with an arrow, when it is off the pane
+              if (!d.place && (y < 0 || y > mediaSize.height || named >= most)) return;
+              named++;
+              edge.push({ texts: nameTexts(labelWords(d, clock), labelWords(d, null), d.label), y, rgb: tones[d.tone], prio: d.place ? 0 : 1 + k, small: true, dim: stale || !d.marked });
+            };
+            for (const d of drawn) {
+              if (d.low == null || d.high == null) continue;
+              const [ya, yb] = [Y(d.high), Y(d.low)];
+              if (ya == null || yb == null) continue;
+              const x0 = Math.max(any(d.from ?? 0) ?? 0, 0);
+              const alpha = fade * (d.marked ? 1 : 0.6);
+              ctx.fillStyle = rgba(tones[d.tone], 0.16 * alpha);
+              ctx.fillRect(x0, ya, W - x0, Math.max(yb - ya, 2));
+              line(x0, W, ya, tones[d.tone], 0.55 * alpha, 1, [...dashes[d.stroke]]);
+              line(x0, W, yb, tones[d.tone], 0.55 * alpha, 1, [...dashes[d.stroke]]);
             }
-            // the momentum candle is an entry at any price, so it has no line: its words go under the entry tag, or top right without one
-            const m = t.momentumAtr;
-            if (t.ready && m != null && m > 0) {
-              const size = t.momentumMaxAtr != null ? `${m}–${t.momentumMaxAtr} ATR` : `${m} ATR+`;
-              const words = `also a ${side(t.direction)} entry: any ${up ? "rising" : "falling"} ${candle} candle of ${size} closing near its ${up ? "high" : "low"}`;
-              if (yEntry != null) tag(words, 8, yEntry + (up ? -16 : 26), C.trend, "left", 3.5, { small: true, dim: true });
-              else tag(words, W - 4, 12, C.trend, "right", 3.5, { small: true, dim: true });
-            }
-            // a 3/6/12/24-hour level is no entry on its own: a close beyond it counts only on a momentum candle — a plain, faint level
-            const channel = nearest(armed.filter((l) => l.kind === "momentum" && l.price !== entryLevel?.price));
-            const yC = channel ? Y(channel.price) : null;
-            if (channel && yC != null) {
-              line(0, W, yC, C.trend, 0.35, 1, [1, 4]);
-              tag(`${channel.label} ${fmt(channel.price)} — a close ${up ? "above" : "below"} counts only on ${m != null ? `a candle of ${m} ATR+` : "a momentum candle"}`, 8, yC + (up ? -3 : 13), C.trend, "left", 5, { small: true, dim: true });
-            }
-            // the pullback entry: the broken swing price has to come back to, and close back beyond
-            const yP = t.pullback && (t.ready || t.pullbackOnly) ? Y(t.pullback.level) : null;
-            if (t.pullback && yP != null) {
-              line(0, W, yP, C.trend, 0.7, 1.5, [3, 3]);
-              tag(`${side(t.direction)} the pullback to ${fmt(t.pullback.level)} · ${t.pullback.touched ? `price is back — waiting for a close ${up ? "above" : "below"} it` : "waiting for price to come back"}`, 8, yP + (up ? 13 : -3), C.trend, "left", 3, { small: true });
-            }
-            // the last two candles' extreme on the other side: where a new trade's stop would go
-            const yS = t.stopSwing != null && t.ready ? Y(t.stopSwing) : null;
-            // hidden only while a trade of the trend scalp itself is open (a trendline or Fibonacci setup does not stop it)
-            if (yS != null && !data.positions?.some((p) => (p.strategy ?? "trend") === "trend")) {
-              line(0, W, yS, C.loss, 0.45, 1, [2, 4]);
-              tag(`a new trade's stop goes ${up ? "below" : "above"} ${fmt(t.stopSwing!)}`, 8, yS + (up ? 13 : -3), C.loss, "left", 6, { small: true, dim: true });
-            }
+            drawn.forEach((d, k) => {
+              const rgb = tones[d.tone];
+              const alpha = fade * (d.marked ? 1 : 0.6);
+              if (d.points) {
+                const at = d.points.flatMap((p) => {
+                  const [x, y] = [any(p.time), Y(p.price)];
+                  return x == null || y == null ? [] : [[x, y] as const];
+                });
+                for (let n = 1; n < at.length; n++) segment(at[n - 1][0], at[n - 1][1], at[n][0], at[n][1], rgb, alpha, (d.tf === "4h" ? 2.4 : 1.6) + (d.marked ? 0.5 : 0), [...dashes[d.stroke]]);
+                // named where it leaves the pane on the right, or where it ends, joined to its name by a row of dots
+                const n = at.findIndex(([x]) => x >= W);
+                const [p, q] = n > 0 ? [at[n - 1], at[n]] : at.slice(-2);
+                if (q && q[0] < W) line(q[0] + 4, W, q[1], rgb, 0.45 * alpha, 1, [1, 4]);
+                if (p && q) name(d, n > 0 ? p[1] + ((q[1] - p[1]) * (W - p[0])) / (q[0] - p[0]) : q[1], k);
+              } else if (d.low != null && d.high != null) {
+                const x0 = Math.max(any(d.from ?? 0) ?? 0, 0);
+                for (const l of d.levels ?? []) {
+                  const y = Y(l.price);
+                  if (y == null) continue;
+                  line(x0, W, y, C.fib, 0.75 * alpha, 1);
+                  // moved away it would name another level: where the levels are too close together some go without
+                  if (!narrow) tag(`${Number((100 * l.r).toFixed(1))}%`, Math.max(x0, source.lastRight()) + 4, y - 3, C.fib, "left", 8, { small: true, dim: true, stay: true });
+                }
+                const [a, b] = d.type === "fib" ? d.dots : [];
+                const ends = a && b ? [any(a.time), Y(a.price), any(b.time), Y(b.price)] : [];
+                if (ends.length && ends.every((v) => v != null)) segment(ends[0]!, ends[1]!, ends[2]!, ends[3]!, C.fib, 0.7 * alpha, 1.2, [2, 4]);
+                const [ya, yb] = [Y(d.high), Y(d.low)];
+                if (ya != null && yb != null) name(d, (Math.max(ya, 0) + Math.min(yb, mediaSize.height)) / 2, k);
+              } else if (d.price != null) {
+                const y = Y(d.price);
+                if (y == null) return;
+                const x0 = Math.max(any(d.from ?? 0) ?? 0, 0);
+                if (d.type === "level" || d.marked) {
+                  line(x0, W, y, rgb, alpha, d.marked ? 1.8 : 1.3, d.type === "swing" ? [2, 5] : []);
+                  name(d, y, k);
+                } else if (d.dots[0] && !narrow) {
+                  const x = any(d.dots[0].time);
+                  const [beside, over] = d.dots[0].side === "high" ? [y - 4, y - 14] : [y + 12, y + 22];
+                  if (x != null && x >= 0) tag(d.label, x + 6, beside, rgb, "left", 7, { small: true, dim: true, stay: true, clear: true, alt: [{ x: x - 70, y: beside }, { x: x - 28, y: over }, { x: x + 6, y: d.dots[0].side === "high" ? y + 9 : y }] });
+                }
+              }
+            });
+            for (const d of drawn)
+              for (const p of d.dots) {
+                // on the candle itself: a point whose candle is not on the chart is not drawn
+                const [x, y] = [X(p.time), Y(p.price)];
+                if (x == null || y == null) continue;
+                if (d.type === "swing") {
+                  ctx.globalAlpha = fade;
+                  dot(x, y + (p.side === "high" ? -4 : 4), tones.swing, 2.5);
+                  ctx.globalAlpha = 1;
+                  continue;
+                }
+                ctx.strokeStyle = rgba(d.type === "fib" ? C.fib : tones[d.tone], fade);
+                ctx.lineWidth = 1.5;
+                ctx.beginPath();
+                ctx.arc(x, y, 4, 0, Math.PI * 2);
+                ctx.stroke();
+                ctx.lineWidth = 1;
+              }
+            tag(badge, 8, mediaSize.height - 6, stale ? C.ema20 : C.ink, "left", 0.4, { small: true });
           }
 
-          // ── the open trade plans ─────────────────────────────────────────
-          for (const p of data.positions ?? []) {
+          // ── the ideas being followed: three thin lines each, no boxes ─────
+          for (const p of data.ideas ?? []) {
             const x0 = Math.max(X(p.startTime) ?? 0, 0);
-            const [yE, yS, yT] = [Y(p.entry), Y(p.stopLoss), Y(p.takeProfit)];
-            if (yE == null || yS == null || yT == null) continue;
-            ctx.fillStyle = rgba(C.win, 0.09);
-            ctx.fillRect(x0, Math.min(yE, yT), W - x0, Math.abs(yT - yE));
-            ctx.fillStyle = rgba(C.loss, 0.09);
-            ctx.fillRect(x0, Math.min(yE, yS), W - x0, Math.abs(yS - yE));
-            const dash: number[] = [];
-            line(x0, W, yT, C.win, 0.95, 1.5, dash);
-            line(x0, W, yE, C.ink, 0.95, 1.5, dash);
-            // once the stop has been moved, it is the one that counts; the first one fades
-            const trailed = p.stopNow != null && p.stopNow !== p.stopLoss;
-            line(x0, W, yS, C.loss, trailed ? 0.4 : 0.95, trailed ? 1 : 1.5, trailed ? [4, 4] : dash);
-            tag(`TARGET ${fmt(p.takeProfit)} · +${p.rMultiple.toFixed(p.rMultiple % 1 ? 2 : 0)}R`, W - 4, yT - 3, C.win, "right", 0);
-            tag(`${p.label} ${side(p.direction)} ${fmt(p.entry)}`, W - 4, yE - 3, C.ink, "right", 0);
-            tag(`${trailed ? "FIRST STOP" : "STOP"} ${fmt(p.stopLoss)}`, W - 4, yS - 3, C.loss, "right", trailed ? 6 : 0, { small: trailed, dim: trailed });
-            const yN = trailed ? Y(p.stopNow!) : null;
+            const [yF, yW, yT] = [Y(p.from), Y(p.wrongAt), Y(p.target)];
+            if (yF == null || yW == null || yT == null) continue;
+            const moved = p.wrongNow != null && p.wrongNow !== p.wrongAt;
+            line(x0, W, yF, C.ink, 0.8, 1);
+            line(x0, W, yT, C.win, 0.8, 1, [6, 4]);
+            line(x0, W, yW, C.loss, moved ? 0.35 : 0.8, 1, [6, 4]);
+            const leans = `leans ${leanOf(p.direction)}`;
+            edge.push({ texts: p.setup ? [`${p.label} · ${leans} · ${LEVEL.entry} ${fmt(p.from)}`, `${leans} · ${LEVEL.entry} ${fmt(p.from)}`, `${LEVEL.entry} ${fmt(p.from)}`] : [`${p.label} · ${leans} from ${fmt(p.from)}`, `${leans} from ${fmt(p.from)}`], y: yF, rgb: C.ink, prio: 0 });
+            edge.push({ texts: p.setup ? [`${LEVEL.target} ${fmt(p.target)}`] : [`possible target ${fmt(p.target)}`, `target ${fmt(p.target)}`], y: yT, rgb: C.win, prio: 0 });
+            edge.push({ texts: [p.setup ? `${LEVEL.stop} ${fmt(p.wrongAt)}` : `${moved ? "first " : ""}wrong ${wrongSide(p.direction)} ${fmt(p.wrongAt)}`], y: yW, rgb: C.loss, prio: moved ? 20 : 0, small: moved, dim: moved });
+            const yN = moved ? Y(p.wrongNow!) : null;
             if (yN != null) {
-              line(x0, W, yN, C.loss, 0.95, 1.5, dash);
-              tag(`STOP NOW ${fmt(p.stopNow!)} (moved — profit locked)`, W - 4, yN - 3, C.loss, "right", 0);
+              line(x0, W, yN, C.loss, 0.8, 1, [6, 4]);
+              edge.push({ texts: [`wrong ${wrongSide(p.direction)} ${fmt(p.wrongNow!)} now`], y: yN, rgb: C.loss, prio: 0 });
             }
-          }
-
-          // ── the AI's suggestions: dashed purple, every tag marked "AI" ───
-          for (const a of data.ai ?? []) {
-            const x0 = Math.max(X(a.startTime) ?? 0, 0);
-            const x1 = a.endTime == null ? W : Math.min(X(a.endTime) ?? W, W);
-            const [yE, yS, yT] = [Y(a.entry), Y(a.stop), Y(a.target)];
-            if (yE == null || yS == null || yT == null || x1 <= x0) continue;
-            const live = a.endTime == null;
-            const alpha = live ? 0.95 : 0.5;
-            line(x0, x1, yE, C.ai, alpha, 1.5, [6, 4]);
-            line(x0, x1, yS, C.ai, alpha * 0.8, 1, [2, 3]);
-            line(x0, x1, yT, C.ai, alpha * 0.8, 1, [2, 3]);
-            const at = live ? W - 4 : x1;
-            const dim = !live;
-            tag(`AI ${a.side === "buy" ? "BUY" : "SELL"}${a.entryType === "limit" ? " limit" : ""} ${fmt(a.entry)} · ${a.state}`, at, yE - 3, C.ai, "right", live ? 1.5 : 5, { dim });
-            tag(`AI stop ${fmt(a.stop)}`, at, yS - 3, C.ai, "right", live ? 2.5 : 6, { small: true, dim });
-            tag(`AI target ${fmt(a.target)} · 1:${a.ratio.toFixed(1)}`, at, yT - 3, C.ai, "right", live ? 2.5 : 6, { small: true, dim });
           }
 
           // ── label layout: by priority; no room means no label ────────────
-          const placed: { x0: number; y0: number; x1: number; y1: number }[] = [];
+          const legend = source.legend();
+          const placed: { x0: number; y0: number; x1: number; y1: number }[] = [{ x0: 0, y0: 0, x1: legend.right, y1: legend.bottom }];
+          const box = (l: { text: string; rgb: string; small?: boolean; dim?: boolean }, left: number, top: number, w: number, H: number) => {
+            placed.push({ x0: left, y0: top, x1: left + w, y1: top + H });
+            ctx.fillStyle = "rgba(19,23,34,0.88)";
+            ctx.fillRect(left, top, w, H);
+            if (!l.small) {
+              // strategy tags carry their colour as a bar; context tags stay plain
+              ctx.fillStyle = rgba(l.rgb, l.dim ? 0.5 : 1);
+              ctx.fillRect(left, top, 2, H);
+            }
+            ctx.fillStyle = rgba(l.rgb, l.dim ? 0.7 : 1);
+            ctx.textAlign = "left";
+            ctx.textBaseline = "middle";
+            ctx.fillText(l.text, left + (l.small ? 4 : 7), top + H / 2 + 0.5);
+            ctx.textBaseline = "alphabetic";
+          };
+          const widthOf = (l: { text: string; small?: boolean }) => {
+            ctx.font = l.small ? FONT_SMALL : FONT;
+            return ctx.measureText(l.text).width + (l.small ? 8 : 12);
+          };
+
+          // ── the names at the right edge, in the order of their prices; a level off the pane is named at that edge. Each is
+          // written as fully as the room beside the last candle allows, so that the newest candles stay free ──
+          const gap = W < 420 ? EDGE_GAP_PHONE : EDGE_GAP;
+          const free = W - gap - source.lastRight() - 3;
+          const named = edge.map((l) => ({ ...l, text: `${fitting(l.texts, (text) => widthOf({ text, small: l.small }), free)}${l.y < 0 ? " ↑" : l.y > mediaSize.height ? " ↓" : ""}` }));
+          // on a phone the legend reaches over to them: they begin below it
+          const under = W - gap - Math.max(0, ...named.map(widthOf)) - 2 < legend.right ? legend.bottom : 0;
+          for (const l of edgeLabels(named, { top: under + 9, bottom: mediaSize.height - 9, height: mediaSize.height, gap: 15, far: 48 })) {
+            const w = widthOf(l);
+            const H = l.small ? 12 : 14;
+            const left = Math.max(2, W - gap - w);
+            // a name that had to move is joined to where its own line leaves the pane
+            if (!l.off && Math.abs(l.at - l.y) > H / 2) segment(left + w, l.at, W - 1, l.y, l.rgb, l.dim ? 0.6 : 0.9, 1);
+            box(l, left, l.at - H / 2, w, H);
+          }
+
           labels.sort((a, b) => a.prio - b.prio);
           for (const l of labels) {
-            ctx.font = l.small ? FONT_SMALL : FONT;
             const H = l.small ? 12 : 14;
-            const w = ctx.measureText(l.text).width + (l.small ? 8 : 12);
-            const left = Math.max(2, Math.min(l.align === "right" ? l.x - w : l.x, W - w - 2));
-            for (const dy of [0, H + 1, -(H + 1), 2 * (H + 1), -2 * (H + 1), 3 * (H + 1), -3 * (H + 1)]) {
-              const top = l.y - H + 3 + dy;
+            const w = widthOf(l);
+            const spots = (l.stay ? [0] : [0, H + 1, -(H + 1), 2 * (H + 1), -2 * (H + 1), 3 * (H + 1), -3 * (H + 1)]).map((dy) => ({ x: l.x, y: l.y + dy }));
+            for (const at of [...spots, ...(l.alt ?? [])]) {
+              const left = Math.max(2, Math.min(l.align === "right" ? at.x - w : at.x, W - w - 2));
+              const top = at.y - H + 3;
               if (top < 0 || top + H > mediaSize.height) continue;
+              if (l.clear && source.onCandle(left, top, left + w, top + H)) continue;
               if (placed.some((p) => left < p.x1 + 2 && left + w > p.x0 - 2 && top < p.y1 + 1 && top + H > p.y0 - 1)) continue;
-              placed.push({ x0: left, y0: top, x1: left + w, y1: top + H });
-              ctx.fillStyle = "rgba(19,23,34,0.88)";
-              ctx.fillRect(left, top, w, H);
-              if (!l.small) {
-                // strategy tags carry their colour as a bar; context tags stay plain
-                ctx.fillStyle = rgba(l.rgb, l.dim ? 0.5 : 1);
-                ctx.fillRect(left, top, 2, H);
-              }
-              ctx.fillStyle = rgba(l.rgb, l.dim ? 0.7 : 1);
-              ctx.textAlign = "left";
-              ctx.textBaseline = "middle";
-              ctx.fillText(l.text, left + (l.small ? 4 : 7), top + H / 2 + 0.5);
-              ctx.textBaseline = "alphabetic";
+              box(l, left, top, w, H);
               break;
             }
           }
@@ -639,10 +656,11 @@ export class OverlayPrimitive implements ISeriesPrimitive<Time> {
   private _view: OverlayPaneView | null = null;
   private _param: SeriesAttachedParameter<Time> | null = null;
 
-  /** `timeMap`: the chart's time ⇄ position map now (any moment, not only a candle's open) — read at each draw */
+  /** `timeMap`: the chart's time ⇄ position map now (any moment, not only a candle's open); `legend`: the corner the legend covers — both read at each draw */
   constructor(
     private readonly data: OverlayData,
-    private readonly timeMap: () => TimeMap | null = () => null
+    private readonly timeMap: () => TimeMap | null = () => null,
+    private readonly legend: () => { right: number; bottom: number } = () => ({ right: 0, bottom: 0 })
   ) {}
 
   attached(param: SeriesAttachedParameter<Time>) {
@@ -664,6 +682,21 @@ export class OverlayPrimitive implements ISeriesPrimitive<Time> {
         return x == null ? null : (x as number);
       },
       priceToY: (p) => series.priceToCoordinate(p) as number | null,
+      legend: this.legend,
+      lastRight: () => {
+        const n = series.data().length;
+        const x = n ? chart.timeScale().logicalToCoordinate((n - 1) as Logical) : null;
+        return x == null ? 0 : x + chart.timeScale().options().barSpacing / 2;
+      },
+      onCandle: (x0, y0, x1, y1) => {
+        const scale = chart.timeScale();
+        const [from, to] = [scale.coordinateToLogical(x0), scale.coordinateToLogical(x1)];
+        if (from == null || to == null) return false;
+        return (series.data().slice(Math.max(0, from), Math.max(0, to + 1)) as { high?: number; low?: number }[]).some((c) => {
+          const [top, low] = c.high == null || c.low == null ? [null, null] : [series.priceToCoordinate(c.high), series.priceToCoordinate(c.low)];
+          return top != null && low != null && top < y1 && low > y0;
+        });
+      },
     };
     this._view = new OverlayPaneView(source, this.data);
   }

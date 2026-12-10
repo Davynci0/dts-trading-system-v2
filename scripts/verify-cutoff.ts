@@ -33,7 +33,7 @@ import { fetchCandles, fetchLatestPrice } from "../lib/oanda";
 import { generateVapidKeys, sendPush } from "../lib/push";
 import { createAdminClient } from "../lib/supabase/admin";
 import { sendTelegramMessage, sendTelegramPhoto } from "../lib/telegram";
-import { askWithImage, openrouterAnalyze } from "../lib/vision/openrouter";
+import { askWithImage } from "../lib/vision/openrouter";
 
 let passed = 0;
 let failed = 0;
@@ -51,13 +51,14 @@ const SERVER = `
 const http = require("node:http"); const { parentPort } = require("node:worker_threads");
 let cuts = 0, status = 0;
 parentPort.on("message", (m) => { cuts = m.cuts; status = m.status; parentPort.postMessage("set"); });
-const S = { M15: 900, H1: 3600, H4: 14400, D: 86400 };
+const S = { S5: 5, M15: 900, H1: 3600, H4: 14400, D: 86400 };
 http.createServer((q, r) => { q.resume(); q.on("end", () => {
   const u = new URL(q.url, "http://x"); const s = S[u.searchParams.get("granularity")] || 900;
   let b = "[]";
-  if (u.pathname.endsWith("/price")) b = JSON.stringify({ time: new Date().toISOString(), bids: [{ price: "4000" }], asks: [{ price: "4001" }] });
-  else if (u.pathname.endsWith("/candles")) { const n = Number(u.searchParams.get("count")), end = Math.floor(Date.now() / 1000 / s) * s;
-    b = JSON.stringify({ candles: Array.from({ length: n }, (_, i) => { const t = end - (n - i) * s, p = 4000 + 100 * Math.sin(t / 90000) + 10 * Math.sin(t / 7000); return { complete: true, volume: 1, time: new Date(t * 1000).toISOString(), mid: { o: String(p), h: String(p + 3), l: String(p - 3), c: String(p + 1) } }; }) }); }
+  // (as the real server: no address for a price alone; the newest 5-second candle is still forming)
+  if (u.pathname.endsWith("/price")) { r.writeHead(404); return r.end('{"errorMessage":"Unrecognized endpoint"}'); }
+  if (u.pathname.endsWith("/candles")) { const n = Number(u.searchParams.get("count")), end = Math.floor(Date.now() / 1000 / s) * s + (s === 5 ? 5 : 0);
+    b = JSON.stringify({ candles: Array.from({ length: n }, (_, i) => { const t = end - (n - i) * s, p = 4000 + 100 * Math.sin(t / 90000) + 10 * Math.sin(t / 7000); return { complete: t + s <= Date.now() / 1000, volume: 1, time: new Date(t * 1000).toISOString(), mid: { o: String(p), h: String(p + 3), l: String(p - 3), c: String(p + 1) } }; }) }); }
   const cut = cuts > 0; if (cut) { cuts--; b += " ".repeat(100000); }
   r.writeHead(cut && status ? status : 200, { "content-type": "application/json", "content-length": Buffer.byteLength(b), ...(cut ? { "x-cut": "1" } : {}) });
   if (!cut) return r.end(b);
@@ -129,7 +130,8 @@ async function main() {
   const read = () => fetchCandles({ instrument: "XAU_USD", granularity: "M15", count: 50 }).then((c) => c.length);
   await safe("OANDA candles: cut once, asked again", await run(5, 1, read), /^ok 50$/);
   await safe("OANDA candles: cut every time, an error for the caller", await run(1, 9, read), /^error terminated$/);
-  await safe("OANDA price: cut once, asked again", await run(3, 1, () => fetchLatestPrice("XAU_USD").then((c) => c?.close)), /^ok 4000\.5$/);
+  const price = () => fetchLatestPrice("XAU_USD").then((c) => (c && c.close > 3800 && c.close < 4200 && Math.abs(Date.now() / 1000 - c.time) <= 10 ? "a price of now" : `no price: ${JSON.stringify(c)}`));
+  await safe("OANDA live price, from the 5-second candle still forming: cut once, asked again", await run(3, 1, price), /^ok a price of now$/);
   // Node 20 has no WebSocket, and supabase-js will not start without one (nothing here opens it; Next brings its own)
   globalThis.WebSocket ??= class {} as unknown as typeof WebSocket;
   const db = createAdminClient()!;
@@ -145,9 +147,8 @@ async function main() {
   await safe("Telegram text refused, the refusal cut: an error", await run(5, 9, () => sendTelegramMessage("x", null), 500), /^error terminated$/);
   await safe("Telegram picture accepted, its reply cut: sent", await run(5, 9, () => sendTelegramPhoto(new Uint8Array(10), "x")), /^ok$/);
   const keys = generateVapidKeys();
-  await safe("phone notice accepted, its reply cut: sent", await run(5, 9, () => sendPush({ endpoint: "http://push.invalid/x", p256dh: generateVapidKeys().publicKey, auth: Buffer.alloc(16).toString("base64url") }, { kind: "test", title: "x", body: "x", tag: "x" }, keys)), /^ok 200$/);
+  await safe("phone notice accepted, its reply cut: sent", await run(5, 9, () => sendPush({ endpoint: "http://push.invalid/x", p256dh: generateVapidKeys().publicKey, auth: Buffer.alloc(16).toString("base64url") }, { kind: "setup", title: "x", body: "x", tag: "x" }, keys)), /^ok 200$/);
   await safe("the AI with a picture: an error", await run(5, 9, () => askWithImage({ text: "x" })), /^error OpenRouter answered with no JSON: terminated$/);
-  await safe("the AI without one: an error", await run(5, 9, () => openrouterAnalyze({ prompt: "x" })), /^error terminated$/);
 
   // ── a whole route ──
   const page = () => analysis(new NextRequest("http://localhost/api/analysis?instrument=XAU_USD&count=100")).then((r) => r.status);
@@ -171,7 +172,7 @@ async function main() {
       if (!/\bsignal\b|method: "POST"/.test(text.slice(m.index, end))) bad.push(f);
     }
   }
-  check("every fetch( in lib and app/api is a POST or carries a signal (else: fetchUnshared, lib/net.ts)", calls >= 7 && bad.length === 0, bad.join(", ") || `${calls} calls`);
+  check("every fetch( in lib and app/api is a POST or carries a signal (else: fetchUnshared, lib/net.ts)", calls >= 6 && bad.length === 0, bad.join(", ") || `${calls} calls`);
 
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);

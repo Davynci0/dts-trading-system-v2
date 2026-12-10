@@ -4,15 +4,16 @@
  * read only, of the 15-minute scan (/api/scan, scheduled calls only). Both
  * markets side by side; per market and per run:
  *
- *  0. nothing at all (not even a database read) outside the first 10 minutes
+ *  0. nothing but the follow-up outside the first 10 minutes
  *     after a 15-minute close, with AI_LED=off, or without the AI key;
  *  1. the CLOSE READ, once per close: claimed by inserting
  *     `ailed:read:<close>`; the candles are read and the read counts only when
- *     the 15-minute candle closing at the close is in (and, on the hour, the
- *     1-hour candle; on a gold 4-hour close, the 4-hour candle) — otherwise the
+ *     the 15-minute candle closing at the close is in (and the newest finished
+ *     1-hour and, for gold, 4-hour candle) — otherwise the
  *     claim is given back and the next minute tries again; no 15-minute candle
  *     120 s after the close = the market is shut. The situations seen are kept
- *     on the row (shown and counted; the AI is asked about them from step C).
+ *     on the row, and the lines behind open ideas are checked for a break
+ *     (lib/ai-led/lineNotes.ts; its update goes out with the next minute).
  *     The run that reads an hourly close also deletes the old rows;
  *  2. the AI DRAWING, at each HOURLY close only (owner's answer of 9 December
  *     2026), from the one-minute check: claimed by inserting
@@ -23,9 +24,18 @@
  *     across both markets), the AI given at most min(25 s, time left − 5 s),
  *     the answer checked (lib/ai-led/draw.ts) and kept with its cost.
  *
+ * From AI_WATCH_FROM on (design of 10 December 2026) 1 and 2 stop, and nothing
+ * but setups and heads-ups is sent. Side by side, none waiting for another:
+ *  - the AI scan right after each 1-hour close (lib/ai-led/scanStep.ts), and
+ *    in the same run the one setup it may send (lib/ai-led/setups.ts);
+ *  - every minute the live price against the marked places, a heads-up at once
+ *    (lib/ai-led/heads.ts), and after it the AI getting ready (prepare.ts);
+ *  - every minute what a cut-off run left behind: setups, and the questions,
+ *    ideas and areas of the system before, which end silently.
+ * The heads-ups and the follow-up need no AI key.
+ *
  * A claim still open 70 s after it was taken was left by a run that was cut
- * off: the next run takes it over once. Nothing is sent to Telegram or the
- * phone; no trade is decided here.
+ * off: the next run takes it over once.
  */
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { loadTaCandles } from "@/lib/ta/candles";
@@ -34,9 +44,11 @@ import { within } from "@/lib/ta/within";
 import type { AiDrawingView, Market, TaCandles, TaSnapshot } from "@/lib/ta/types";
 import { buildChartScene, type ChartInput } from "@/lib/chart-image/scene";
 import { renderChartPng } from "@/lib/chart-image/png";
-import { askWithImage, type ImageAnswer, type ImageQuestion } from "@/lib/vision/openrouter";
+import { buildAiScene, type AiPicture, type PictureScene } from "@/lib/chart-image/aiScene";
+import { AI_MODEL, askWithImage, type ImageAnswer, type ImageQuestion } from "@/lib/vision/openrouter";
 import {
   AI_LED_VERSION,
+  AI_WATCH_FROM,
   ASK_WINDOW_S,
   CLAIM_RETAKE_S,
   DRAW_AFTER_CALL_MS,
@@ -44,21 +56,27 @@ import {
   DRAW_EVERY_S,
   DRAW_MIN_LEFT_MS,
   DRAW_PICTURE_MS,
-  INCOMPLETE_AFTER_S,
   READ_MS,
-  SHUT_AFTER_S,
   DECIDE_MARKETS,
   aiDecidesAt,
   aiDrawOn,
   aiKeySet,
   aiLedOn,
+  watchesAt,
 } from "./config";
-import { DECIDE_LIMITS, decisionJob, followUp, queueDecisions, tradedLinesOf, type DecideDeps } from "./job";
-import { decisionCost, decisionRows } from "./decisions";
+import { readOutcome } from "./outcome";
+import { SCAN_LIMITS, scanStep, type ScanDeps } from "./scanStep";
+import { HEADS_LIMITS, headsStep, type HeadsDeps } from "./heads";
+import { PREPARE_LIMITS, prepareStep, type PrepareDeps } from "./prepare";
+import { actStep, followSetups, SETUP_LIMITS, type SetupDeps } from "./setups";
+import { DECIDE_LIMITS, decisionJob, followUp, queueDecisions, takenStepsOf, type DecideDeps } from "./job";
+import { decisionCost, decisionRows, followedLines } from "./decisions";
+import { detectLineBreaks } from "./lineNotes";
+import { NONE_TAKEN } from "@/lib/analysis/lineSteps";
 import type { AlarmPayload } from "@/lib/push";
 import type { Candle } from "@/lib/types";
 import { drawBudgetLeft } from "./cost";
-import { DRAW_MAX_TOKENS, DRAW_TITLE, drawContext, drawModel, drawPictureInput, drawPrompt, drawSystem, parseDrawing, validateDrawing } from "./draw";
+import { DRAW_MAX_TOKENS, DRAW_TITLE, drawContext, drawPictureInput, drawPrompt, drawSystem, parseDrawing, validateDrawing } from "./draw";
 import { claimRow, drawBackoff, drawCost, drawKey, drawRows, moveRow, pruneRows, readKey, releaseRow, rowsByKeys, type DrawPayload, type ReadPayload } from "./store";
 
 type Env = Record<string, string | undefined>;
@@ -90,7 +108,7 @@ export interface AiLedDeps {
   ask?: (q: ImageQuestion) => Promise<ImageAnswer>;
   limits?: Partial<typeof RUN_LIMITS>;
   markets?: readonly Market[];
-  // the AI trade decisions (step C): every outside call can be replaced by a stand-in
+  // the AI analyses: every outside call can be replaced by a stand-in
   decideLimits?: Partial<typeof DECIDE_LIMITS>;
   /** the live mid price and when it was read (default: OANDA's price) */
   price?: (pair: Market) => Promise<{ price: number; at: number }>;
@@ -105,17 +123,30 @@ export interface AiLedDeps {
   fetchJson?: (url: string, ms: number) => Promise<unknown>;
   /** for the checks only: a switch moment in place of AI_LED_FROM (the constant itself stays a far-future placeholder until the deploy) */
   aiFrom?: Partial<Record<Market, number>>;
+  // the AI scan (from AI_WATCH_FROM on)
+  /** a picture of the scan (default: rendered, one at a time across both markets) */
+  aiPicture?: ScanDeps["picture"];
+  scanLimits?: Partial<typeof SCAN_LIMITS>;
+  setupLimits?: Partial<typeof SETUP_LIMITS>;
+  headsLimits?: Partial<typeof HEADS_LIMITS>;
+  prepareLimits?: Partial<typeof PREPARE_LIMITS>;
+  /** the last one-minute prices of a market (default: OANDA) */
+  prices?: HeadsDeps["prices"];
+  /** for the checks only: a moment in place of AI_WATCH_FROM */
+  watchFrom?: number;
 }
 
 export interface AiLedOptions extends AiLedDeps {
   /**
-   * "watch": the follow-up of the AI trades, the close read (and the queueing of its situations), the drawing at an
-   * hourly close, else one trade decision; "read-only" (the scan's back-up): the close read and the queueing only — no
+   * "watch": the follow-up of the ideas, the close read (and the queueing of its situations), the drawing at an
+   * hourly close, else one question; "read-only" (the scan's back-up): the close read and the queueing only — no
    * AI call, nothing sent
    */
   mode: "watch" | "read-only";
   /** the wall-clock time (ms) by which the run must be done */
   deadline?: number;
+  /** …and the AI scan, which may wait longer for its answer */
+  scanDeadline?: number;
 }
 
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -132,12 +163,12 @@ function queued<T>(work: () => Promise<T>): Promise<T> {
   return run;
 }
 /** The picture within `ms` (the wait in the queue included), or null. A render already running is not stopped: its result is dropped. */
-export async function queuedPicture(input: ChartInput, ms: number): Promise<Uint8Array | null> {
+async function queuedScene(make: () => PictureScene, ms: number): Promise<Uint8Array | null> {
   if (!(ms > 0)) return null;
   const started = Date.now();
   try {
     return await within(
-      queued(() => (Date.now() - started >= ms ? Promise.resolve(null) : renderChartPng(buildChartScene(input)))),
+      queued(() => (Date.now() - started >= ms ? Promise.resolve(null) : renderChartPng(make()))),
       ms,
       "the picture"
     );
@@ -146,37 +177,14 @@ export async function queuedPicture(input: ChartInput, ms: number): Promise<Uint
     return null;
   }
 }
-
-/**
- * Whether the candles read at a close make a complete read of it (pure): the 15-minute candle closing at `close`
- * is in, and on the hour the 1-hour candle closing at it, and on a gold 4-hour close (OANDA's grid) the 4-hour
- * candle. Bitcoin's 4-hour candles are built from its 1-hour ones, so the 1-hour rule covers them. "retry": not yet,
- * the next minute tries again; "shut": no 15-minute candle 120 s after the close; "incomplete": the 1-hour or
- * 4-hour candle still missing 300 s after it.
- */
-export function readOutcome(pair: Market, c: TaCandles, close: number, ageSec: number): { status: "done" | "shut" | "incomplete" | "retry"; why?: string } {
-  const l15 = c.m15[c.m15.length - 1];
-  if (!l15 || l15.time + 900 !== close) {
-    return ageSec >= SHUT_AFTER_S ? { status: "shut", why: "no 15-minute candle closed at it (market shut)" } : { status: "retry", why: "the 15-minute candle is not in yet" };
-  }
-  const missing: string[] = [];
-  if (close % 3600 === 0) {
-    const l1 = c.h1[c.h1.length - 1];
-    if (!l1 || l1.time + 3600 !== close) missing.push("1-hour");
-  }
-  if (pair === "XAU_USD") {
-    const l4 = c.h4[c.h4.length - 1];
-    if (l4 && (close - l4.time) % (4 * 3600) === 0 && l4.time + 4 * 3600 !== close) missing.push("4-hour");
-  }
-  if (missing.length === 0) return { status: "done" };
-  const why = `the ${missing.join(" and ")} candle closing at it is not in`;
-  return ageSec >= INCOMPLETE_AFTER_S ? { status: "incomplete", why } : { status: "retry", why };
-}
+export const queuedPicture = (input: ChartInput, ms: number) => queuedScene(() => buildChartScene(input), ms);
+/** …the pictures of the AI scan */
+export const queuedAiPicture = (input: AiPicture, ms: number) => queuedScene(() => buildAiScene(input), ms);
 
 /** One run for both markets. Returns a line per thing done, for the log; never throws for one market's failure. */
 export async function runAiLed(db: SupabaseClient | null, opts: AiLedOptions): Promise<string[]> {
   const env = opts.env ?? process.env;
-  if (!db || !aiLedOn(env) || !aiKeySet(env)) return [];
+  if (!db || !aiLedOn(env) || (!aiKeySet(env) && !watchesAt(Math.floor((opts.clock ?? Date.now)() / 1000), env, opts.watchFrom))) return [];
   const markets = opts.markets ?? AI_LED_MARKETS;
   const results = await Promise.all(markets.map((pair) => marketRun(db, pair, opts, env).catch((e: Error) => [`${pair}: error ${e.message.slice(0, 160)}`])));
   return results.flat();
@@ -197,7 +205,7 @@ async function marketRun(db: SupabaseClient, pair: Market, opts: AiLedOptions, e
   const notes: string[] = [];
   const ageOf = (at: string | undefined) => nowSec - (at ? Date.parse(at) / 1000 : 0);
   const load = (sec: number) => (opts.load ? opts.load(pair, sec, limits.readMs) : loadTaCandles(pair, undefined, { timeoutMs: limits.readMs, nowSec: sec }));
-  // the AI decides trades in this market from its switch moment on (gold: AI_LED_FROM, Bitcoin: BTC_AI_FROM)
+  // the AI analyses this market from its switch moment on (gold: AI_LED_FROM, Bitcoin: BTC_AI_FROM)
   const decidesAt = (sec: number) => DECIDE_MARKETS.includes(pair) && (opts.aiFrom?.[pair] != null ? sec >= opts.aiFrom[pair]! : aiDecidesAt(pair, sec));
   const decides = decidesAt(nowSec);
   const decidesThisClose = decidesAt(close);
@@ -216,8 +224,30 @@ async function marketRun(db: SupabaseClient, pair: Market, opts: AiLedOptions, e
     push: opts.push,
     fetchJson: opts.fetchJson,
   };
-  // ── 0. the follow-up of the AI trades (every minute, from the switch on; no AI): cut-off claims, stored trades, limits, close lines ──
-  if (decides && opts.mode === "watch") notes.push(...(await followUp(db, pair, decideDeps).catch((e: Error) => [`${pair}: follow-up error ${e.message.slice(0, 120)}`])));
+  // ── from AI_WATCH_FROM on: the hourly AI scan, its setups and the heads-ups are all there is ──
+  const watches = watchesAt(nowSec, env, opts.watchFrom);
+  // ── 0. the follow-up (every minute, from the switch on; no AI): cut-off claims, ideas not sent yet, areas, updates ──
+  const followed = decides && opts.mode === "watch" ? followUp(db, pair, decideDeps, watches).catch((e: Error) => [`${pair}: follow-up error ${e.message.slice(0, 120)}`]) : Promise.resolve([] as string[]);
+  // the setups a cut-off run left behind: also after AI_WATCH=off, so that none stays half sent
+  const passed = nowSec >= (opts.watchFrom ?? AI_WATCH_FROM);
+  if (passed && opts.mode === "watch") {
+    const scanBy = opts.scanDeadline ?? Infinity;
+    const aiPicture = opts.aiPicture ?? queuedAiPicture;
+    const ask = opts.ask ?? askWithImage;
+    const out = { clock, sendPhoto: opts.sendPhoto, sendText: opts.sendText, push: opts.push };
+    const setups = (by: number): SetupDeps => ({ ...out, limits: { ...SETUP_LIMITS, ...opts.setupLimits }, deadline: by, load: decideDeps.load, picture: aiPicture, price: opts.price });
+    const safe = (what: string, work: Promise<string[]>) => work.catch((e: Error) => [`${pair}: ${what} error ${e.message.slice(0, 160)}`]);
+    const left = safe("setup", followSetups(db, pair, setups(deadline)));
+    if (watches) {
+      const scan: ScanDeps = { clock, env, limits: { ...SCAN_LIMITS, ...opts.scanLimits }, deadline: scanBy, load: decideDeps.load, picture: aiPicture, ask, fetchJson: opts.fetchJson, act: (row, c) => actStep(db, row, setups(scanBy), c) };
+      const prepare: PrepareDeps = { clock, env, limits: { ...PREPARE_LIMITS, ...opts.prepareLimits }, deadline: scanBy, load: decideDeps.load, picture: aiPicture, ask };
+      const heads: HeadsDeps = { ...out, env, limits: { ...HEADS_LIMITS, ...opts.headsLimits }, deadline, prices: opts.prices, prepare: (live, h, at, minutes) => prepareStep(db, live, h, at, minutes, prepare) };
+      return (await Promise.all([safe("heads-up", headsStep(db, pair, heads)), followed, left, safe("scan", scanStep(db, pair, scan))])).flat();
+    }
+    notes.push(...(await left));
+  }
+  if (watches) return notes;
+  notes.push(...(await followed));
   if (age >= ASK_WINDOW_S) return notes;
 
   const rows = await rowsByKeys<ReadPayload & DrawPayload>(db, pair, [readKey(close), ...(drawWanted ? [drawKey(close)] : [])]);
@@ -254,12 +284,18 @@ async function marketRun(db: SupabaseClient, pair: Market, opts: AiLedOptions, e
     }
     const payload: ReadPayload = { ...claim, status: out.status, ...(out.why ? { note: out.why } : {}) };
     if (out.status === "done") {
-      // the lines the AI has traded are read first: a traded line is never offered again (one attempt per line)
-      const tradedLines = decidesThisClose ? await tradedLinesOf(db, pair).catch(() => new Set<string>()) : new Set<string>();
-      snapM15 = computeTa(pair, "M15", candles, { tradedLines });
-      payload.situations = snapM15.situations.map((s) => ({ strategy: s.strategy, id: s.id, dir: s.dir, stateKey: s.stateKey, words: s.words }));
+      // the steps already used on a line are read first (never offered again), and the lines behind open ideas (kept on the chart)
+      const [taken, follow] = decidesThisClose ? await Promise.all([takenStepsOf(db, pair).catch(() => NONE_TAKEN), followedLines(db, pair)]) : [NONE_TAKEN, new Set<string>()];
+      snapM15 = computeTa(pair, "M15", candles, { taken, follow });
       // the situations are queued for the AI before the read is recorded: a run cut off in between is taken over, and the unique keys stop a second queueing
-      if (decidesThisClose) notes.push(...(await queueDecisions(db, pair, close, snapM15, clock(), env).catch((e: Error) => [`${tag}: queueing failed (${e.message.slice(0, 80)})`])));
+      const why = new Map<string, string>();
+      if (decidesThisClose) notes.push(...(await queueDecisions(db, pair, close, snapM15, clock(), env, why).catch((e: Error) => [`${tag}: queueing failed (${e.message.slice(0, 80)})`])));
+      payload.situations = snapM15.situations.map((s) => {
+        const note = s.hold ?? why.get(s.id);
+        return { strategy: s.strategy, id: s.id, dir: s.dir, stateKey: s.stateKey, words: s.words, ...(note ? { note } : {}) };
+      });
+      // a line behind an open idea that has broken: the update is kept now and sent by the next minute's follow-up
+      if (decidesAt(nowSec)) notes.push(...(await detectLineBreaks(db, pair, candles, clock()).catch((e: Error) => [`${tag}: lines behind ideas not checked (${e.message.slice(0, 80)})`])));
     }
     const kept = await moveRow(db, pair, readKey(close), { at, status: "reading" }, payload);
     notes.push(`${tag}: close read ${out.status}${out.why ? ` (${out.why})` : ""}${payload.situations ? `, ${payload.situations.length} situation(s)` : ""} in ${((clock() - t0) / 1000).toFixed(1)} s${kept ? "" : " (not recorded)"}`);
@@ -281,7 +317,7 @@ async function marketRun(db: SupabaseClient, pair: Market, opts: AiLedOptions, e
   notes.push(...draw.notes);
   candles = draw.candles ?? candles;
 
-  // ── 3. otherwise one trade decision (one AI call per market per run) ──
+  // ── 3. otherwise one question (one AI call per market per run) ──
   if (decides && opts.mode === "watch" && !draw.took) notes.push(...(await decisionJob(db, pair, decideDeps, { candles, m15: snapM15 }, draw.waiting).catch((e: Error) => [`${tag}: decision error ${e.message.slice(0, 120)}`])));
   return notes;
 }
@@ -375,7 +411,7 @@ async function drawStep(x: {
   if (aiMs < limits.minCallMs) return giveBack("no time left for the AI this run");
   const images = [pngM15, pngH1].filter(Boolean).length;
   // the call is counted before it is made: a run cut off mid-call still counts for the day's cost
-  if (!(await record({ called: true, images, model: drawModel(env), seconds }))) return giveBack("the call could not be recorded");
+  if (!(await record({ called: true, images, model: AI_MODEL, seconds }))) return giveBack("the call could not be recorded");
 
   const ta = clock();
   let answer: ImageAnswer;
@@ -384,7 +420,6 @@ async function drawStep(x: {
       system: drawSystem(pair),
       text: drawPrompt({ pair, candles, m15, h1, previous, pictures: { m15: !!pngM15, h1: !!pngH1 } }),
       pngs: [pngM15, pngH1],
-      model: drawModel(env),
       maxTokens: DRAW_MAX_TOKENS,
       timeoutMs: aiMs,
       title: DRAW_TITLE,

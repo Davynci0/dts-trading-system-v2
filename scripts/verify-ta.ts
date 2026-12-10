@@ -7,7 +7,8 @@
  *
  *  - closed candles only: a forming candle, or candles after the moment, change
  *    nothing; the snapshot of a moment is the read of the candles closed by it;
- *  - a 1-hour (and a 4-hour) line closed through disappears; a voided or
+ *  - a 1-hour (and a 4-hour) line closed through is drawn as broken, never as
+ *    live, until it is done (its steps: scripts/verify-line-steps.ts); a voided or
  *    expired Fibonacci leg disappears; the newest-break leg is the primary one;
  *  - the 4-hour lines (fake hourly clock) checked candle by candle against the
  *    line rules on the real 4-hour candles; they never use a candle not closed
@@ -24,7 +25,7 @@ for (const k of ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "NEXT_PUBLIC_SUPABASE
 
 import { readFileSync } from "node:fs";
 import { NextRequest } from "next/server";
-import { closedTa } from "../lib/ta/candles";
+import { closedTa, TA_M15_READ } from "../lib/ta/candles";
 import { computeTa, withoutCandles } from "../lib/ta/snapshot";
 import { build4h, line4hAt, live4hLines, x4At, type Line4h } from "../lib/ta/lines4h";
 import { NO_AI, type Market, type TaCandles, type TaSnapshot, type TaView } from "../lib/ta/types";
@@ -34,6 +35,7 @@ import { buildTrendlineSeries, h4DirectionAt, TL_MAX_AGE_BARS, TL_PIERCE_ATR, TL
 import { fibStateAt } from "../lib/analysis/fibonacci";
 import { fourHour } from "../lib/analysis/btc";
 import { SCAN_HISTORY } from "../lib/analysis/execution";
+import { NONE_TAKEN } from "../lib/analysis/lineSteps";
 import { closeRefreshTimes } from "../components/useCloseRefresh";
 import type { Candle } from "../lib/types";
 
@@ -74,7 +76,7 @@ function oandaFourHour(h1: Candle[]): Candle[] {
 const tail = <T,>(a: T[], n: number) => a.slice(Math.max(0, a.length - n));
 const GOLD_H4 = oandaFourHour(tail(GOLD.h1, 12000));
 const DATA: Record<Market, Raw & { h4?: Candle[] }> = { XAU_USD: { ...GOLD, h4: GOLD_H4 }, BTC_USD: BTC };
-const COUNTS = { XAU_USD: { m15: 500, h1: 1000, daily: 300, h4: 700 }, BTC_USD: { m15: 500, h1: 3000, daily: 300, h4: 0 } };
+const COUNTS = { XAU_USD: { m15: TA_M15_READ, h1: 1000, daily: 300, h4: 700 }, BTC_USD: { m15: TA_M15_READ, h1: 3000, daily: 300, h4: 0 } };
 
 /** the candles OANDA gives for a read "the last N up to t": opened before t (the one forming then included, as it ended up) */
 const upTo = (a: Candle[], t: number, n: number) => {
@@ -113,7 +115,7 @@ for (const pair of ["XAU_USD", "BTC_USD"] as Market[]) {
     // the same closed candles plus what a feed gives on top: the candles forming at that moment (as they ended up) and later ones
     const later = (a: Candle[], n: number) => a.filter((c) => c.time >= t - 4 * H1).filter((c, k, all) => k < n && all.length > 0);
     const add = (have: Candle[], all: Candle[]) => [...have, ...later(all, 400).filter((c) => c.time > (have[have.length - 1]?.time ?? -Infinity))];
-    const raw = { m15: add(base.m15, d.m15), h1: add(base.h1, d.h1), daily: add(base.daily, d.daily), h4: d.h4 ? add(base.h4, d.h4) : undefined };
+    const raw = { m15: add([...(base.m15Older ?? []), ...base.m15], d.m15), h1: add(base.h1, d.h1), daily: add(base.daily, d.daily), h4: d.h4 ? add(base.h4, d.h4) : undefined };
     const cut = closedTa(pair, raw, at);
     total++;
     const arrays = JSON.stringify(cut) === JSON.stringify(base);
@@ -130,6 +132,7 @@ for (const pair of ["XAU_USD", "BTC_USD"] as Market[]) {
   let prev: TaSnapshot | null = null;
   let closedThrough = 0;
   let stillDrawn = 0;
+  let drawnBroken = 0;
   let closedThrough4 = 0;
   let stillDrawn4 = 0;
   let legsEnded = 0;
@@ -168,12 +171,14 @@ for (const pair of ["XAU_USD", "BTC_USD"] as Market[]) {
       const hk = d.h1.findIndex((c) => c.time + H1 === t);
       if (hk >= 0) {
         const hc = d.h1[hk];
-        for (const l of prev.trendlines.filter((x) => x.tf === "H1")) {
+        for (const l of prev.trendlines.filter((x) => x.tf === "H1" && !x.broke)) {
           const v = l.points.find((p) => p.time === hc.time)?.price;
           if (v == null || l.a.time >= hc.time || l.b.time >= hc.time) continue;
           if (l.dir * (hc.close - v) < 0) {
             closedThrough++;
-            if (snap.trendlines.some((x) => x.id === l.id)) stillDrawn++;
+            const now = snap.trendlines.find((x) => x.id === l.id);
+            if (now?.broke) drawnBroken++;
+            if (now && !(now.broke?.time === t && now.step === "broken")) stillDrawn++;
           }
         }
       }
@@ -181,20 +186,22 @@ for (const pair of ["XAU_USD", "BTC_USD"] as Market[]) {
       const last4 = h4[h4.length - 1];
       if (last4 && last4.time + H4 === t) {
         // a 4-hour candle has just closed: a 4-hour line it closed beyond must be gone
-        for (const l of prev.trendlines.filter((x) => x.tf === "H4")) {
+        for (const l of prev.trendlines.filter((x) => x.tf === "H4" && !x.broke)) {
           const v = l.points.find((p) => p.time === last4.time)?.price;
           if (v == null) continue;
           if (l.dir * (last4.close - v) < 0) {
             closedThrough4++;
-            if (snap.trendlines.some((x) => x.id === l.id)) stillDrawn4++;
+            const now = snap.trendlines.find((x) => x.id === l.id);
+            if (now?.broke) drawnBroken++;
+            if (now && !(now.broke?.time === t && now.step === "broken")) stillDrawn4++;
           }
         }
       }
     }
     prev = snap;
   }
-  check(`${pair}: a 1-hour line a 1-hour candle closes through is no longer drawn at that close`, stillDrawn === 0, `${closedThrough} closes through a drawn line in ${snaps} closes, ${stillDrawn} still drawn`);
-  check(`${pair}: a 4-hour line a 4-hour candle closes through is no longer drawn at that close`, stillDrawn4 === 0, `${closedThrough4} closes through, ${stillDrawn4} still drawn`);
+  check(`${pair}: a 1-hour line a 1-hour candle closes through is never drawn as live at that close: it stays as broken`, stillDrawn === 0 && closedThrough > 0 && drawnBroken > 0, `${closedThrough} closes through a drawn line in ${snaps} closes, ${stillDrawn} wrong; ${drawnBroken} 1-hour and 4-hour ones drawn as broken`);
+  check(`${pair}: a 4-hour line a 4-hour candle closes through is never drawn as live at that close: it stays as broken`, stillDrawn4 === 0, `${closedThrough4} closes through, ${stillDrawn4} wrong`);
   check(`${pair}: only "forming" or "in zone" legs are drawn; a leg voided or expired at a close is gone at that close`, drawnNotLive === 0 && legsStillDrawn === 0, `${legsEnded} legs ended while drawn, ${legsStillDrawn} still drawn; ${drawnNotLive} drawn without being live`);
   check(`${pair}: of two legs the one of the newest break is the primary one (the other dimmed); a single leg is primary`, primaryWrong === 0, `${twoLegs} closes with two legs, ${primaryWrong} wrong`);
 }
@@ -303,9 +310,27 @@ for (const pair of ["XAU_USD", "BTC_USD"] as Market[]) {
   const h4 = readOf("BTC_USD", closesOf("BTC_USD", 3)[0]).h4;
   const k = h4.length - 1;
   check(
-    "x4At places a moment on the 4-hour candles: an open at its index, a moment inside at the share of the 4 hours gone, after the last close straight on",
+    "x4At places a moment on the 4-hour candles: an open at its index, a moment inside at the share of the 4 hours gone, in the candle still forming at that candle's own place",
     x4At(h4, h4[k].time) === k && Math.abs(x4At(h4, h4[k].time + H1) - (k + 0.25)) < 1e-12 && Math.abs(x4At(h4, h4[k].time + H4 + 2 * H1) - (k + 1.5)) < 1e-12
   );
+  // the weekend is not counted: a moment in the first 4 hours of the week has the same place before and after its 4-hour candle has closed
+  for (const pair of ["XAU_USD", "BTC_USD"] as Market[]) {
+    const all = pair === "BTC_USD" ? fourHour(DATA[pair].h1) : DATA[pair].h4!;
+    let gaps = 0;
+    let off = 0;
+    let worst = 0;
+    for (let q = all.length - 600; q < all.length - 1; q++) {
+      if (all[q + 1].time - all[q].time <= H4) continue;
+      gaps++;
+      for (const into of [0, H1, 3 * H1]) {
+        const tau = all[q + 1].time + into;
+        const d = Math.abs(x4At(all.slice(0, q + 1), tau) - x4At(all.slice(0, q + 2), tau));
+        worst = Math.max(worst, d);
+        if (d > 1e-9) off++;
+      }
+    }
+    check(`${pair}: on a Sunday evening a 4-hour line stands where it stands once the first 4-hour candle of the week has closed (it ran 11 to 13 candles ahead)`, gaps > 8 && off === 0, `${gaps} gaps, ${off} places off, worst ${worst.toFixed(2)} candles`);
+  }
 }
 
 // ───────────── 4. views ─────────────
@@ -449,7 +474,7 @@ async function main() {
       const ts = buildTrendSeries({ m15: read.m15, h1, daily: read.daily });
       const tl = buildTrendlineSeries({ h1, h4: read.h4 });
       const i = ts.n - 1;
-      const sits = situationsAt(pair, ts, tl, i, { tradedLines: new Set() });
+      const sits = situationsAt(pair, ts, tl, i, {});
       const h4 = h4DirectionAt(tl, t);
       for (const s of sits) {
         seen[s.strategy].n++;
@@ -466,10 +491,11 @@ async function main() {
           if ((s.id.endsWith(":u") ? 1 : -1) !== s.dir) wrongSide++;
         }
         if (s.strategy === "trendline") {
-          if (s.line && s.line.dir !== s.dir) wrongSide++;
+          // a rejection leans the line's way, a breakout and a retest the way it broke
+          if (s.line && s.dir !== (s.step === "rejection" ? s.line.dir : -s.line.dir)) wrongSide++;
           tradedTried++;
-          const lineId = s.id.split(":").slice(1, 3).join(":");
-          if (situationsAt(pair, ts, tl, i, { tradedLines: new Set([lineId]) }).some((x) => x.strategy === "trendline" && x.id === s.id)) tradedLineShown++;
+          const lineId = s.line!.id.replace(/^H1:/, "");
+          if (situationsAt(pair, ts, tl, i, { taken: { ...NONE_TAKEN, [s.step!]: new Set([lineId]) } }).some((x) => x.strategy === "trendline" && x.id === s.id)) tradedLineShown++;
         }
       }
     }
@@ -480,7 +506,7 @@ async function main() {
     );
     check(`${pair}: a Fibonacci situation only while the close is in the 61.8–78.6 % zone ± 0.25 ATR of a leg that has reached it`, fibOutside === 0, `${seen.fibonacci.n} checked`);
     check(`${pair}: a pullback situation keeps its id (the break candle) and its level for its whole life`, pbLevelMoved === 0, `${seen.trend.n} checked`);
-    check(`${pair}: a line already traded gives no trendline situation (one attempt per line)`, tradedLineShown === 0, `${tradedTried} tried`);
+    check(`${pair}: a line already used for a step gives no situation of that step again (one analysis per line and step)`, tradedLineShown === 0, `${tradedTried} tried`);
   }
 
   // ───────────── 7. refresh at each close, zoom kept ─────────────
@@ -499,8 +525,8 @@ async function main() {
   const gold = src("components/Dashboard.tsx");
   const btc = src("components/BtcDashboard.tsx");
   check(
-    "the chart sets its zoom only when the market or the timeframe changes, and attaches the drawings when only trendlines, legs or AI marks are there",
-    chart.includes("if (rangeAppliedForRef.current !== viewKey && candles.length > 0)") && /overlay\.trendlines\?\.length/.test(chart) && /overlay\.fibs\?\.length/.test(chart) && /overlay\.ai\?\.length/.test(chart)
+    "the chart sets its zoom only when the market or the timeframe changes, and attaches the drawings when only trendlines, legs or ideas are there",
+    chart.includes("if (rangeAppliedForRef.current !== viewKey && candles.length > 0)") && /overlay\.trendlines\?\.length/.test(chart) && /overlay\.fibs\?\.length/.test(chart) && /overlay\.ideas\?\.length/.test(chart)
   );
   check(
     "both dashboards draw from the technical-analysis layer on 15m, 1h and 4h, refresh at each close and keep the 60-s poll as a backstop",

@@ -17,8 +17,8 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "DTS — Gold Setups",
-  description: "Gold setup alerts: potential setups on the 15-minute chart, flagged with the read behind them for your own analysis — not trades",
+  title: "DTS: chart analysis",
+  description: "AI chart analysis for gold and Bitcoin. You decide.",
   // installed on a phone's home screen it opens as an app (app/manifest.ts)
   appleWebApp: { capable: true, title: "DTS", statusBarStyle: "black-translucent" },
   icons: { apple: "/apple-touch-icon.png", icon: "/icon-192.png" },
@@ -35,7 +35,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       <body className="flex min-h-full flex-col">
         <header className="flex flex-wrap items-center gap-x-6 gap-y-1 border-b border-neutral-800 bg-neutral-950 px-4 py-2.5">
           <span className="text-sm font-bold tracking-wide text-neutral-100">
-            DTS <span className="font-normal text-neutral-500">· gold setups</span>
+            DTS <span className="font-normal text-neutral-500">· gold and Bitcoin analysis</span>
           </span>
           <nav className="flex gap-4 text-sm text-neutral-400">
             <Link href="/" className="hover:text-neutral-100">Gold</Link>

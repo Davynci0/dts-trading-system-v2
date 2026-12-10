@@ -1,66 +1,11 @@
 /**
- * OpenRouter vision client. Supports image input for chart analysis.
- * Vision AI is advisory: it's called AFTER all deterministic checks pass,
- * and can only REJECT a signal (skip it), never create one.
- *
- * Env:
- *   OPENROUTER_API_KEY      — required
- *   OPENROUTER_VISION_MODEL — default: "anthropic/claude-sonnet-5.5"
+ * The one way the site asks the AI (OpenRouter), and the one model it asks: Claude Sonnet 5.5, for every call (the
+ * owner, 10 December 2026: "when I say AI I mean the Anthropic AI, Claude Sonnet 5.5"). No setting names another model,
+ * no other company's model stands by: when Claude can not answer, there is no answer. Needs OPENROUTER_API_KEY.
  */
-
-const DEFAULT_MODEL = "anthropic/claude-sonnet-5.5";
-/** Room for a model that reasons before it answers (its reasoning counts as output); the prompt keeps the answer itself short. */
-const MAX_TOKENS = 3000;
-
-export interface OpenRouterVisionCall {
-  prompt: string;
-  /** base64-encoded PNG/JPEG, no data: prefix */
-  imageBase64?: string;
-  mimeType?: string;
-  model?: string;
-  maxTokens?: number;
-}
-
-/** Returns the model's text, or throws. */
-export async function openrouterAnalyze({ prompt, imageBase64, mimeType = "image/png", model, maxTokens = MAX_TOKENS }: OpenRouterVisionCall): Promise<string> {
-  const apiKey = process.env.OPENROUTER_API_KEY;
-  if (!apiKey) throw new Error("OPENROUTER_API_KEY is not set");
-
-  const parts: unknown[] = [{ type: "text", text: prompt }];
-  if (imageBase64) {
-    parts.push({ type: "image_url", image_url: { url: `data:${mimeType};base64,${imageBase64}` } });
-  }
-
-  const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
-      "HTTP-Referer": process.env.VERCEL_URL || "https://dts-trading-system-v2.vercel.app",
-      "X-Title": "DTS Trading System",
-    },
-    body: JSON.stringify({
-      model: model ?? process.env.OPENROUTER_VISION_MODEL ?? DEFAULT_MODEL,
-      max_tokens: maxTokens,
-      messages: [{ role: "user", content: parts }],
-    }),
-  });
-  if (!res.ok) {
-    throw new Error(`OpenRouter ${res.status}: ${(await res.text()).slice(0, 300)}`);
-  }
-  const json = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-  const text = json.choices?.[0]?.message?.content?.trim();
-  if (!text) throw new Error("OpenRouter returned no text");
-  return text;
-}
-
-// ───────────── a picture and a question, for the setup review and the AI suggestion (since 8 December 2026) ─────────────
+export const AI_MODEL = "anthropic/claude-sonnet-5.5";
 
 type Env = Record<string, string | undefined>;
-
-/** The model the setup review and the AI suggestion ask: OPENROUTER_REVIEW_MODEL, else this (the same as REVIEW_MODEL_DEFAULT in lib/ai/review.ts). */
-export const IMAGE_MODEL_DEFAULT = "anthropic/claude-sonnet-5.5";
-export const reviewModel = (env: Env = process.env): string => env.OPENROUTER_REVIEW_MODEL || IMAGE_MODEL_DEFAULT;
 
 export interface ImageQuestion {
   /** what is asked, with the numbers that go with the picture */
@@ -73,8 +18,6 @@ export interface ImageQuestion {
   pngs?: (Uint8Array | null | undefined)[];
   imageBase64?: string | null;
   mimeType?: string;
-  /** default: reviewModel(env) */
-  model?: string;
   maxTokens?: number;
   /** the answer is given up after this long (default 35 s: the scan's function has 60 s in all) */
   timeoutMs?: number;
@@ -95,6 +38,7 @@ export interface ImageAnswer {
   finishReason: string | null;
   /** what the call cost, when OpenRouter says */
   costUsd?: number;
+  /** the model that answered, as OpenRouter names it (always AI_MODEL, with or without a date) */
   model: string;
   /** whether a picture went with the question */
   withImage: boolean;
@@ -106,15 +50,14 @@ export interface ImageAnswer {
  * Asks the model once, with the picture first and the text after it (a
  * picture before the question is read best), and the system prompt when
  * given. Throws a short error that never carries the key: no key, no answer
- * in time ("no answer within N seconds"), or OpenRouter's refusal
- * ("OpenRouter <status>: …").
+ * in time ("no answer within N seconds"), OpenRouter's refusal
+ * ("OpenRouter <status>: …"), or an answer of another model.
  */
 export async function askWithImage(q: ImageQuestion): Promise<ImageAnswer> {
   const env = q.env ?? process.env;
   const apiKey = env.OPENROUTER_API_KEY;
   if (!apiKey) throw new Error("OPENROUTER_API_KEY is not set");
   const timeoutMs = q.timeoutMs ?? 35_000;
-  const model = q.model ?? reviewModel(env);
   const b64 = q.imageBase64 ?? (q.png && q.png.byteLength > 0 ? Buffer.from(q.png).toString("base64") : null);
   const more = (q.pngs ?? []).filter((p): p is Uint8Array => !!p && p.byteLength > 0).map((p) => Buffer.from(p).toString("base64"));
   const images = [...(b64 ? [b64] : []), ...more];
@@ -134,7 +77,7 @@ export async function askWithImage(q: ImageQuestion): Promise<ImageAnswer> {
         "X-Title": q.title ?? "DTS chart reading",
       },
       body: JSON.stringify({
-        model,
+        model: AI_MODEL,
         max_tokens: q.maxTokens ?? 6000,
         usage: { include: true },
         ...(q.plugins ? { plugins: q.plugins } : {}),
@@ -149,18 +92,20 @@ export async function askWithImage(q: ImageQuestion): Promise<ImageAnswer> {
     throw new Error(msg.split(apiKey).join("<key>").slice(0, 160));
   }
   if (!res.ok) throw new Error(`OpenRouter ${res.status}: ${(await res.text()).split(apiKey).join("<key>").slice(0, 160)}`);
-  let json: { choices?: { finish_reason?: string; message?: { content?: string | null } }[]; usage?: { cost?: number } };
+  let json: { choices?: { finish_reason?: string; message?: { content?: string | null } }[]; usage?: { cost?: number }; model?: string };
   try {
     json = (await res.json()) as typeof json;
   } catch (e) {
     if (timeout.aborted) throw new Error(`no answer within ${Math.round(timeoutMs / 1000)} seconds`);
     throw new Error(`OpenRouter answered with no JSON: ${(e as Error).message.slice(0, 120)}`);
   }
+  // an answer that does not say it is Claude Sonnet 5.5's is no answer
+  if (typeof json.model !== "string" || !json.model.startsWith(AI_MODEL)) throw new Error(`the answer is not from ${AI_MODEL} (${String(json.model ?? "no model named").slice(0, 60)})`);
   return {
     text: (json.choices?.[0]?.message?.content ?? "").trim(),
     finishReason: json.choices?.[0]?.finish_reason ?? null,
     costUsd: typeof json.usage?.cost === "number" ? json.usage.cost : undefined,
-    model,
+    model: json.model,
     withImage: images.length > 0,
     images: images.length,
   };

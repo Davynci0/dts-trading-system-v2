@@ -11,7 +11,7 @@
  * was drawn are rebuilt from REAL opens and closes, because the fake clock
  * slides with the window and fake ids would change at every 4-hour close.
  *
- * Drawing and context only: no rule trades a 4-hour line.
+ * The four steps of these lines (touch, rejection, breakout, retest) are read in lib/analysis/lineSteps.ts.
  */
 import { buildTrendlineSeries, linesAt, TL_SHOWN_PER_SIDE, type TlLine, type TlSeries } from "@/lib/analysis/trendline";
 import type { Candle } from "@/lib/types";
@@ -46,15 +46,38 @@ export function fakeClock(h4: Candle[]): Candle[] {
 }
 
 /** The real close of 4-hour candle `k` (a fake close (k+1)·3600 maps to it). */
-const realClose = (h4: Candle[], fakeClose: number) => {
+export const realClose = (h4: Candle[], fakeClose: number) => {
   const k = Math.round(fakeClose / H1) - 1;
   return k >= 0 && k < h4.length ? h4[k].time + H4 : NaN;
 };
 
+/** Whether New York is on summer time at `t` (second Sunday of March to first Sunday of November). */
+function usSummer(t: number): boolean {
+  const y = new Date(t * 1000).getUTCFullYear();
+  const sunday = (month: number, n: number) => {
+    const first = new Date(Date.UTC(y, month, 1)).getUTCDay();
+    return Date.UTC(y, month, 1 + ((7 - first) % 7) + 7 * (n - 1), 7) / 1000;
+  };
+  return t >= sunday(2, 2) && t < sunday(10, 1);
+}
+/**
+ * A start of the 4-hour grid at or before `tau`: the last candle's own open, except on gold's grid (17:00 New York and
+ * every 4 hours, which is an hour later in UTC in winter) when the clock changed since that candle.
+ */
+export function gridStart(lastOpen: number, tau: number): number {
+  const was = usSummer(lastOpen);
+  const now = usSummer(tau);
+  // Bitcoin's candles are on the UTC clock (00:00, 04:00, …): no change
+  if (lastOpen % H4 === 0 || was === now) return lastOpen;
+  return lastOpen + (now ? -H1 : H1);
+}
+
 /**
  * The 4-hour candle position of a real moment τ, as a chart's x-axis counts it (xAt of trendline.ts, on 4-hour
  * candles): inside candle k it is k plus the share of the 4 hours gone; inside a gap the next candle's start;
- * after the last candle, last + 1 + the 4-hour periods since its close (a straight continuation).
+ * after the last closed candle (the one still forming) last + 1 + the share of its own 4 hours gone — the same value
+ * that moment gets once it has closed. (Until 10 December 2026 the weekend was counted here: every Sunday evening a
+ * line ran 11 to 13 candles ahead, and snapped back when the first 4-hour candle of the week closed.)
  */
 export function x4At(h4: Candle[], tau: number): number {
   if (!h4.length) return NaN;
@@ -68,7 +91,7 @@ export function x4At(h4: Candle[], tau: number): number {
   }
   const k = lo - 1;
   const last = h4.length - 1;
-  if (k === last && tau >= h4[last].time + H4) return last + 1 + (tau - (h4[last].time + H4)) / H4;
+  if (k === last && tau >= h4[last].time + H4) return last + 1 + ((tau - gridStart(h4[last].time, tau)) % H4) / H4;
   return k + Math.min(1, (tau - h4[k].time) / H4);
 }
 

@@ -14,7 +14,7 @@ import { buildChartScene, plainText, readOf, renderChartPng, spread, tryChartPng
 import { closedCandles } from "../lib/analysis/execution";
 import { NEW_EXIT_NOTE_WORDS } from "../lib/analysis/lock";
 import { CAPTION_LIMIT, fitCaption, PHOTO_TIMEOUT_MS, refusedSend, sendPhotoAlert, sendTelegramPhoto } from "../lib/telegram";
-import { askWithImage, IMAGE_MODEL_DEFAULT, reviewModel } from "../lib/vision/openrouter";
+import { AI_MODEL, askWithImage } from "../lib/vision/openrouter";
 import type { Candle } from "../lib/types";
 
 let passed = 0;
@@ -30,7 +30,7 @@ const outDir = outAt > 0 ? process.argv[outAt + 1] : null;
 if (outDir) mkdirSync(outDir, { recursive: true });
 
 // no real key may be used by these checks, whatever the shell has
-for (const k of ["OANDA_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "OPENROUTER_API_KEY", "OPENROUTER_REVIEW_MODEL"]) delete process.env[k];
+for (const k of ["OANDA_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "OPENROUTER_API_KEY"]) delete process.env[k];
 
 // ───────────── a generated market (seeded): 30 weeks of 15-minute candles, trends both ways ─────────────
 const M15 = 900;
@@ -288,7 +288,7 @@ const pngSize = (b: Buffer) => ({ w: b.readUInt32BE(16), h: b.readUInt32BE(20) }
   // ───────────── OpenRouter: a picture and a question ─────────────
   const env = { OPENROUTER_API_KEY: "sk-or-FAKE-KEY" } as Record<string, string | undefined>;
   calls = [];
-  answer = () => new Response(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: ' {"suggest": false} ' } }], usage: { cost: 0.0123 } }), { status: 200 });
+  answer = () => new Response(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: ' {"suggest": false} ' } }], usage: { cost: 0.0123 }, model: "anthropic/claude-sonnet-5.5-20261001" }), { status: 200 });
   const ans = await askWithImage({ system: "SYSTEM PROMPT", text: "the numbers", png, env, timeoutMs: 5000 });
   const body = JSON.parse(String(calls[0].init.body)) as { model: string; max_tokens: number; messages: { role: string; content: unknown }[] };
   const userParts = body.messages[1]?.content as { type: string; text?: string; image_url?: { url: string } }[];
@@ -296,12 +296,18 @@ const pngSize = (b: Buffer) => ({ w: b.readUInt32BE(16), h: b.readUInt32BE(20) }
   check("openrouter: one POST to chat/completions with the key as a bearer token", calls.length === 1 && calls[0].url === "https://openrouter.ai/api/v1/chat/completions" && JSON.stringify(calls[0].init.headers).includes("Bearer sk-or-FAKE-KEY"));
   check("openrouter: the system prompt goes first, as a system message", body.messages[0].role === "system" && body.messages[0].content === "SYSTEM PROMPT");
   check("openrouter: the picture goes as an image_url data URI of the PNG, before the text", userParts[0].type === "image_url" && dataUri.startsWith("data:image/png;base64,") && Buffer.from(dataUri.split(",")[1], "base64").equals(png) && userParts[1].type === "text" && userParts[1].text === "the numbers");
-  check("openrouter: the model is the review model by default", body.model === IMAGE_MODEL_DEFAULT && reviewModel({ OPENROUTER_REVIEW_MODEL: "x/y" }) === "x/y" && reviewModel({}) === IMAGE_MODEL_DEFAULT);
+  check("openrouter: Claude Sonnet 5.5 is asked, and no other model is named as a stand-in", AI_MODEL === "anthropic/claude-sonnet-5.5" && body.model === AI_MODEL && !("models" in body) && ans.model.startsWith(AI_MODEL));
   check("openrouter: the answer, its finish reason, its cost, and that a picture went", ans.text === '{"suggest": false}' && ans.finishReason === "stop" && ans.costUsd === 0.0123 && ans.withImage && calls[0].init.signal instanceof AbortSignal);
   calls = [];
-  const plain = await askWithImage({ text: "no picture", env, model: "a/b" });
+  const plain = await askWithImage({ text: "no picture", env: { ...env, AI_DRAW_MODEL: "a/b", AI_DECIDE_MODEL: "a/b", OPENROUTER_VISION_MODEL: "a/b", OPENROUTER_REVIEW_MODEL: "a/b", GEMINI_MODEL: "a/b" } });
   const body2 = JSON.parse(String(calls[0].init.body)) as { model: string; messages: { role: string; content: { type: string }[] }[] };
-  check("openrouter: no picture, no system prompt: one user message with the text only", body2.model === "a/b" && body2.messages.length === 1 && body2.messages[0].content.length === 1 && body2.messages[0].content[0].type === "text" && !plain.withImage);
+  check("openrouter: no picture, no system prompt: one user message with the text only; the old model settings change nothing", body2.model === AI_MODEL && body2.messages.length === 1 && body2.messages[0].content.length === 1 && body2.messages[0].content[0].type === "text" && !plain.withImage);
+  const others: string[] = [];
+  for (const model of ["google/gemini-3-pro", "anthropic/claude-haiku-5", undefined]) {
+    answer = () => new Response(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: "{}" } }], model }), { status: 200 });
+    others.push(await askWithImage({ text: "q", env }).then(() => "taken", (e) => (e as Error).message));
+  }
+  check("openrouter: an answer of another model, or of one that is not named, is no answer", others.every((x) => /^the answer is not from anthropic\/claude-sonnet-5\.5/.test(x)), others.join(" · "));
   answer = () => new Response("upstream says no to sk-or-FAKE-KEY", { status: 503 });
   const eOr = await askWithImage({ text: "q", env }).then(() => null, (e) => e as Error);
   check("openrouter: a refusal is thrown short, without the key", !!eOr && /^OpenRouter 503: /.test(eOr.message) && !eOr.message.includes("FAKE-KEY"));

@@ -29,7 +29,7 @@ async function handle(req: NextRequest, body: Record<string, unknown> | null, so
       const btc = await runBtcNotices(createAdminClient(), { deadline: started + maxDuration * 1000 - 4000 }).catch((e: Error) => [`btc error: ${e.message.slice(0, 160)}`]);
       if (btc.length) console.log(`[btc-telegram] ${btc.join(" | ")}`);
     });
-    // a back-up for a missed one-minute check: the AI-led close read of each market (no AI call, nothing sent)
+    // a back-up for a missed one-minute check: the AI-led close read of each market (no AI call, nothing sent; nothing at all from AI_WATCH_FROM on)
     after(async () => {
       const led = await runAiLed(createAdminClient(), { mode: "read-only", deadline: started + maxDuration * 1000 - 4000 }).catch((e: Error) => [`ai-led error: ${e.message.slice(0, 160)}`]);
       if (led.length) console.log(`[ai-led] ${led.join(" | ")}`);

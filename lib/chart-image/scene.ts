@@ -15,6 +15,8 @@
 import { buildTrendSeries, emaOf, structureMarks, trendStateAt, TREND_MIN_CANDLES, TREND_MIN_H1_CANDLES, TREND_QUIET_HOURS_UTC, type TrendState } from "@/lib/analysis/trend";
 import { isSwingLevel, nextCandleEntries } from "@/lib/display/gold";
 import { instrumentLabel } from "@/lib/ai-led/config";
+import { leanOf, situationLine, wrongSide } from "@/lib/ai-led/messages";
+import { plainText } from "@/lib/ai-led/words";
 import type { AiDrawingView, Situation, TaSnapshot } from "@/lib/ta/types";
 import type { Candle } from "@/lib/types";
 
@@ -45,6 +47,8 @@ export interface ChartLevels {
 
 /** A trendline of the trendline-touch strategy, as the rules placed it (lib/analysis/trendline.ts lineAtTime): never re-projected here. */
 export interface SceneLine {
+  /** ta mode: the line's id (its step tag is reported under it) */
+  id?: string;
   dir: 1 | -1;
   /** (time, price) at each 1-hour candle's open from A on — from lineAtTime */
   points: { time: number; price: number }[];
@@ -60,6 +64,11 @@ export interface SceneLine {
   tf?: "H1" | "H4";
   /** drawn bright (the line of the situation asked about), without the rules' "traded" marks */
   bright?: boolean;
+  /** closed through: drawn dotted, with a small x where it was broken; `dim` = done with (failed, or its retest held a while ago) */
+  broken?: { time: number; price: number };
+  dim?: boolean;
+  /** its step, written on it ("BREAKOUT 13:00") */
+  tag?: string;
 }
 
 /** A Fibonacci leg of the retracement strategy, with its levels (lib/analysis/fibonacci.ts). */
@@ -162,6 +171,8 @@ export interface ChartScene {
     drawn: {
       taLines: number;
       taLines4h: number;
+      /** of them, closed through (dotted) */
+      brokenLines: number;
       taFibs: number;
       dayLevels: number;
       aiLevels: number;
@@ -170,6 +181,8 @@ export interface ChartScene {
       aiPrevious: number;
       situation: number;
     };
+    /** ta mode: the step tags of the trendlines on the picture — the line's id, the tag, and whether it found room */
+    steps: { id: string; tag: string; placed: boolean }[];
     /** the legend as written, each entry with the number of elements of its kind drawn */
     legend: { label: string; count: number }[];
   };
@@ -185,7 +198,7 @@ export const CHART_BARS_H1_MAX = 500;
 const FUTURE_SLOTS = 22;
 
 /** The dashboard's dark theme and its colours (components/chartOverlay.ts CHART_COLORS). */
-const COLOR = {
+export const COLOR = {
   bg: "#0b1220",
   grid: "#1c2638",
   axis: "#334155",
@@ -218,25 +231,10 @@ const stamp = (seconds: number) => {
 };
 const r1 = (n: number) => Math.round(n * 10) / 10;
 
-/**
- * Only characters the renderer's own font has: for any other it would fetch a
- * font from the internet while drawing. The read's words may carry dashes,
- * minus signs or quotes from outside that set.
- */
-export function plainText(s: string): string {
-  return s
-    .replace(/[\u2012-\u2015\u2212]/g, "-")
-    .replace(/[\u2018\u2019]/g, "'")
-    .replace(/[\u201c\u201d]/g, '"')
-    .replace(/\u2265/g, ">=")
-    .replace(/\u2264/g, "<=")
-    .replace(/\u2026/g, "...")
-    .replace(/\u2192/g, "->")
-    .replace(/[^\x20-\x7e\xa0-\xff]/g, "?");
-}
+export { plainText } from "@/lib/ai-led/words";
 
 /** A round step for the price axis: about `target` lines over the range. */
-function niceStep(range: number, target = 8): number {
+export function niceStep(range: number, target = 8): number {
   const raw = range / target;
   const mag = 10 ** Math.floor(Math.log10(raw));
   for (const m of [1, 2, 2.5, 5, 10]) if (m * mag >= raw) return m * mag;
@@ -345,7 +343,7 @@ export function buildChartScene(input: ChartInput): ChartScene {
     const viewWords = four ? "4-hour" : hourly ? "1-hour" : "15-minute";
     header.push({ text: `${instrumentLabel(instrument)} ${viewWords} chart  ·  last closed candle ${readAt ? stamp(readAt) : "none"}${last ? `  ·  close ${px(last.close)}` : ""}`, color: COLOR.ink, bold: true });
     if (taIn) header.push({ text: `Daily trend ${trendWord(taIn.bias.daily)}  ·  4-hour structure ${trendWord(taIn.bias.h4)}  ·  1-hour structure ${trendWord(taIn.bias.h1)}  ·  15-minute structure ${trendWord(taIn.bias.m15)}`, color: COLOR.muted });
-    if (situation) header.push({ text: `Looking at: ${situation.words}`, color: COLOR.ink });
+    if (situation) header.push({ text: situationLine(situation.strategy, situation), color: COLOR.ink });
     if (aiNow) header.push({ text: `AI drawing (${hhmm(new Date(aiNow.close * 1000))} UTC): bias ${aiNow.bias} - ${aiNow.biasNote}`, color: COLOR.ai, bold: true });
     else if (aiPrev) header.push({ text: `AI previous drawing (${hhmm(new Date(aiPrev.close * 1000))} UTC), dashed: bias ${aiPrev.bias} - ${aiPrev.biasNote}`, color: COLOR.ai });
   } else if (hourly)
@@ -384,8 +382,11 @@ export function buildChartScene(input: ChartInput): ChartScene {
   // how the setup ends, on a line of its own so that it is never cut
   if (setup?.exit) header.push({ text: `Exit: ${setup.exit}`, color: COLOR.ink });
   const lastAi = suggestions[suggestions.length - 1];
-  // ta mode (an AI trade's own picture, AI-led design §4.5): the AI's levels as its trade, with no track record — not a suggestion beside rules
-  if (lastAi) header.push({ text: tradeWords(lastAi, taMode ? `${lastAi.label ?? "AI"} trade (no track record)` : `${lastAi.label ?? "AI"} suggestion (not the rules)`), color: COLOR.ai, bold: true });
+  // ta mode (an analysis' own picture): which way it leans, where it is wrong, and the possible target — no order words
+  if (lastAi && taMode) {
+    const risk = Math.abs(lastAi.entry - lastAi.stop);
+    header.push({ text: `AI analysis: leans ${leanOf(lastAi.side)} from ${lastAi.entryType === "limit" ? "the area " : ""}${px(lastAi.entry)}  ·  wrong ${wrongSide(lastAi.side)} ${px(lastAi.stop)}  ·  possible target ${px(lastAi.target)}  ·  1:${risk > 0 ? Number((Math.abs(lastAi.target - lastAi.entry) / risk).toFixed(1)) : "?"}`, color: COLOR.ai, bold: true });
+  } else if (lastAi) header.push({ text: tradeWords(lastAi, `${lastAi.label ?? "AI"} suggestion (not the rules)`), color: COLOR.ai, bold: true });
   const maxChars = (size: number) => Math.floor((W - 24) / (size * 0.6));
   const clip = (s: string, size: number) => (s.length > maxChars(size) ? `${s.slice(0, maxChars(size) - 3)}...` : s);
   let hy = 8;
@@ -430,13 +431,18 @@ export function buildChartScene(input: ChartInput): ChartScene {
   }
   // a trendline's points (A, B, the touches) and a Fibonacci leg (A, B, the zone) are always in the range
   const fromTime = shown[0]?.time ?? Infinity;
+  // the x of a broken line: at the shown candle that closed with the break (a 1-hour close on the 15-minute chart is its 4th candle), or the last one when it has not closed yet; on the line as drawn
+  const brokenAt = (b: { time: number; line: number }, pts: { time: number; price: number }[]) => {
+    const p = pts.filter((x) => x.time < b.time && (!last || x.time <= last.time)).pop();
+    return p ? { time: p.time, price: p.price } : { time: b.time - 1, price: b.line };
+  };
   // ta mode: the layer's lines as scene lines (the situation's line bright); its legs, the newest break's first
   const sceneLines: SceneLine[] = taMode
     ? (taIn?.trendlines ?? []).map((l) => {
         const pts = l.points;
         const n = pts.length;
         const perBar = n >= 2 ? pts[n - 1].price - pts[n - 2].price : 0;
-        return { dir: l.dir, points: pts, slopePerBar: perBar * (3600 / BAR), a: l.a, b: l.b, touches: l.touches, tf: l.tf, bright: situation?.line?.id === l.id };
+        return { id: l.id, dir: l.dir, points: pts, slopePerBar: perBar * (3600 / BAR), a: l.a, b: l.b, touches: l.touches, tf: l.tf, bright: situation?.line?.id === l.id, ...(l.broke ? { broken: brokenAt(l.broke, pts) } : {}), dim: !!l.broke && !l.bright, ...(l.tag ? { tag: l.tag } : {}) };
       })
     : (drawings.trendlines ?? []);
   const sceneFibs: (SceneFib & { primary: boolean; bright: boolean })[] = taMode
@@ -628,12 +634,13 @@ export function buildChartScene(input: ChartInput): ChartScene {
 
   // ── the trendline / Fibonacci drawing of a setup of those strategies, from the rules' own numbers ──
   /** `alt`: other places to try, in order, when the first is taken (a Fibonacci level's price may go left of A or further along its own line) */
-  const drawnLabels: { x: number; y: number; text: string; color: string; alt?: { x: number; y: number }[] }[] = [];
+  const drawnLabels: { x: number; y: number; text: string; color: string; alt?: { x: number; y: number }[]; /** a trendline's step tag: the line's id */ step?: string }[] = [];
+  const stepTags: { id: string; tag: string; placed: boolean }[] = [];
   const tradedPoints: { time: number; price: number }[] = [];
   let anchorsInPlot = true;
   const inPlotXY = (t: number, p: number) => t >= fromTime && (!last || t <= last.time + BAR) && p >= lo && p <= hi;
   /** what of the technical-analysis layer and the AI drawing was drawn (counted where each is pushed) */
-  const drawnCount = { taLines: 0, taLines4h: 0, taFibs: 0, dayLevels: 0, aiLevels: 0, aiTrendline: 0, aiZone: 0, aiPrevious: 0, situation: 0 };
+  const drawnCount = { taLines: 0, taLines4h: 0, brokenLines: 0, taFibs: 0, dayLevels: 0, aiLevels: 0, aiTrendline: 0, aiZone: 0, aiPrevious: 0, situation: 0 };
   sceneLines.forEach((l) => {
     const traded = l.traded != null;
     // the rules' traded line, or (ta mode) the line of the situation asked about
@@ -650,11 +657,38 @@ export function buildChartScene(input: ChartInput): ChartScene {
       for (let k = kLast + 1; k < slots; k++) xy.push(`${r1(xAt(k))},${r1(yAt(lastPt.price + perSlot * (k - kLast)))}`);
     }
     if (xy.length > 1) {
-      // a 4-hour line: thicker and dashed
-      svg.push(`<polyline points="${xy.join(" ")}" fill="none" stroke="${COLOR.trendline}" stroke-width="${(strong ? 2.2 : 1.2) + (h4 ? 1 : 0)}" stroke-opacity="${strong ? 1 : 0.45}"${h4 ? ` stroke-dasharray="9 5"` : ""}/>`);
+      // a 4-hour line: thicker and dashed; one closed through: dotted, faded once it is done with
+      const opacity = strong ? 1 : l.broken ? (l.dim ? 0.45 : 0.8) : 0.45;
+      svg.push(`<polyline points="${xy.join(" ")}" fill="none" stroke="${COLOR.trendline}" stroke-width="${(strong ? 2.2 : 1.2) + (h4 ? 1 : 0)}" stroke-opacity="${opacity}"${l.broken ? ` stroke-dasharray="3 4"` : h4 ? ` stroke-dasharray="9 5"` : ""}/>`);
       if (taMode) {
         if (h4) drawnCount.taLines4h++;
         else drawnCount.taLines++;
+        if (l.broken) drawnCount.brokenLines++;
+      }
+      // where it was broken: a small x on the line
+      if (l.broken && inPlotXY(l.broken.time, l.broken.price)) {
+        const [x, y] = [xAt(slotOf(l.broken.time)), yAt(l.broken.price)];
+        svg.push(`<path d="M${r1(x - 4)} ${r1(y - 4)} L${r1(x + 4)} ${r1(y + 4)} M${r1(x - 4)} ${r1(y + 4)} L${r1(x + 4)} ${r1(y - 4)}" stroke="${COLOR.trendline}" stroke-width="1.8" stroke-opacity="${opacity}"/>`);
+      }
+      // its step, written along the line: near the last candles first, then further back
+      if (taMode && l.tag) {
+        const name = `${h4 ? "4h" : "1h"} ${l.tag}`;
+        const w = textWidth(name, 11) + 6;
+        const yOn = (x: number) => {
+          const k = Math.max(0, Math.min(xy.length - 1, Math.round((x + w / 2 - Number(xy[0].split(",")[0])) / slot)));
+          return Number(xy[k].split(",")[1]);
+        };
+        const spots: { x: number; y: number }[] = [];
+        for (let x = xAt(shown.length - 1) - w - 4; x >= X0 + 2 && spots.length < 24; x -= 46) {
+          const y = yOn(x);
+          if (!Number.isFinite(y)) continue;
+          for (const dy of [-18, 6]) if (y + dy >= Y0 + 1 && y + dy <= Y1 - 15) spots.push({ x, y: y + dy });
+        }
+        // (a line outside the prices shown has nothing to name)
+        if (spots.length) {
+          drawnLabels.push({ ...spots[0], text: name, color: COLOR.trendline, alt: spots.slice(1), step: l.id });
+          stepTags.push({ id: l.id ?? "", tag: l.tag, placed: false });
+        }
       }
     }
     const pins: { time: number; price: number; label: string }[] = [
@@ -750,15 +784,18 @@ export function buildChartScene(input: ChartInput): ChartScene {
     return true;
   };
   // a trendline's touch numbers and the Fibonacci levels' prices first: they are what the picture is for
-  for (const d0 of drawnLabels) {
+  // (a trendline's step tag before anything else: it says what price is doing)
+  for (const d0 of [...drawnLabels].sort((x, y) => Number(y.step != null) - Number(x.step != null))) {
     const w = textWidth(d0.text, 11) + 6;
     const spots = [{ x: d0.x, y: d0.y }, ...(d0.alt ?? [])];
     const fits = (p: { x: number; y: number }, k: number) => (k === 0 || p.x - 3 >= X0) && free(p.x - 3, p.x + w, p.y - 1, p.y + 14);
     // a Fibonacci price (the labels with other places) keeps clear of the line names written on the right later
     // (a 1-hour leg squeezed to the right edge of the 4-hour chart would otherwise sit under them), if it can
-    const at = (d0.alt ? spots.find((p, k) => fits(p, k) && p.x + w <= X1 - 150) : undefined) ?? spots.find(fits);
+    const at = (d0.alt && d0.step == null ? spots.find((p, k) => fits(p, k) && p.x + w <= X1 - 150) : undefined) ?? spots.find(fits);
     if (!at) continue;
     const d = { ...d0, ...at };
+    const tagged = d0.step != null ? stepTags.find((s) => s.id === d0.step) : undefined;
+    if (tagged) tagged.placed = true;
     const box = { x0: d.x - 3, x1: d.x + w, y0: d.y - 1, y1: d.y + 14 };
     placed.push(box);
     text({ x: d.x, y: d.y, text: d.text, size: 11, color: d.color, align: "left", bold: true, bg: LABEL_BG });
@@ -837,9 +874,10 @@ export function buildChartScene(input: ChartInput): ChartScene {
     const risk = Math.abs(s.entry - s.stop);
     const ratio = risk > 0 ? Math.abs(s.target - s.entry) / risk : 0;
     const who = s.label ?? "AI";
-    tags.push({ y: yAt(s.entry), price: s.entry, color: COLOR.ai, fg: "#ffffff", name: `${who} ${s.side.toUpperCase()} ${s.entryType === "limit" ? "limit" : "entry"}` });
-    tags.push({ y: yAt(s.stop), price: s.stop, color: COLOR.ai, fg: "#ffffff", name: `${who} stop` });
-    tags.push({ y: yAt(s.target), price: s.target, color: COLOR.ai, fg: "#ffffff", name: `${who} target 1:${ratio.toFixed(1)}` });
+    // ta mode: the levels of an analysis; the rules' picture (the old hourly suggestion) keeps its own words
+    tags.push({ y: yAt(s.entry), price: s.entry, color: COLOR.ai, fg: "#ffffff", name: taMode ? (s.entryType === "limit" ? "area to watch" : "price at the analysis") : `${who} ${s.side.toUpperCase()} ${s.entryType === "limit" ? "limit" : "entry"}` });
+    tags.push({ y: yAt(s.stop), price: s.stop, color: COLOR.ai, fg: "#ffffff", name: taMode ? `idea wrong ${wrongSide(s.side)}` : `${who} stop` });
+    tags.push({ y: yAt(s.target), price: s.target, color: COLOR.ai, fg: "#ffffff", name: taMode ? `possible target 1:${Number(ratio.toFixed(1))}` : `${who} target 1:${ratio.toFixed(1)}` });
   }
 
   // yesterday's high and low: grey dotted, across the chart
@@ -853,7 +891,7 @@ export function buildChartScene(input: ChartInput): ChartScene {
   // or the deepest Fibonacci level reached — named by its method (a line or a Fib level is no "pullback level")
   if (sitLevel != null && inPlot(sitLevel)) {
     hline(sitLevel, X0, COLOR.trend, "6 3", 1.6);
-    const sitName = situation?.strategy === "trendline" ? "the line at this candle" : situation?.strategy === "fibonacci" ? "deepest Fib level" : "pullback level";
+    const sitName = situation?.strategy === "trendline" ? "the line now" : situation?.strategy === "fibonacci" ? "deepest Fib level" : "pullback level";
     tags.push({ y: yAt(sitLevel), price: sitLevel, color: COLOR.trend, fg: "#0b1220", name: `${sitName} ${px(sitLevel)}` });
     drawnCount.situation++;
   }
@@ -969,8 +1007,9 @@ export function buildChartScene(input: ChartInput): ChartScene {
         ["supply", COLOR.supply, sdZones.filter((z) => z.kind === "supply").length],
         ["HH/HL/LH/LL swings", "#cbd5e1", points.length],
         ["BOS/CHoCH breaks", COLOR.muted, breaks.length],
-        ["cyan: 1h trendlines", COLOR.trendline, drawnCount.taLines],
-        ["cyan dashed thick: 4h trendlines", COLOR.trendline, drawnCount.taLines4h],
+        ["cyan: 1h lines", COLOR.trendline, drawnCount.taLines],
+        ["cyan dashed thick: 4h lines", COLOR.trendline, drawnCount.taLines4h],
+        ["cyan dotted: broken lines", COLOR.trendline, drawnCount.brokenLines],
         ["gold: Fib leg, 61.8-78.6 % zone", COLOR.fib, drawnCount.taFibs],
         ["grey dotted: yesterday's high/low", COLOR.muted, drawnCount.dayLevels],
         ["blue: the situation's level", COLOR.trend, sitLevel != null ? drawnCount.situation : 0],
@@ -1043,6 +1082,7 @@ export function buildChartScene(input: ChartInput): ChartScene {
       fibExt: fib ? fib.ext.map((e) => e.price) : [],
       mode: taMode ? "ta" : "rules",
       drawn: drawnCount,
+      steps: stepTags,
       legend,
     },
   };

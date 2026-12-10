@@ -4,6 +4,7 @@ import { loadChartCandles, readOf, tryChartPng, type ChartCandles, type ChartLev
 import { refusedSend, sendTelegramMessage, sendTelegramPhoto } from "@/lib/telegram";
 import { strategyOf, TREND_KEY_PREFIX, TREND_STRATEGY } from "@/lib/types";
 import { askWithImage, type ImageAnswer, type ImageQuestion } from "@/lib/vision/openrouter";
+import { goldOpenFor } from "@/lib/ai-led/hours";
 
 /**
  * The AI's own setup suggestions (since 8 December 2026, at the owner's word:
@@ -71,26 +72,7 @@ export const hourKey = (hourSec: number) => `${SUGGEST_KEY_PREFIX}${new Date(hou
 const dayOf = (sec: number) => new Date(sec * 1000).toISOString().slice(0, 10);
 const hhmm = (sec: number) => new Date(sec * 1000).toISOString().slice(11, 16);
 
-/**
- * Whether a suggestion may be asked for at this hour (epoch seconds of the
- * hour), by OANDA's gold hours: shut from Friday ~21:00/22:00 UTC (summer /
- * winter) to Sunday ~22:00/23:00, with a daily break 21:00–22:00 (summer) or
- * 22:00–23:00 (winter). Nothing from Friday 16:00 UTC: a 5-hour scalp could
- * not finish before the weekend. Hours 21 and 22 are skipped every day, so in both
- * seasons no trade is suggested into the break; whether the candle of the
- * hour exists is checked again on the candles themselves.
- */
-export function goldOpenFor(hourSec: number): { open: boolean; why?: string } {
-  const d = new Date(hourSec * 1000);
-  const day = d.getUTCDay();
-  const h = d.getUTCHours();
-  if (day === 6) return { open: false, why: "the gold market is shut on Saturday" };
-  // a 5-hour scalp started after 16:00 on Friday could not finish before the weekend close (21:00 UTC in summer)
-  if (day === 5 && h >= 16) return { open: false, why: "too near the weekend close for a 5-hour scalp" };
-  if (day === 0 && h < 23) return { open: false, why: "the gold market opens on Sunday evening" };
-  if (h === 21 || h === 22) return { open: false, why: "the daily break of the gold market (21:00-23:00 UTC)" };
-  return { open: true };
-}
+export { goldOpenFor } from "@/lib/ai-led/hours";
 
 // ───────────── the question ─────────────
 

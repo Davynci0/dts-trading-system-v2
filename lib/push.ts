@@ -1,24 +1,13 @@
 import crypto from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { isLiveSignal } from "@/lib/types";
 import { chartPath, SITE_URL } from "@/lib/site";
 import { GRADE_A_CONFIRMATIONS } from "@/lib/analysis/grade";
-import { NO_LOCK_SENTENCE } from "@/lib/analysis/lock";
 
 /**
  * The phone notice: Web Push to every device that installed the app and
- * turned notices on.
- *
- * Since 7 December 2026 a potential setup is announced ONCE, calmly
- * (setupNotice): no repeats, nothing to tap to stop. Until then a new trade
- * was announced at once and again every minute for five minutes (tradeAlarm,
- * repeatTradeAlarms — still in this file, no longer called, so that going
- * back one deployment still works).
- *
- * What a web app cannot do, and this does not pretend to: override Do Not
- * Disturb or the silent switch, or set the phone's volume. The notification
- * sounds as the phone allows that app to sound; the rising alarm tone is
- * played by the app itself while it is open (components/AlarmCenter.tsx).
+ * turned notices on. One calm push each time: no repeats, nothing to tap to
+ * stop. (Until 7 December 2026 a repeating alarm was sent; its code is gone
+ * since 10 December 2026, when the site became analysis only.)
  *
  * Web Push is implemented here on node:crypto (RFC 8291 message encryption,
  * RFC 8292 VAPID) so that no package is added. The server's key pair is made
@@ -26,9 +15,8 @@ import { NO_LOCK_SENTENCE } from "@/lib/analysis/lock";
  * `push_subscriptions` (supabase/migrations/20261130000000_push_alarm.sql).
  */
 
-/** Pushes for one trade: the first when it is sent, then one a minute. */
-export const ALARM_REPEATS = 5;
-export const ALARM_MINUTES = 5;
+/** A push service keeps a notice this long for a phone that is off. */
+const PUSH_TTL_S = 5 * 60;
 /** Who a push service may contact about these messages (a VAPID "sub" must be a URL or a mailto). */
 const SUBJECT = SITE_URL;
 
@@ -47,17 +35,12 @@ export interface VapidKeys {
 }
 /** What the service worker receives (public/sw.js). */
 export interface AlarmPayload {
-  /** "setup" is the calm notice; "trade" and "stop" are the alarms sent until 7 December 2026 */
-  kind: "setup" | "trade" | "stop" | "test";
+  /** the calm notice: the only kind there is (the name is the one the phones know) */
+  kind: "setup";
   title: string;
   body: string;
   tag: string;
   url?: string;
-  /** the trade the alarm is for; tapping the notification stops its repeats on that device */
-  signalId?: string;
-  /** which push of the alarm this is, 1 to ALARM_REPEATS */
-  n?: number;
-  of?: number;
 }
 
 export function generateVapidKeys(): VapidKeys {
@@ -104,7 +87,7 @@ export async function sendPush(sub: PushSub, payload: AlarmPayload, keys: VapidK
     headers: {
       "Content-Type": "application/octet-stream",
       "Content-Encoding": "aes128gcm",
-      TTL: String(ALARM_MINUTES * 60),
+      TTL: String(PUSH_TTL_S),
       Urgency: "high",
       Authorization: vapidHeader(sub.endpoint, keys),
     },
@@ -130,17 +113,16 @@ export async function pushKeys(supabase: SupabaseClient): Promise<VapidKeys | nu
 }
 
 /**
- * Sends a push to every device. With `signalId`, a device that has tapped the
- * alarm of that trade is left alone. A device its push service no longer
- * knows is forgotten. Never throws: an alarm that fails must not stop a scan.
+ * Sends a push to every device. A device its push service no longer knows is
+ * forgotten. Never throws: a notice that fails must not stop a run.
  */
 export async function pushAll(supabase: SupabaseClient, payload: AlarmPayload): Promise<{ sent: number; failed: number; devices: number }> {
   const out = { sent: 0, failed: 0, devices: 0 };
   try {
     const keys = await pushKeys(supabase);
     if (!keys) return out;
-    const { data } = await supabase.from("push_subscriptions").select("endpoint, p256dh, auth, acked_signal").limit(200);
-    const subs = ((data ?? []) as (PushSub & { acked_signal: string | null })[]).filter((s) => !payload.signalId || s.acked_signal !== payload.signalId);
+    const { data } = await supabase.from("push_subscriptions").select("endpoint, p256dh, auth").limit(200);
+    const subs = (data ?? []) as PushSub[];
     out.devices = subs.length;
     await Promise.all(
       subs.map(async (s) => {
@@ -155,7 +137,7 @@ export async function pushAll(supabase: SupabaseClient, payload: AlarmPayload): 
       })
     );
   } catch {
-    /* the alarm is best effort */
+    /* the notice is best effort */
   }
   return out;
 }
@@ -165,7 +147,7 @@ const px = (n: number) => n.toFixed(2);
 /**
  * The notice of a potential setup: one push, not sticky, no repeats. Tapping
  * it opens the chart as it stood when the candle closed (`closedAt`, epoch
- * seconds). It carries no `signalId`: there is nothing to acknowledge.
+ * seconds).
  */
 export function setupNotice(s: { id: string; direction: "long" | "short"; close: number; closedAt: number; trigger: string; /** how many of the six confirmations it has */ confirmed: number; /** the AI's review follows in a second message */ aiFollows?: boolean }): AlarmPayload {
   const at = new Date(s.closedAt * 1000).toISOString().slice(11, 16);
@@ -196,56 +178,10 @@ export function strategyNotice(s: { id: string; strategy: "trendline" | "fibonac
 }
 
 /**
- * The notice of an AI trade (AI-led design §4.5, since AI_LED_FROM): one calm push per trade, no repeats, nothing
- * to acknowledge — the same as a setup notice. The words are made by lib/ai-led/messages.ts (noticeWords); tapping
- * it opens the market's LIVE page, where the open AI trade is drawn (a past moment, "?asOf=", draws no AI trade).
+ * The notice of an AI analysis: one calm push each, no repeats, nothing to acknowledge. The words are made by
+ * lib/ai-led/messages.ts (noticeWords); tapping it opens the market's LIVE page, where the open analysis is drawn
+ * (a past moment, "?asOf=", draws none).
  */
-export function aiTradeNotice(s: { id: string; title: string; body: string; closedAt: number; /** the page to open (default: the live gold chart) */ url?: string }): AlarmPayload {
+export function analysisNotice(s: { id: string; title: string; body: string; closedAt: number; /** the page to open (default: the live gold chart) */ url?: string }): AlarmPayload {
   return { kind: "setup", title: s.title, body: s.body, tag: `ai-trade-${s.id}`, url: s.url ?? "/" };
-}
-
-/** The alarm text of a trade (not sent since 7 December 2026). */
-export function tradeAlarm(s: { id: string; direction: "long" | "short"; entry: number; stop_loss: number; take_profit: number; tp_basis?: string | null }, n: number): AlarmPayload {
-  const later = /touches \+1R/.test(s.tp_basis ?? "");
-  // a row sent since NO_LOCK_LIVE_FROM has no profit lock: the stop stays where it is
-  const fixed = (s.tp_basis ?? "").includes(NO_LOCK_SENTENCE);
-  return {
-    kind: "trade",
-    title: `${n > 1 ? `(${n}/${ALARM_REPEATS}) ` : ""}🚨 TRADE OPEN — ${s.direction === "long" ? "BUY" : "SELL"} GOLD`,
-    body: `Entry ${px(s.entry)} · Stop ${px(s.stop_loss)} · Target ${px(s.take_profit)} · ${fixed ? "no profit lock: the stop stays where it is; closed after 5 hours" : later ? "later stop: move it at +1R" : "fast stop: move it at +0.4R"}. Tap to stop the alarm.`,
-    tag: `trade-${s.id}`,
-    url: "/",
-    signalId: s.id,
-    n,
-    of: ALARM_REPEATS,
-  };
-}
-
-/**
- * The repeats of the alarm, called by the one-minute check: every open trade
- * of the live rules sent in the last ALARM_MINUTES minutes is announced again
- * to the devices that have not tapped it. The minute a trade is in decides
- * which push this is, so a check that runs once a minute sends each once.
- */
-export async function repeatTradeAlarms(supabase: SupabaseClient, nowMs: number = Date.now()): Promise<number> {
-  try {
-    const { data } = await supabase
-      .from("signals")
-      .select("id, direction, entry, stop_loss, take_profit, tp_basis, created_at, strategy, variant")
-      .eq("status", "active")
-      .is("outcome", null)
-      .gte("created_at", new Date(nowMs - ALARM_MINUTES * 60_000).toISOString())
-      .limit(5);
-    let sent = 0;
-    for (const s of data ?? []) {
-      // only the live rules' own trades ring: an older copy of the site that shares the database must not set the alarm off
-      if (!isLiveSignal(s as { strategy: string; variant: string | null })) continue;
-      const n = Math.floor((nowMs - Date.parse(s.created_at as string)) / 60_000) + 1;
-      if (n < 2 || n > ALARM_REPEATS) continue;
-      sent += (await pushAll(supabase, tradeAlarm(s as Parameters<typeof tradeAlarm>[0], n))).sent;
-    }
-    return sent;
-  } catch {
-    return 0;
-  }
 }

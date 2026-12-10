@@ -6,7 +6,7 @@ import { NO_LOCK_FROM, NO_LOCK_LIVE_FROM_WORDS } from "@/lib/analysis/lock";
 import { targetLabel, targetNow } from "@/lib/analysis/target";
 import { switchWords } from "@/lib/ai-led/config";
 
-/** The moment the AI took over the trade decisions (AI-led design §6), in words, or null while it is not set. */
+/** The moment the AI analysis took the rules' place (AI-led design §6), in words, or null while it is not set. */
 const AI_SINCE = switchWords("XAU_USD");
 
 /** The owner's own ratio from the switch (an entry of TARGET_PICKS), and the quarterly pick that ends it — read from the list, not written here. */
@@ -87,8 +87,8 @@ function MetricTable({ rows, segment }: { rows: ResultRow[]; segment: Segment })
 /**
  * Backtest results: stored runs of the OLD RULES (the 15-minute
  * market-structure scalp) — five years, with the first two and the last three
- * next to it. Not what is live since AI_LED_FROM: from then the AI decides
- * every trade, and there is no backtest of the AI (AI-led design §6).
+ * next to it. Not what is live: since AI_LED_FROM the site is AI analysis
+ * only, and there is no backtest of the AI (AI-led design §6).
  */
 export default function BacktestsPage() {
   const [run, setRun] = useState<RunRow | null>(null);
@@ -132,12 +132,8 @@ export default function BacktestsPage() {
   return (
     <div className="flex-1 space-y-6 p-6">
       <p className="max-w-3xl rounded border border-purple-900/70 bg-purple-950/30 px-3 py-2 text-xs text-purple-100">
-        These are backtests of the old rules.{" "}
-        {AI_SINCE
-          ? `Since ${AI_SINCE} no rule trades are sent: the AI decides every trade.`
-          : "When the AI-led system is switched on, no rule trades are sent any more: the AI decides every trade."}{" "}
-        There is no backtest of the AI — each decision is an AI call, and the model may already know past prices. Its record
-        starts {AI_SINCE ? `on ${AI_SINCE}` : "at the switch"} and is in the feed on the dashboard.
+        These are backtests of the old rules, kept for reference. Since {AI_SINCE ?? "10 December 2026"} DTS sends AI analysis only, no
+        trades. There is no backtest of the AI; its record is in the feed.
       </p>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>

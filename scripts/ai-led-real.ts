@@ -37,10 +37,10 @@ import { loadTaCandles } from "../lib/ta/candles";
 import { computeTa } from "../lib/ta/snapshot";
 import type { AiDrawingView, Market } from "../lib/ta/types";
 import { buildChartScene, renderChartPng, type ChartInput } from "../lib/chart-image";
-import { DRAW_MAX_TOKENS, DRAW_TITLE, drawContext, drawModel, drawPictureInput, drawPrompt, drawSystem, parseDrawing, validateDrawing } from "../lib/ai-led/draw";
+import { DRAW_MAX_TOKENS, DRAW_TITLE, drawContext, drawPictureInput, drawPrompt, drawSystem, parseDrawing, validateDrawing } from "../lib/ai-led/draw";
 import { DRAW_AI_MAX_MS } from "../lib/ai-led/config";
 import { askWithImage } from "../lib/vision/openrouter";
-import { checkDecision, DECIDE_MAX_TOKENS, DECIDE_TITLE, decideModel, decidePictureInput, decidePrompt, decideSystem, parseDecision, stopPlaces, targetCapOf } from "../lib/ai-led/decide";
+import { checkDecision, DECIDE_MAX_TOKENS, DECIDE_TITLE, decidePictureInput, decidePrompt, decideSystem, parseDecision, stopPlaces, targetCapOf } from "../lib/ai-led/decide";
 import { DECIDE_AI_MAX_MS } from "../lib/ai-led/config";
 
 const ENV_FILE = "/Users/davy/DTS/.env.local";
@@ -118,7 +118,6 @@ async function decideMain() {
           system,
           text: decidePrompt({ ...base, news }),
           pngs: pics,
-          model: decideModel(),
           maxTokens: DECIDE_MAX_TOKENS,
           timeoutMs: DECIDE_AI_MAX_MS,
           title: DECIDE_TITLE,
@@ -127,7 +126,7 @@ async function decideMain() {
         const aiS = (performance.now() - ta) / 1000;
         writeFileSync(join(dir, `answer${news ? "-news" : ""}.txt`), answer.text);
         const a = parseDecision(answer.text);
-        const checked = a && a.trade ? checkDecision(a, { pair, situation: s, priceNow: live.price, atr15: s.atr15, atr1h: s.atr1h, places: stopPlaces(pair, m15, h1, close), targetCap, nowSec: moment }) : null;
+        const checked = a && a.trade ? checkDecision(a, { pair, situation: s, priceNow: live.price, atr15: s.atr15, atr1h: s.atr1h, places: [...stopPlaces(pair, m15, h1, close), ...(s.places ?? [])], targetCap, nowSec: moment }) : null;
         runs.push({ news, aiSeconds: aiS, costUsd: answer.costUsd ?? null, model: answer.model, read: !!a, trade: a?.trade ?? null, checked });
       } catch (e) {
         runs.push({ news, aiSeconds: (performance.now() - ta) / 1000, error: (e as Error).message.slice(0, 200) });
@@ -179,7 +178,7 @@ async function main() {
     if (REAL) {
       const ta = performance.now();
       try {
-        const answer = await askWithImage({ system, text, pngs: pics, model: drawModel(), maxTokens: DRAW_MAX_TOKENS, timeoutMs: DRAW_AI_MAX_MS, title: DRAW_TITLE });
+        const answer = await askWithImage({ system, text, pngs: pics, maxTokens: DRAW_MAX_TOKENS, timeoutMs: DRAW_AI_MAX_MS, title: DRAW_TITLE });
         const aiS = (performance.now() - ta) / 1000;
         writeFileSync(join(dir, "answer.txt"), answer.text);
         const checked = validateDrawing(parseDrawing(answer.text), drawContext(pair, candles));

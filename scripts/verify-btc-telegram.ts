@@ -4,10 +4,16 @@
  * an in-memory stand-in for the database and a stand-in for Telegram. Nothing
  * is written or sent anywhere.
  *
- *   npx tsx --env-file=<file with OANDA_API_KEY> scripts/verify-btc-telegram.ts
+ * The 30 days end at BTC_AI_FROM at the latest: from that moment no rule trade is announced (checked on its own). They
+ * begin before any trade that a first run would still announce late (up to 4 hours): until 10 December 2026 they began at
+ * whatever minute the check was run, and a trade that had started just before was announced, rightly, but counted as one
+ * "the page does not show".
+ *
+ *   npx tsx --env-file=<file with OANDA_API_KEY> scripts/verify-btc-telegram.ts [--end 2026-12-10T16:30:00Z]
  */
 import { runBtcNotices, type BtcCandles } from "@/lib/engine/btcNotices";
 import { runBtcBacktest } from "@/lib/backtest/btc";
+import { BTC_AI_FROM } from "@/lib/ai-led/config";
 import { fetchCandles } from "@/lib/oanda";
 import type { Candle } from "@/lib/types";
 import type { SupabaseClient } from "@supabase/supabase-js";
@@ -108,10 +114,17 @@ function asAt(all: { h1: Candle[]; m15: Candle[]; daily: Candle[] }, nowSec: num
 
 (async () => {
   const DAYS = 30;
-  const [h1, m15, daily] = await Promise.all([many("H1", 5000 + DAYS * 24 + 50), many("M15", 5000 + DAYS * 96 + 50), fetchCandles({ instrument: "BTC_USD", granularity: "D", count: 200 })]);
+  const asked = process.argv.indexOf("--end");
+  const wanted = asked > 0 ? Date.parse(process.argv[asked + 1]) / 1000 : BTC_AI_FROM;
+  const since = Math.max(0, Math.ceil((Date.now() / 1000 - wanted) / 86400)) + 2;
+  const [h1, m15, daily] = await Promise.all([many("H1", 5000 + (DAYS + since) * 24), many("M15", 5000 + (DAYS + since) * 96), fetchCandles({ instrument: "BTC_USD", granularity: "D", count: 200 + since })]);
   const all = { h1, m15, daily };
-  const end = m15[m15.length - 1].time + 900;
-  const start = end - DAYS * 86400;
+  const end = Math.min(wanted, m15[m15.length - 1].time + 900);
+  // a trade that began up to 4 hours before the first run is still announced, late: the replay begins before it
+  const before = asAt(all, end);
+  const begun = runBtcBacktest({ ...before, from: before.m15[0].time }).map((t) => t.entryTime);
+  let start = end - DAYS * 86400;
+  for (let t; (t = begun.find((x) => x < start + 600 && x > start - 4 * 3600)) != null; ) start = t - 600;
   console.log(`replay ${new Date(start * 1000).toISOString().slice(0, 16)} → ${new Date(end * 1000).toISOString().slice(0, 16)} UTC, every 2 minutes`);
 
   const { db, rows } = fakeDb();
@@ -126,7 +139,7 @@ function asAt(all: { h1: Candle[]; m15: Candle[]; daily: Candle[] }, nowSec: num
     return asAt(all, t);
   };
   for (nowSec = start; nowSec <= end; nowSec += 120) {
-    await runBtcNotices(db, { now: nowSec * 1000, send, load });
+    await runBtcNotices(db, { now: nowSec * 1000, send, load, aiFrom: end });
   }
   const runs = Math.floor((end - start) / 120) + 1;
   console.log(`${runs} runs, ${loads} full reads (${Math.round((loads / runs) * 100)}%), ${sent.length} messages`);
@@ -137,7 +150,7 @@ function asAt(all: { h1: Candle[]; m15: Candle[]; daily: Candle[] }, nowSec: num
   console.log(`the page's trades in the period: ${truth.length}`);
   for (const t of truth) {
     const mine = sent.filter((s) => s.text.includes(`$${Math.round(t.entry).toLocaleString("en-US")}`));
-    const kinds = mine.map((s) => (s.text.includes("new trade") ? "open" : s.text.includes("MOVE YOUR STOP") ? "lock" : "close"));
+    const kinds = mine.map((s) => (s.text.includes("new trade") ? "open" : s.text.startsWith("🔒") ? "lock" : "close"));
     const exp = ["open", ...(t.lockTime != null && t.outcome !== "lock" && t.lockTime < t.exitTime ? ["lock"] : t.lockTime != null ? ["lock?"] : []), ...(t.outcome !== "open" ? ["close"] : [])];
     console.log(`  ${new Date(t.entryTime * 1000).toISOString().slice(0, 16)} ${t.direction} ${Math.round(t.entry)} → ${t.outcome} ${t.rAchieved.toFixed(2)}R · sent: ${kinds.join(", ") || "nothing"}`);
     check(kinds.filter((k) => k === "open").length === 1, `  one "new trade" message`);
@@ -154,6 +167,17 @@ function asAt(all: { h1: Candle[]; m15: Candle[]; daily: Candle[] }, nowSec: num
   const keys = rows.map((r) => r.dedupe_key);
   check(new Set(keys).size === keys.length, "every stored key once");
   check(rows.filter((r) => r.dedupe_key !== "btc:state").every((r) => (r.payload as { status?: string }).status === "sent"), "every stored message marked sent");
+
+  // ── from BTC_AI_FROM on no rule trade is announced: the last one before it, had it begun at the switch or just before ──
+  {
+    const t = truth[truth.length - 1];
+    const told = async (aiFrom: number) => {
+      const msgs: string[] = [];
+      await runBtcNotices(fakeDb().db, { now: (t.entryTime + 60) * 1000, aiFrom, send: async (x) => void msgs.push(x), load: async (q) => asAt(all, q) });
+      return msgs.length;
+    };
+    check((await told(t.entryTime + 1)) === 1 && (await told(t.entryTime)) === 0, "a rule trade that begins at the switch or later is not announced, one just before it is");
+  }
 
   // ── the guards ──
   {
@@ -310,7 +334,7 @@ function asAt(all: { h1: Candle[]; m15: Candle[]; daily: Candle[] }, nowSec: num
   }
   {
     // stop moves and closes are only sent once their 15-minute candle has closed
-    const locks = sent.filter((x) => x.text.includes("MOVE YOUR STOP"));
+    const locks = sent.filter((x) => x.text.startsWith("🔒"));
     check(locks.every((l) => truth.some((t) => l.text.includes(entryOf(t)) && t.lockTime != null && l.at >= t.lockTime)), "every stop-move message comes after its 15-minute candle closed");
     const closes = sent.filter((x) => x.text.includes("R after costs"));
     check(closes.every((c) => truth.some((t) => c.text.includes(entryOf(t)) && c.at >= t.exitTime)), "every close message comes after its exit candle closed");

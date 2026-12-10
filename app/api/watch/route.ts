@@ -9,14 +9,19 @@ import { createAdminClient } from "@/lib/supabase/admin";
 
 /** the open trades' check is given up after this long, so a slow data feed never holds up the tasks after the response */
 const SETTLE_MS = 12_000;
-/** the AI-led work (the close read and the hourly AI drawing) must be done by this long after the call came in */
+/** the AI-led work (the close read and the hourly AI drawing; later the heads-ups and the follow-up) must be done by this long after the call came in */
 const AI_LED_WORK_MS = 50_000;
 const SETTLE_WHAT = "the open trades' check";
 /** Whether the check failed only by taking longer than SETTLE_MS (the `within` message), not by an error. */
 const settleTimedOut = (message: string) => message === `${SETTLE_WHAT} took over ${SETTLE_MS} ms`;
 
-/** the Hobby plan's cap: the gold check takes seconds; the rest is room for the Bitcoin messages after the response */
-export const maxDuration = 60;
+/** the AI scan of an hourly close may wait 90 s for its answer, and then sends its setup; the AI getting ready after a heads-up: done by this long after the call came in */
+const AI_SCAN_WORK_MS = 120_000;
+/** the Bitcoin messages and the old hourly suggestion: as long as they had while the function lived 60 seconds */
+const OTHER_WORK_MS = 56_000;
+
+/** the Hobby plan's cap (as /api/backtest/run): room for the AI scan beside the rest, which keeps its own shorter limits */
+export const maxDuration = 300;
 
 /**
  * GET /api/watch — the one-minute check of the open trade.
@@ -44,7 +49,7 @@ export const maxDuration = 60;
  * on the hour, while gold trades) it also asks the AI for a setup of its own
  * (lib/ai/suggest.ts) — also after the response, beside the Bitcoin messages,
  * never holding them up: the two run side by side, each with its own time
- * limits inside this function's 60 seconds. Every other minute it returns at
+ * limits inside this function's time. Every other minute it returns at
  * once without reading anything.
  *
  * Since 9 December 2026 (AI-led design, step B) it also runs the AI-led work
@@ -58,6 +63,21 @@ export const maxDuration = 60;
  * the open trades' check (after() keeps the function alive for them), and the
  * check is given at most 12 seconds, so a slow or hung data feed never delays
  * or stops them; a check that is only slow answers 200 with a warning.
+ *
+ * From AI_WATCH_FROM (design of 10 December 2026) all of that is replaced, and
+ * only two kinds of message go out. Side by side, none waiting for another, each
+ * with its own time (lib/ai-led/runner.ts):
+ *  - every minute, done within 20 seconds: the live price of each market (one
+ *    read) against the places the AI marked; a HEADS-UP at once. After it, and
+ *    never before it, the AI gets ready for the close (at most 40 seconds);
+ *  - right after each 1-hour close: the AI scan, one call a market (90 seconds
+ *    at most), and the one A SETUP it may find, until 10 minutes after the close;
+ *  - every minute, within 50 seconds: what a cut-off run left behind.
+ * The Bitcoin messages above return at once from then on.
+ *
+ * The scheduler's shortest step is a minute. The function is not held open to
+ * look every few seconds: the minute's high and low are read, and staying open
+ * would use about four times the running time the Hobby plan gives a month.
  */
 export async function GET(req: NextRequest) {
   const started = Date.now();
@@ -71,7 +91,7 @@ export async function GET(req: NextRequest) {
   // after() (it accepts a promise: the function is kept alive until they end, without waiting for the response to
   // close first) — so a slow or hung check never eats into their time: their deadlines are counted from `started`
   // the Bitcoin trades never hold up or fail the gold check
-  const btc = runBtcNotices(supabase, { deadline: started + maxDuration * 1000 - 4000 })
+  const btc = runBtcNotices(supabase, { deadline: started + OTHER_WORK_MS })
     .catch((e: Error) => [`btc error: ${e.message.slice(0, 160)}`])
     .then((lines) => {
       if (lines.length) console.log(`[btc-telegram] ${lines.join(" | ")}`);
@@ -81,13 +101,13 @@ export async function GET(req: NextRequest) {
   // old rules are live (from AI_LED_FROM the AI decides the trades itself: two AI streams would break one trade per strategy)
   if (rulesLiveAt("XAU_USD", Math.floor(started / 1000))) {
     after(async () => {
-      const ai = await runAiSuggest(supabase, { deadline: started + maxDuration * 1000 - 4000 }).catch((e: Error) => [`ai-suggest error: ${e.message.slice(0, 160)}`]);
+      const ai = await runAiSuggest(supabase, { deadline: started + OTHER_WORK_MS }).catch((e: Error) => [`ai-suggest error: ${e.message.slice(0, 160)}`]);
       if (ai.length) console.log(`[ai-suggest] ${ai.join(" | ")}`);
     });
   }
   // the AI-led work: the close read and, at the hourly close, the AI's drawing of each market; from AI_LED_FROM (gold) the
   // AI's trade decisions, their messages, limits and close lines — its own task too, started now
-  const led = runAiLed(supabase, { mode: "watch", deadline: started + AI_LED_WORK_MS })
+  const led = runAiLed(supabase, { mode: "watch", deadline: started + AI_LED_WORK_MS, scanDeadline: started + AI_SCAN_WORK_MS })
     .catch((e: Error) => [`ai-led error: ${e.message.slice(0, 160)}`])
     .then((lines) => {
       if (lines.length) console.log(`[ai-led] ${lines.join(" | ")}`);

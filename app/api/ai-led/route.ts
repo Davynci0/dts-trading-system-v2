@@ -2,8 +2,9 @@ import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { MARKETS_TA, type AiStatus, type Market } from "@/lib/ta/types";
 import { decisionRows, decisionView, type DecisionView } from "@/lib/ai-led/decisions";
-import { aiDecidesAt, DECIDE_MARKETS, switchWords } from "@/lib/ai-led/config";
-import { aiStatusOf, drawRows } from "@/lib/ai-led/store";
+import { aiDecidesAt, DECIDE_MARKETS, switchWords, watchesAt } from "@/lib/ai-led/config";
+import { aiStatusOf, drawRows, liveRow, preparedCost, scanHeads } from "@/lib/ai-led/store";
+import { scanStatus } from "@/lib/ai-led/scanLayer";
 import { dayStartOf } from "@/lib/ai-led/cost";
 
 export const maxDuration = 30;
@@ -47,9 +48,15 @@ export async function GET(req: NextRequest) {
   const db = createAdminClient();
   if (!db) return NextResponse.json({ pair: m, live: false, since, status: "off", statusWhy: "the database is not configured", decisions: [], configured: false } satisfies AiLedRead);
   try {
-    const [rows, draws] = await Promise.all([decisionRows(db, m, nowSec - days * 86_400, nowSec, 500), drawRows(db, m, nowSec - 86_400, nowSec).catch(() => [])]);
+    const watches = watchesAt(nowSec);
+    const [rows, draws, scans, live] = await Promise.all([
+      decisionRows(db, m, nowSec - days * 86_400, nowSec, 500),
+      watches ? [] : drawRows(db, m, nowSec - 86_400, nowSec).catch(() => []),
+      watches ? scanHeads(db, m, nowSec - 86_400, nowSec).catch(() => []) : [],
+      watches ? liveRow(db, m).catch(() => null) : null,
+    ]);
     const today = rows.map((r) => r.payload!).filter((p) => p.close >= dayStartOf(nowSec));
-    const st = aiStatusOf(draws.map((r) => r.payload!), nowSec, process.env, { pair: m, decisions: today });
+    const st = watches ? scanStatus(scans, nowSec, process.env, null, preparedCost(live, nowSec)) : aiStatusOf(draws.map((r) => r.payload!), nowSec, process.env, { pair: m, decisions: today });
     return NextResponse.json({ pair: m, live: switched && canDecide(st.status), since, status: st.status, statusWhy: st.why, decisions: rows.map((r) => decisionView(r.dedupe_key, r.payload!)), configured: true } satisfies AiLedRead);
   } catch (e) {
     const st = aiStatusOf([], nowSec, process.env, { pair: m });

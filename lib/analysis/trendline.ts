@@ -47,7 +47,7 @@
 import { TRENDLINE_KEY_PREFIX, type Candle, type SignalDirection } from "@/lib/types";
 import { tradeCost } from "./instruments";
 import { exitRuleAt, type ExitRule } from "./lock";
-import { brokeTouchCandle, engulfing, pinBar } from "./patterns";
+import { rejectionAt, type RejectionCandle } from "./patterns";
 import {
   readStructure,
   wilderAtr,
@@ -342,7 +342,7 @@ export function pathRead(s: TrendSeries, i: number, dir: 1 | -1, entry: number, 
   return { brokeZone, sdAhead };
 }
 
-export type TrendlineTrigger = "pin bar" | "engulfing" | "break of the touch candle";
+export type TrendlineTrigger = RejectionCandle;
 
 /** A flag of the trendline-touch strategy. */
 export interface TrendlineSetup {
@@ -466,7 +466,6 @@ function readTouch(
   const atr15 = s.atr[i];
   const lineAt = (q: number) => lineAtCandle(tl, l, s.candles[q].time);
   const v = lineAt(i);
-  const touchedAt = (q: number) => (up ? s.candles[q].low <= lineAt(q) + l.touch : s.candles[q].high >= lineAt(q) - l.touch);
   const h4 = h4DirectionAt(tl, t);
   const h1Dir = s.h1Trend[i] as 1 | -1 | 0;
   // the episode so far: its extreme and how far it went through the line
@@ -478,15 +477,7 @@ function readTouch(
     overshoot = Math.max(overshoot, up ? lineAt(q) - b.low : b.high - lineAt(q));
   }
   const overshootAtr = atr15 > 0 ? overshoot / atr15 : NaN;
-  const prev = i >= 1 ? s.candles[i - 1] : null;
-  const trigger: TrendlineTrigger | null =
-    touchedAt(i) && pinBar(c, dir)
-      ? "pin bar"
-      : prev && (touchedAt(i) || touchedAt(i - 1)) && engulfing(prev, c, dir)
-        ? "engulfing"
-        : prev && i - 1 >= ep.start && touchedAt(i - 1) && brokeTouchCandle(prev, c, dir)
-          ? "break of the touch candle"
-          : null;
+  const trigger: TrendlineTrigger | null = rejectionAt(s.candles, i, ep.start, dir, lineAt, l.touch);
   const candleAtr = atr15 > 0 ? (c.high - c.low) / atr15 : NaN;
   const stop = up ? Math.min(v, extreme) - TREND_STOP_BUFFER_ATR * atr15 : Math.max(v, extreme) + TREND_STOP_BUFFER_ATR * atr15;
   const risk = dir * (c.close - stop);

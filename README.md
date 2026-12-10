@@ -1,107 +1,210 @@
-# DTS — Gold Trading System
+# DTS: gold and Bitcoin chart analysis
 
-> **AI-led trading (built 9 December 2026, live from `AI_LED_FROM` = 10 December 2026, 06:45 UTC).**
-> From that moment the AI decides every gold trade; the old rules described further down send
-> nothing new and are **not live** from then. Bitcoin follows the same way from its own switch,
-> `BTC_AI_FROM`. See [AI-led trading](#ai-led-trading-from-ai_led_from).
-> There is **no backtest of the AI**: its record starts at the switch.
+> **DTS analyses; it does not trade.** It reads the gold and Bitcoin charts, and when the AI finds
+> something worth telling, it sends one message: what price is doing, where the idea would be wrong,
+> a possible target, and the points for and against. **You decide everything. DTS cannot place an
+> order**, and a check fails if code that could ever appears (`scripts/verify-no-orders.ts`).
+> The AI's record starts on **10 December 2026, 06:45 UTC**. There is **no backtest of the AI**, and
+> nothing below shows that its ideas make money.
 
-## AI-led trading (from `AI_LED_FROM`)
+## The hourly AI scan: setups and heads-ups
 
-What changes at the switch (`lib/ai-led/config.ts`: `AI_LED_FROM` for gold, 10 December 2026 06:45
-UTC; a far-future time there means not switched). Bitcoin has its own switch, `BTC_AI_FROM` (the
-same moment): see [Bitcoin AI trades](#bitcoin-ai-trades-from-btc_ai_from).
+**Live since 10 December 2026** (`AI_WATCH_FROM_ISO` in `lib/ai-led/config.ts`, 17:00 UTC). From that
+moment it replaces everything under "AI chart analysis" below. `AI_WATCH=off` goes back.
+
+**Only two kinds of Telegram message.**
+
+| | When | What it says |
+| --- | --- | --- |
+| 🎯 **SETUP** | right after a 1-hour close (a 4-hour close is one too), at most one an hour, 6 a day and market | an **A** the AI found: what the closed candle did at which place, **Entry** (the price now), **Stop loss**, **Take profit** at exactly 1:2, for, against, the main risk |
+| 👀 **HEADS-UP** | at once, from the every-minute price check | price is coming to a place the AI marked, or runs fast. It says which close is waited for, that it is **not a setup yet**, and gives no levels |
+
+Results, a broken line and everything the AI found less than an A are on the dashboard only.
+
+**Once an hour** Claude Sonnet 5.5 gets clean 15-minute, 1-hour and 4-hour pictures and the numbers. It reads the
+trend, draws trendlines on all three charts, levels, zones and the Fibonacci move with its BUY or SELL zone
+(61.8–78.6 %), marks 1 to 6 places to watch, and says whether a setup is there on the candle that has just
+closed. The program puts every object on the true candles and refuses what they do not show. What the AI
+knows about each strategy is one readable text: `lib/ai-led/guide.ts`. Change it there.
+
+The question also gives the trend the measured swings show by the same rules (and the close that ended the last one),
+any high or low newer than the last swing, and the newest spike of 24 hours: a 1-hour candle at least twice the normal
+height. The AI may read the trend differently, but has to say why; the dashboard shows both. A trendline no candle has
+closed through is offered before a broken one.
+
+**What the AI says is checked where the candles can answer it** (`lib/ai-led/claims.ts`): "price is in the zone", the price a
+watch sentence names for its place, and "no trendline fits". An untrue sentence is left out and the next question says so; a
+line that does fit is drawn, or told as far away. Texts are never cut inside a sentence.
+
+**Four methods**, each with at most one open analysis a market: pullback to a broken level, trendline,
+Fibonacci, support/resistance and zones.
+
+**Before a setup goes out** the program checks: the live price is at most 90 seconds old and at most half a
+1-hour ATR from the close; the stop loss stands behind a place the AI named, never in front of the end of the turn, not nearer than 0.5 and not
+further than 2.5 ATR of that candle (and 3 one-hour ATR for gold, 5 for Bitcoin); the method is free; nothing
+went out at the same place in the last 4 hours. Otherwise it is shown with the reason. An answer that comes later
+than ten minutes after the close is not sent.
+
+**Heads-ups** go out when price is within 0.4 one-hour ATR of a place, having been clearly further away in the
+last hour, or when it moves 1.5 ATR within 15 minutes. Once per approach, 30 minutes apart, at most 8 a day
+and market, none for the rest of an hour in which a setup went out, and none for a place that waits for a 4-hour
+close at which no scan is made (gold: the candle that ends in the daily break, and the last ones before the weekend). On recorded minutes that gave about 4 a
+day and market, counted at measured places, not at the AI's own.
+
+**After a heads-up the AI gets ready**: one short call (is the place still good, what must the close show). It is
+on the dashboard and in the next hourly question. It never sends anything.
+
+**Followed** to the stop loss, the take profit, or the end of the time: gold 24 trading hours, Bitcoin 72
+(`FOLLOW_HOURS`). No profit lock. How they ended is in the feed.
+
+**When the AI does not answer:** three tries in ten minutes, then no setup that hour. Heads-ups go on until
+its last scan is 2 hours old. The dashboard says it.
+
+**Nothing twice.** Every message is written down before it leaves. A run that is cut off before sending is
+finished by a later minute; one cut off in the moment of sending is never repeated and is marked "may not
+have reached Telegram".
+
+**Cost:** about $2 a weekday for both markets, plus an estimated $0.03 per heads-up (not measured yet). The limit is
+`AI_DAILY_USD`, by default $3 a day and market. **Switches:** `AI_WATCH=off` (back to the system below),
+`AI_HEADS=off`, `AI_PREPARE=off`, `AI_DRAW=off` (no scan), `AI_LED=off` (everything).
+
+**At the switch:** questions not asked yet are dropped, ideas not sent yet are withdrawn, and open
+ideas are followed silently to their own levels and hours. The old Bitcoin rule messages stop.
+
+```bash
+npx tsx --tsconfig tsconfig.json scripts/verify-ai-scan.ts    # the question, the answer, the drawing, the run
+npx tsx --tsconfig tsconfig.json scripts/verify-ai-watch.ts   # what a closed candle did, the stop loss, the minute check
+npx tsx --tsconfig tsconfig.json scripts/verify-ai-send.ts    # setups and heads-ups: cut off at every write, several runs at once, Telegram refusing, the AI down, the switch
+```
+
+## AI chart analysis
 
 **What is drawn.** Both dashboards draw, on the 15-minute, 1-hour and 4-hour charts, from closed
 candles only: swing highs and lows, breaks of structure, support/resistance, fresh supply/demand,
-yesterday's high and low, the EMAs, the 1-hour and 4-hour trendlines and the Fibonacci leg of the
-newest 1-hour break. These change at every 15-minute close. The AI's own drawing (purple, marked
-AI: its levels, one trendline, one zone, its bias) is redrawn at each hourly close.
+yesterday's high and low, the EMAs, the 1-hour and 4-hour trendlines with their steps, and the
+Fibonacci leg of the newest 1-hour break. These change at every 15-minute close. The AI's own drawing
+(purple, marked AI) is redrawn every hour.
 
-**Situations, not signals.** The three methods — trend scalp (the pullback to a broken swing),
-trendline touch (the 3rd or 4th touch of a 1-hour line) and Fibonacci retracement (price in the
-61.8–78.6 % zone of a leg that broke structure) — now only say "price is at a place this method
-looks at". No trend filter, no stop, no target. On recorded data that is about 9 situations a gold
-trading day, about 13 questions a day with the re-asks; the AI may say no to most.
+**Three methods** say "price is at a place worth looking at": the **pullback** to a broken swing, the
+**trendline** steps, and the **Fibonacci** 61.8–78.6 % zone. No trend filter: the directions of the
+daily, 4-hour, 1-hour and 15-minute charts are given to the AI as facts.
 
-**The AI decides.** For each situation the AI is shown the three charts with every drawing, the
-situation highlighted and its own drawing, the same in numbers, the live price, the bounds in pips,
-what is already open, and the US calendar. It picks the entry (now, or a limit valid at most an
-hour), the stop and a risk % (0.25–1 % of the account) — or no trade. The target is always **1:2**,
-twice the stop distance, set by the code from the entry used (`TARGET_RR`, the owner's choice of 10
-December 2026); the AI is told to answer "no trade" when price is unlikely to get that far. One open AI trade
-per strategy at a time. A "no trade" can be asked again at a later close, at most 3 times, only if
-the situation's own state changed or the AI's own condition is met.
+### The four trendline steps
 
-**The checks.** The code refuses the answer (nothing is sent, nothing counted) when: the side is
-not the method's own; an entry now is more than 0.5 × the 15-minute ATR from the live price; a
-limit is on the wrong side, more than 1.5 × the 15-minute ATR away, or past the Friday 16:00 or
-the 21:00 UTC close; the stop is not just beyond a swing high/low or a zone edge the code finds
-itself (at most 0.5 × the 1-hour ATR past it); the risk is outside 0.6–3 × the 15-minute ATR, or
-the cost is over 6 % of it (so at least about 58 pips); the AI's own target is not about 1:2; the target is
-further than gold's 5-hour move reaches 4 times in 5; gold on Friday from 16:00 or 21–22 UTC.
+Every step has the same name everywhere: in the message, the panel, the picture and on the chart.
 
-**Exits.** The AI's stop or the 1:2 target, no profit lock, closed after 5 hours if neither is hit.
-Followed minute by minute like the old trades (`lib/engine/outcomes.ts`).
+| Step | What has to happen | It leans | The AI is asked |
+| --- | --- | --- | --- |
+| **TOUCH** | price comes to the line for the 3rd or 4th time | – | no, shown only |
+| **REJECTION** | a 15-minute candle of that touch turns away (pin bar, engulfing, or a close beyond the touch candle) and none closes through the line | the line's way: falling line down, rising line up | yes |
+| **BREAKOUT** | a candle of the line's **own** timeframe **closes** through it. A wick is not a break, nor is a 15-minute close. It counts at once when it closes 0.10 ATR beyond, else at a second close beyond | the way it broke: falling line up, rising line down | yes |
+| **RETEST** | price leaves the broken line, comes back to it from the other side, and a 15-minute candle turns away: old resistance now holds as support, or the reverse | the way it broke | yes, once it has held |
+| **BREAKOUT FAILED** | a candle of the line's own timeframe closes back through | – | no, shown only |
 
-**Telegram.** ONE message per AI trade: the 15-minute picture with the levels, entry, stop and
-target in pips and R, the AI's suggested % risk next to the stop, the level the code found behind
-the stop, the AI's reasons, and "AI decision: no track record, no backtest". One calm phone notice
-per AI trade. One line when it ends. A limit that is not reached gets one short "not reached" line.
-Nothing is sent for "no trade", "no answer" or a refused answer; those show on the dashboard, grey.
+- A line needs its 3rd touch (counted, or rejected there) before its breakout or retest is asked about.
+- A broken line **stays on the chart, dotted**, until its retest has held or it has failed (then 5 hours
+  longer, dimmed), or 24 candles of its own timeframe have passed without a retest. Price coming back
+  to it later is no retest. Of near-copies one is drawn.
+- A close just beyond the line that the next candle takes back is shown as `NO BREAKOUT`. If a later
+  candle closes clearly through while that line is still shown (5 hours), or is behind an open idea,
+  that is its breakout. Else this code ends the line; many chart readers would keep it.
+- The chart's label counts the touch that is being read ("3 touches" while the 3rd is rejected).
+- The numbers (0.10 ATR, 24 candles, a band of 0.25 ATR, two retests) sit inside what chart readers
+  publish, or are ours. None was chosen by looking at results. Code: `lib/analysis/lineSteps.ts`.
 
-**What stops at the switch.** The old rules' new entries (the scanner reads no rule entry for a
-close from `AI_LED_FROM`), their AI review, and the hourly AI suggestion (its card keeps the
-history). Old trades still open are followed to their end by the rules they were sent with. The
-old rules' "Next entry" and "Quiet hours" lines are off on the chart; their panels are under "Old
-rules read — not live". The old copy of the site (tori-v3) is a separate deployment we do not run;
-it still sends its own Fibonacci and set-and-forget messages and they are not AI trades (ours all
-start "🤖 AI TRADE").
+**How often, not how good** (the last year, `scripts/count-situations.ts`). Questions to the AI a
+trading day, if it always said "not worth it": gold 11.9, of them trendline 2.5 (rejection 1.2,
+breakout 1.0, retest 0.4); Bitcoin 13.2, trendline 3.0 (1.3, 1.2, 0.5). Breakouts often fail: of 381
+gold 1-hour lines closed through, 184 closed back through before a retest held, 102 had a retest that
+held, 11 were taken back at once, and 84 did neither in time.
 
-**Cost (estimate, not measured).** About $0.03–0.045 a drawing call and $0.06–0.07 a decision call
-at Sonnet 5.5 prices: about $55–60 a month for gold and Bitcoin drawings plus gold decisions, and
-about $20 a month more for Bitcoin's decisions (about 14 questions a trading day) once `BTC_AI_FROM`
-is set. Each
-call's cost is written on its row; drawings stop at 60 % and decisions at 100 % of `AI_DAILY_USD`
-(default $8 a day per market). Web news on decisions is off (`AI_NEWS=on` turns it on).
+**The AI's part.** It is shown the three charts with every drawing, the step or place bright, the same
+in numbers, the live price and the US calendar, and says whether it is worth telling you. If it is: which
+way it leans, from the price now or from an **area to watch** for at most an hour, where the idea is
+wrong, and the points for and against. The possible target is always **1:2**, set by the code
+(`TARGET_RR`). One open idea per method per market. A "not worth it" is asked again at most twice, only
+when the place itself changed or the AI's own condition is met; repeats may use 80 % of the day's 30
+questions. A trendline step whose question got no answer is asked once more.
 
-**No backtest of the AI.** Each decision is an AI call, and the model may already know past prices,
-so no honest backtest of it exists. Everything under [Backtesting](#backtesting) is the old rules.
-The AI's record starts at the switch and is in the dashboard's feed.
+**The checks.** The answer is left out (nothing is sent, nothing counted) when: it leans the other
+way; price is already back through the line; its price is not the price now; the area is on the wrong
+side, too far, or beyond the line; the wrong level is not just past a swing, a zone or the step's own
+candles; for a trendline step, it is not on the other side of the line, or it is inside the touch
+itself; it is too near or too far (gold 0.6–3 × the 15-minute ATR, Bitcoin 1.5–5 × the 1-hour ATR);
+the spread would be over 6 % of that distance; gold's target is further than price usually moves in 5
+hours. Nothing is asked near the weekend close or in gold's daily break, nor about a trendline step
+with no near level beyond its line to be wrong at; the panel says so under that step.
 
-Checks: `scripts/verify-ai-decide.ts` (offline, a stand-in for the AI; it does not measure results).
+**The message.** A picture of the 15-minute chart and one short text:
 
-### Bitcoin AI trades (from `BTC_AI_FROM`)
+```
+🤖 AI ANALYSIS · Gold · leans down
+Trendline REJECTION: price touched the falling 1-hour line a 3rd time and turned down (engulfing candle)
+Price now 3778.32 (10:31 UTC)
+Wrong above 3789.50 (112 pips away, just past the 15-minute swing high 3789.09)
+Possible target 3755.96 (224 pips, 1:2)
+For: the daily, 4-hour and 1-hour charts all point down
+Against: the 15-minute chart points up · the candle is small
+Main risk: price pushes above the line and runs to 3801
+Analysis only, no track record. You decide.
+```
 
-The same flow as gold, from Bitcoin's own switch `BTC_AI_FROM` (`lib/ai-led/config.ts`; 10 December
-2026, 06:45 UTC):
+A sentence of the AI's that tells you to act, or claims a chance nobody has measured, is left out
+(`lib/ai-led/words.ts`). One calm phone notice goes with it.
 
-- **The same situations, drawing and decision**, with Bitcoin's bounds: the stop 1.5–5 × the 1-hour
-  ATR from the entry and at least $750 (the $45 cost at most 6 % of the risk), just beyond a swing or
-  zone the code finds; the target 1:2; no target bound. Distances in $ and R, prices in whole
-  dollars. No new trade on Friday from 20:00 UTC or while OANDA's BTC/USD is shut at the weekend; a
-  limit never waits past Friday 20:00 UTC.
-- **Exits (owner's answer of 9 December 2026):** no profit lock, like gold — the AI's stop or the 1:2 target,
-  or closed after **72 hours of trading** (288 fifteen-minute candles with prices; the weekend shut is
-  not counted) if neither is hit. Stored as `signals` rows with pair `BTC_USD` (the first Bitcoin rows)
-  and followed minute by minute like gold's.
-- **Telegram:** one message per AI trade in $ and R with the AI's suggested % risk, one calm phone
-  notice that opens the Bitcoin page, one line when it ends. "AI decision: no track record, no
-  backtest." Nothing for "no trade", "no answer" or a refused answer.
-- **The old Bitcoin rules (4-hour day-break) stop announcing new trades at `BTC_AI_FROM`.** A rule
-  trade that began before it keeps its "move your stop" and close messages to its end, as before; one
-  that begins at or after it is never announced, and no candles are read for it. The trades the page
-  shows before the switch, the 4 December sell included, are unchanged (`/api/btc` gains only
-  `rulesUntil`). A rule trade announced before the switch can still be open beside an AI trade: a
-  different strategy, allowed.
-- **The Bitcoin page** then shows the AI's drawing, one panel per strategy, its open trades on the
-  chart and its feed (trades and answers); the old rules' card is titled "Old rules (4-hour
-  day-break) — sent to Telegram until <date>; not live since", and their backtest "Backtest of the
-  old rules — not what is live".
-- **No backtest of the AI** for Bitcoin either; its record starts at `BTC_AI_FROM`.
+**The updates.** One when the idea ends: it reached the target level, it was wrong, or neither within
+5 hours (Bitcoin: 72 hours of open market), with the pips (or $) and R. R = the distance to the
+"wrong" level. One when price did not come to an area in time. And one if **the line behind an open
+trendline idea breaks against it**, or its breakout fails, even though no new trendline question is
+asked while that idea is open. It comes at the break the chart shows. A line broken by the last candle
+of the week is told on Sunday evening.
 
-Checks: `scripts/verify-ai-led-btc.ts` (offline: recorded candles, a stand-in for the AI, the
-database, Telegram and the phone; it does not measure results).
+**What you will not get.** A touch alone never sends a message. A breakout can pass without one, when
+the AI finds it not worth sending or an earlier trendline idea is still open; the panel then says
+"Not sent: …" under it. What was looked at and not sent is listed in grey in the feed; an area to watch
+that was sent has its own list there.
+
+**How it is kept.** Each idea is followed minute by minute to its own levels, with no profit lock, so
+the record can be counted (`signals` rows with an `ai:` key; the stored names are older than the
+wording). Since 10 December 2026 the old rules send nothing new; what they had open is followed to its
+end.
+
+**Cost.** A question took 10–16 seconds and cost $0.043–0.048 (six real questions on past closes, 10
+December 2026); a drawing is estimated at $0.03–0.045. Drawings stop at 60 % and questions at 100 % of `AI_DAILY_USD` (default $8 a day per market). Switches: `AI_LED=off`
+(everything), `AI_DRAW=off` (the drawings), `AI_DECIDE_PER_DAY` (default 30), `AI_NEWS=on` (web news,
+off by default).
+
+**Known gaps.** A 4-hour line whose second point is near the start of the 700 candles read is left out,
+so it does not come and go. The touches of a line are read on the last 5000 fifteen-minute candles
+(about 10 weeks). When a 1-hour or 4-hour candle arrives late that close waits, and after 5
+minutes it is skipped.
+
+### Bitcoin
+
+The same, from its own switch `BTC_AI_FROM` (the same moment as gold's `AI_LED_FROM`,
+`lib/ai-led/config.ts`): prices in whole dollars, distances in $, followed for at most 72 hours of open
+market. Nothing is asked from Friday 20:00 UTC until OANDA reopens on Sunday. An idea the old Bitcoin
+rules announced before the switch keeps its updates to its end, in the same plain words.
+
+### Checks of the analysis
+
+```bash
+npx tsx --tsconfig tsconfig.json scripts/verify-line-steps.ts      # the trendline steps on hand-made and recorded candles, both timeframes: sides, wicks, hair breaks, retests, failed, expiry, near-copies, no look-ahead, the 3rd touch kept, the update and the chart reading one break, every step named on the picture
+npx tsx --tsconfig tsconfig.json scripts/verify-ai-decide.ts       # the questions, the answer, the checks, the message once, the line-broke update, cut-off runs, rows stored earlier (a stand-in for the AI)
+npx tsx --tsconfig tsconfig.json scripts/verify-ai-led-btc.ts      # the same for Bitcoin
+npx tsx --tsconfig tsconfig.json scripts/verify-analysis-words.ts  # every text you read: word for word, and no order or trade words
+npx tsx --tsconfig tsconfig.json scripts/verify-no-orders.ts       # nothing in the site can place an order
+npx tsx --tsconfig tsconfig.json scripts/verify-ta.ts              # the drawings, on every chart, from closed candles only
+npx tsx --tsconfig tsconfig.json scripts/verify-ai-draw.ts         # the AI's drawing and the pictures
+```
+
+All of them are offline and measure no results.
+
+## Old rules (history)
+
+**Not live since 10 December 2026, 06:45 UTC.** Everything from here to the end describes the rules DTS
+followed before, and their backtests, kept for reference. Where it says a signal is "sent", a stop "is
+moved" or a trade "is closed", that was then.
 
 > **Since 7 December 2026 DTS flags potential setups; it does not send trade signals.** The owner's
 > words: "It tells me there is a potential setup here, sends it to me, and I analyse it myself or use
@@ -152,9 +255,8 @@ fixed 1:3 made on the same test (+145.9R); the picked target is the owner's choi
 
 The scanner reads the chart every 15 minutes; when a candle completes an entry, the trade —
 entry, stop loss and take profit — is sent to Telegram. While a trade is open, a one-minute
-check follows it and sends "move your stop now" as soon as price touches the level its signal named. The user
-reviews each signal and executes manually. The system places no trades unless the owner
-switches [auto-execution](#auto-execution-on-tradelocker--off-unless-switched-on-1-december-2026) on.
+check follows it and sends "move your stop now" as soon as price touches the level its signal named. The owner
+reviewed each one himself. DTS cannot place an order.
 
 A second, separate system for **Bitcoin** is shown on its own page; since 7 December 2026 its
 trades are sent to Telegram ([Bitcoin](#bitcoin-btcusd-a-separate-system-shown-on-its-own-page)).
@@ -167,7 +269,7 @@ Supabase (auth + persistence) · Telegram Bot API (alerts).
 
 ## Setup alerts, not trade signals (7 December 2026)
 
-*Old rules: not live from `AI_LED_FROM` — see [AI-led trading](#ai-led-trading-from-ai_led_from).*
+*Old rules: not live since 10 December 2026 — see [AI chart analysis](#ai-chart-analysis).*
 
 **What is sent.** When a 15-minute candle completes a setup, one note goes to Telegram and one calm
 notice to the phone. The note says "POTENTIAL SETUP … a flag for your own analysis, not a trade",
@@ -180,9 +282,8 @@ distance instead of at a structure level, the note says so and names the structu
 Three sample notes: `npx tsx --tsconfig tsconfig.json scripts/verify-trend.ts --preview`.
 
 **What is no longer sent or done.** No "move your stop now" message, no five-minute alarm, no red
-full-screen alarm in the app, and no auto-execution: nothing outside `lib/autotrade.ts` and the
-checks refers to it any more (a check holds that). The old message, alarm and order code are still
-in their files, unused, so that going back one deployment works.
+full-screen alarm in the app. Their code, and an unused file that could have placed orders, were
+removed on 10 December 2026.
 
 **The silent record.** Each flagged setup is still stored and followed for five hours exactly as the
 backtest follows a trade, and its result goes in the feed "as if taken". A setup flagged from
@@ -267,15 +368,13 @@ at the same data, so the note says what the test found and promises nothing.
 
 *The AI half is not tested, and cannot be on past candles* — the model may know what happened. After a
 setup's note has gone out, the note and the closed candles behind it (20 daily, 72 one-hour, 64
-fifteen-minute) go to a model on OpenRouter (`OPENROUTER_REVIEW_MODEL`, default
-`anthropic/claude-sonnet-5.5`), which answers approve or not, with up to three points for and against and
+fifteen-minute) go to Claude Sonnet 5.5 on OpenRouter, which answers approve or not, with up to three points for and against and
 the main risk. Its answer is stored on the row (`vision_verdict`, `vision_note` — columns that already
 existed) and follows on Telegram as a second message with the final grade. It runs after the scan's
 response has gone (`after()`), never holds a flag back, and a failed or unreadable answer is "could not
 be asked" — grade B, never an approval. Every AI message says it is an opinion with no track record
 yet: its approvals are counted from the day it goes live, and only that count can say whether "grade A"
-is worth more than "five confirmations". One call a flagged setup — about 5 cents each on the default
-model in the one real call made so far, so one to two dollars a month. Off unless `OPENROUTER_API_KEY`
+is worth more than "five confirmations". One call a flagged setup — about 5 cents each in the one real call made so far, so one to two dollars a month. Off unless `OPENROUTER_API_KEY`
 is set in the hosting settings; `AI_REVIEW=off` switches it off, and then no setup can be grade A.
 
 **4-hour trend line and Fibonacci setups were tested and left out** (`scripts/h4-setups.py`, rules
@@ -309,7 +408,7 @@ A higher-timeframe candle is only read once it has closed.
 
 ## The rules
 
-*Old rules: not live from `AI_LED_FROM` — see [AI-led trading](#ai-led-trading-from-ai_led_from).*
+*Old rules: not live since 10 December 2026 — see [AI chart analysis](#ai-chart-analysis).*
 
 All of it is in `lib/analysis/trend.ts`, shared by the scanner, the backtest and the chart.
 
@@ -877,7 +976,7 @@ later, and the win rate fell from 59% to 31%; removing only the lock did worse (
 
 ## Two more gold strategies: trendline touch and Fibonacci retracement (9 December 2026)
 
-*Old rules: not live from `AI_LED_FROM` — see [AI-led trading](#ai-led-trading-from-ai_led_from).*
+*Old rules: not live since 10 December 2026 — see [AI chart analysis](#ai-chart-analysis).*
 
 The owner, 8 December 2026: "add trendline touch strategy and fibonacci retracement and make sure the
 technical analysis is on point" — each its **own strategy**, with its own setups sent to Telegram, and
@@ -1099,7 +1198,7 @@ is in the git history (`lib/analysis/trendline.ts`, `lib/analysis/zones.ts`, `li
 ## Bitcoin (BTC/USD): a separate system, shown on its own page
 
 > **Old rules: not live from `BTC_AI_FROM`.** From that moment the AI decides Bitcoin's trades (see
-> [Bitcoin AI trades](#bitcoin-ai-trades-from-btc_ai_from)); the day-break rules below announce no new
+> [Bitcoin](#bitcoin)); the day-break rules below announce no new
 > trade, and the ones announced before it are followed to their end.
 
 The **Bitcoin** page (`/btc`, also the BTC/USD button on the dashboard) shows a second system
@@ -1338,63 +1437,21 @@ used for it. Results are given on **five years, one year, three months, two week
   [the ratio picked each quarter](#the-target-the-best-ratio-picked-from-the-past-7-december-2026)
   (structure-scalp-v13) — the owner's choice; it made less than 1:3 on five years and on one year.
 
-## The phone app and the trade alarm (30 November 2026)
+## The phone app and its notices
 
 The site can be installed on a phone's home screen and opens there as an app (`app/manifest.ts`,
 `public/sw.js`): on an iPhone, Safari → Share → **Add to Home Screen**; on Android, Chrome's menu
-→ **Add to Home screen**. In the app, **Turn the trade alarm on** asks for notifications and
-registers that phone.
+→ **Add to Home screen**. In the app, **Turn analysis notices on** registers that phone.
 
-- **When a trade is sent** every registered phone gets a notification at once, and again every
-  minute for five minutes — five in all — until the notification is tapped on that phone
-  (`lib/push.ts`; the scan sends the first, the one-minute check the rest). A "move your stop
-  now" notification follows when price reaches the trade's trigger.
-- **While the app is open** it also sounds its own alarm with the trade on screen: a tone that
-  starts quiet and gets louder and faster each minute for five minutes, until **I'm on it** is
-  pressed (`components/AlarmCenter.tsx`). **Test** plays it.
-- **What a web app cannot do.** It cannot override Do Not Disturb or the silent switch, and it
-  cannot set the phone's volume: phones only give that to apps from their stores, with special
-  permission. The notification sounds as the phone lets that app sound — in a Focus or Do Not
-  Disturb mode only if the app is on its list of allowed apps. The rising tone is played as
-  media by the open app, so it is heard with the app open and the media volume up.
-- **Set-up on the server:** two tables (`supabase/migrations/20261130000000_push_alarm.sql`).
-  The key pair that signs the notifications is made on first use and kept there; nothing is
-  added to the environment. Until the tables exist the app says the alarm is not set up.
+- **One calm notice per analysis**: no repeats, nothing rings, nothing to tap to stop. Tapping it
+  opens that market's page. **Test** sends a sample.
+- **What a web app cannot do:** override Do Not Disturb or the silent switch.
+- **Set-up on the server:** two tables (`supabase/migrations/20261130000000_push_alarm.sql`). The key
+  pair that signs the notices is made on first use and kept there.
 
 **The fresh start.** On 30 November 2026 the owner asked for the record to begin again. Trades
 sent before 11:00 UTC that day are no longer shown in the feed (`lib/fresh.ts`). They were not
 deleted; the scanner's own rules still read them.
-
-## Auto-execution on TradeLocker — off unless switched on (1 December 2026)
-
-> **Not reachable since 7 December 2026.** The scanner and the settlement no longer call this code,
-> whatever is set in the hosting environment. The section is kept as the record of what it did.
-
-By default the system only sends signals and the owner places the trades. `lib/autotrade.ts` can
-place them on a TradeLocker account instead: the order goes out with the signal (market, with
-its stop loss and take profit), the stop is moved on the account at the "move your stop now"
-moment, and the position is closed at the five-hour limit. Each step is reported to Telegram.
-
-It does nothing until the owner sets all of these in the hosting environment — never in the
-code or a chat: `AUTOTRADE=on`, `TRADELOCKER_EMAIL`, `TRADELOCKER_PASSWORD`,
-`TRADELOCKER_SERVER`, `TRADELOCKER_ACCOUNT`, `AUTOTRADE_RISK_USD` (dollars lost at the first
-stop). Optional: `TRADELOCKER_ENV` (`demo`, the default, or `live`), `TRADELOCKER_SYMBOL`
-(default `XAUUSD`), `AUTOTRADE_DAILY_LOSS_USD`, `AUTOTRADE_DRY_RUN=on`.
-
-- **Limits built in:** no order while the account already holds a gold position; the size is
-  rounded down so the loss at the stop is never more than `AUTOTRADE_RISK_USD`, and a stop too
-  wide for the smallest lot is skipped; no order once today's closed trades have lost
-  `AUTOTRADE_DAILY_LOSS_USD` (the day starts at midnight in New York); a failure is reported and
-  the signal still goes out.
-- **To stop it:** set `AUTOTRADE` to anything but `on`.
-- **Not yet run against a real account.** It was written from TradeLocker's public API
-  reference. Run it with `AUTOTRADE_DRY_RUN=on` first — it logs in, sizes the order and says in
-  Telegram what it would send — then on a demo account, before any account that matters.
-- **Prop firms.** Whether a firm allows orders sent this way is for the owner to confirm with
-  the firm, in writing, before switching it on for a funded or challenge account.
-- **What it cannot do yet:** if price reaches the stop or target on the signal's data but not
-  on the broker's, the position stays open under its own stop and target; a leftover position
-  blocks the next order (one trade at a time) and is reported.
 
 ## Scanning
 
@@ -1567,17 +1624,17 @@ npx tsx --tsconfig tsconfig.json --env-file=<file with OANDA_API_KEY> scripts/au
 
 ## Routes
 
-- **On the chart:** to begin with only the next entry (shown only while a trade is possible), the open trade and the closed trades. The other layers are switched on with a click and the choice is remembered in the browser: the 15-minute market structure the entries are read from — each swing labelled HH, HL, LH or LL, and each close beyond a swing drawn as BOS (the structure continues) or CHoCH (it turns) — support and resistance, supply and demand, the moving averages, yesterday's high and low, and a shaded band over the hours in which no new trade is taken. The chart can also show the **1-hour** candles (with the 1-hour structure the trend is read from) and the **4-hour** candles (context only); the system's read and its signals are the same whichever is shown.
-- `/` — dashboard: the 15-minute chart with the nearest level an entry has to close beyond, the level a stop would go beyond, the open trade (with its stop once the profit lock has moved it) and past results; a line above the chart says which side is traded and why, and the panel says what the system is waiting for and which conditions are still missing (the ones already met, the levels and the rules are folded away). `/?asOf=2026-10-27T16:30Z` shows the chart as it stood at that moment
-- `/btc` — the Bitcoin system: the 4-hour chart with its trend line, yesterday's high and low and the level the next trade needs, what the rules are waiting for, the trades they would have taken, and the backtest. Read only — no signals are sent
-- `/backtests` — stored backtest runs of the live rules and the quick run
+- `/` — gold: the chart (15-minute, 1-hour, 4-hour) with every drawing and the idea being followed, one panel per method, the analysis feed. `/?asOf=2026-10-27T16:30Z` shows the chart as it stood at that moment
+- `/btc` — the same for Bitcoin; the old rules' results are folded at the bottom
+- `/backtests` — stored backtest runs of the old rules
 - `/login` — Supabase auth
 - `/api/candles` — OANDA candle proxy (key stays server-side)
 - `/api/analysis` — everything the chart draws, from the same code the scanner runs (`&to=<ISO time>` for a past moment): the trend scalp's read, and since 9 December 2026 the trendline and Fibonacci reads (the lines as points at the candles of the view shown, the leg and its levels) and the stored drawings of their open setups. `/?focus=trendline|fibonacci` opens the 1-hour chart with that drawing on
 - `/api/btc` — everything the Bitcoin page shows, from the code its backtest runs
 - `/api/scan` — run a scan (GET = scheduled, POST = dashboard)
-- `/api/watch` — the one-minute check of the open trade (GET, scheduled every minute)
-- `/api/signals` — the signal feed
+- `/api/watch` — the one-minute check: reads each close, asks the AI, sends the messages and updates (GET, scheduled every minute). With the hourly scan: the heads-ups every minute, the scan and its setup after each 1-hour close
+- `/api/signals` — the ideas followed and how they ended
+- `/api/ta`, `/api/ai-led` — the drawings with the trendline steps; the AI's readings
 - `/api/backtest/run`, `/api/backtests/latest` — backtesting
 - `/api/ask-ai` — a vision model's read of the chart, on request
 - `/api/telegram/test` — POST a wiring-test message

@@ -8,17 +8,27 @@
  *    reading → done | shut | incomplete;
  *  - `ailed:draw:<close>`  the AI drawing of an HOURLY close (claim + record):
  *    status asking → ok | failed, with the drawing, what was dropped, the
- *    model and the cost.
+ *    model and the cost (`v: 1`). From AI_WATCH_FROM on the AI scan of that
+ *    close (`v: 2`, ScanPayload): the reading, the setups, what was refused,
+ *    the tries and the cost;
+ *  - `ailed:live`  one a market, rewritten by each good scan: the places the
+ *    AI marked, for the every-minute check, what that check has told, and what
+ *    the AI prepared then;
+ *  - `ailed:setup:<close>`  the one setup of that close that is being sent or
+ *    was (lib/ai-led/setups.ts).
  *
  * Every write sets `updated_at` (the column has no trigger). Reads filter on
  * the keys, never on `updated_at`. Each move of a claimed row is a conditional
  * update on the `at` the run saw, so two runs never both act.
  */
 import type { SupabaseClient } from "@supabase/supabase-js";
-import type { AiDrawingView, AiStatus, Market, TaAi } from "@/lib/ta/types";
-import type { Candle } from "@/lib/types";
+import type { AiCharts, AiDrawingView, AiReading, AiStatus, AiWay, Market, TaAi } from "@/lib/ta/types";
+import { AI_KEY_PREFIX, aiKeyCloseOf, type Candle } from "@/lib/types";
 import { AI_LED_VERSION, ASK_WINDOW_S, DECIDE_MARKETS, DRAW_BACKOFF_FAILS, DRAW_BACKOFF_S, DRAW_EVERY_S, DRAW_KEEP_S, DRAW_SHARE_OF_BUDGET, READ_KEEP_S, aiDecidesAt, aiDrawOn, aiKeySet, aiLedOn, dailyBudgetUsd } from "./config";
 import { spentToday, type CostRow } from "./cost";
+import type { LivePlace, Told } from "./live";
+import type { Levels, Place } from "./levels";
+import type { ScanAnswer, ScanSetup } from "./scan";
 
 export const AI_TIMEFRAME = "AI";
 export const AI_KIND = "zone";
@@ -66,8 +76,8 @@ export interface ReadPayload {
   status: "reading" | "done" | "shut" | "incomplete";
   retakes?: number;
   note?: string;
-  /** the situations seen at this close (shown and counted; the AI is asked about them from step C) */
-  situations?: { strategy: string; id: string; dir: 1 | -1; stateKey: string; words: string }[];
+  /** the situations seen at this close; `note` = why one was not asked about */
+  situations?: { strategy: string; id: string; dir: 1 | -1; stateKey: string; words: string; note?: string }[];
 }
 
 export type Row<P> = { dedupe_key: string; payload: P | null };
@@ -83,8 +93,8 @@ export async function rowsByKeys<P>(db: SupabaseClient, pair: Market, keys: stri
   return (data ?? []) as Row<P>[];
 }
 
-/** The drawing rows of this market with a close in [from, to], newest first. */
-export async function drawRows(db: SupabaseClient, pair: Market, from: number, to: number, limit = 200): Promise<Row<DrawPayload>[]> {
+/** The drawing and scan rows of this market with a close in [from, to], newest first. */
+export async function hourRows(db: SupabaseClient, pair: Market, from: number, to: number, limit = 200): Promise<Row<DrawPayload | ScanPayload>[]> {
   const { data, error } = await db
     .from("market_state")
     .select("dedupe_key,payload")
@@ -96,11 +106,14 @@ export async function drawRows(db: SupabaseClient, pair: Market, from: number, t
     .order("dedupe_key", { ascending: false })
     .limit(limit);
   if (error) throw new Error(`ai-led drawings: ${error.message}`);
-  return ((data ?? []) as Row<DrawPayload>[]).filter((r) => r.dedupe_key.startsWith(DRAW_PREFIX) && r.payload);
+  return ((data ?? []) as Row<DrawPayload | ScanPayload>[]).filter((r) => r.dedupe_key.startsWith(DRAW_PREFIX) && r.payload);
 }
 
-/** The newest drawing that came out well with a close in [from, to] (the past-moment fallback beyond 24 hours). */
-export async function newestOkDrawing(db: SupabaseClient, pair: Market, from: number, to: number): Promise<Row<DrawPayload> | null> {
+/** …the drawings alone. */
+export const drawRows = async (db: SupabaseClient, pair: Market, from: number, to: number, limit = 200): Promise<Row<DrawPayload>[]> => (await hourRows(db, pair, from, to, limit)).filter((r): r is Row<DrawPayload> => r.payload?.v === 1);
+
+/** The newest drawing (`v` 2: the newest scan) that came out well with a close in [from, to]: beyond the 24 hours read at once. */
+export async function newestOkDrawing<P extends DrawPayload | ScanPayload = DrawPayload>(db: SupabaseClient, pair: Market, from: number, to: number, v: 1 | 2 = 1): Promise<Row<P> | null> {
   const { data, error } = await db
     .from("market_state")
     .select("dedupe_key,payload")
@@ -110,10 +123,11 @@ export async function newestOkDrawing(db: SupabaseClient, pair: Market, from: nu
     .gte("dedupe_key", drawKey(Math.max(0, from)))
     .lte("dedupe_key", drawKey(to))
     .eq("payload->>status", "ok")
+    .eq("payload->>v", String(v))
     .order("dedupe_key", { ascending: false })
     .limit(1);
   if (error) throw new Error(`ai-led drawings: ${error.message}`);
-  return ((data ?? []) as Row<DrawPayload>[])[0] ?? null;
+  return ((data ?? []) as Row<P>[])[0] ?? null;
 }
 
 /** Claims a key by inserting its row: the unique key lets one run through. False when another run has it (or the write failed). */
@@ -155,8 +169,212 @@ export async function pruneRows(db: SupabaseClient, pair: Market, nowSec: number
   return e ? e.message : null;
 }
 
-/** A drawing row as a cost row. */
-export const drawCost = (p: DrawPayload): CostRow => ({ job: "draw", close: p.close, called: p.called, costUsd: p.costUsd, costKnown: p.costKnown });
+/** A drawing or a scan row as a cost row (a scan keeps the sum of its tries, an unknown one at its estimate). */
+export const drawCost = (p: DrawPayload | ScanHead): CostRow => ({ job: "draw", close: p.close, called: p.called, costUsd: p.costUsd, costKnown: p.v === 2 || p.costKnown });
+
+// ───────────── the AI scan (from AI_WATCH_FROM on) ─────────────
+
+export interface ScanPayload {
+  v: 2;
+  version: string;
+  pair: Market;
+  /** the 1-hour close it is about (epoch seconds) */
+  close: number;
+  /** the moment of the last move: the guard of every conditional update */
+  at: string;
+  /** "shut" = no candle closed at that hour */
+  status: "asking" | "ok" | "failed" | "shut";
+  /** tries started */
+  tries: number;
+  /** an AI call was made (or started) */
+  called: boolean;
+  /** US$ of all its tries */
+  costUsd: number;
+  reading?: AiReading;
+  /** the marked places as numbers, for the live row */
+  places?: LivePlace[];
+  /** the 1-hour ATR at that close */
+  atr?: number;
+  setups?: ScanSetup[];
+  /** what was fulfilled or named and is no setup, with the reason */
+  none?: ScanAnswer["none"];
+  /** "due": an A setup waits to be checked against the live price and sent; "done": that has happened */
+  act?: "due" | "done";
+  refused?: string[];
+  /** the calendar's high-impact lines, for the message */
+  news?: string[];
+  model?: string;
+  error?: string;
+  images?: number;
+  seconds?: { read?: number; pictures?: number; ai?: number };
+}
+
+/** The scans of this market with a close in [from, to], the newest first. */
+export const scanRows = async (db: SupabaseClient, pair: Market, from: number, to: number): Promise<ScanPayload[]> => (await hourRows(db, pair, from, to)).map((r) => r.payload!).filter((p): p is ScanPayload => p.v === 2);
+
+/** What the state of the AI and the choice of the reading need of a scan row: the dashboards ask every minute, and a whole row is large. */
+export type ScanHead = Pick<ScanPayload, "v" | "close" | "status" | "tries" | "called" | "costUsd" | "error">;
+export async function scanHeads(db: SupabaseClient, pair: Market, from: number, to: number): Promise<ScanHead[]> {
+  const { data, error } = await db
+    .from("market_state")
+    .select("v:payload->v, close:payload->close, status:payload->>status, tries:payload->tries, called:payload->called, costUsd:payload->costUsd, error:payload->>error")
+    .eq("pair", pair)
+    .eq("timeframe", AI_TIMEFRAME)
+    .eq("kind", AI_KIND)
+    .eq("payload->>v", "2")
+    .gte("dedupe_key", drawKey(Math.max(0, from)))
+    .lte("dedupe_key", drawKey(to))
+    .order("dedupe_key", { ascending: false })
+    .limit(200);
+  if (error) throw new Error(`ai-led scans: ${error.message}`);
+  return (data ?? []) as ScanHead[];
+}
+
+/** The setups of the scans of a market and what was none, the newest first: what the dashboard lists (a whole row is large). */
+export type ScanSetups = Pick<ScanPayload, "close" | "setups" | "none">;
+export async function scanSetups(db: SupabaseClient, pair: Market, from: number, to: number): Promise<ScanSetups[]> {
+  const { data, error } = await db
+    .from("market_state")
+    .select("close:payload->close, setups:payload->setups, none:payload->none")
+    .eq("pair", pair)
+    .eq("timeframe", AI_TIMEFRAME)
+    .eq("kind", AI_KIND)
+    .eq("payload->>v", "2")
+    .gte("dedupe_key", drawKey(Math.max(0, from)))
+    .lte("dedupe_key", drawKey(to))
+    .order("dedupe_key", { ascending: false })
+    .limit(50);
+  if (error) throw new Error(`ai-led setups: ${error.message}`);
+  return (data ?? []) as unknown as ScanSetups[];
+}
+
+export const LIVE_KEY = "ailed:live";
+/** What the AI got ready when price came near a place (lib/ai-led/prepare.ts): for the next scan and the dashboard, never sent. */
+export interface Prepared {
+  /** the moment of the heads-up it belongs to */
+  at: number;
+  /** the places it is about (their ids), and how a sentence names the first */
+  on: string[];
+  name: string;
+  status: "asking" | "ok" | "failed";
+  /** the AI still finds the place good */
+  good?: boolean;
+  words: string;
+  /** its estimate until OpenRouter has said */
+  costUsd: number;
+}
+/** The one small row the every-minute check reads: the places of the last good scan and what was told. */
+export interface LivePayload {
+  v: 1;
+  pair: Market;
+  at: string;
+  /** the close of that scan, and the 1-hour ATR then */
+  scanAt: number;
+  atr: number;
+  /** the trend per chart as the AI read it */
+  trend: AiCharts<AiWay>;
+  places: LivePlace[];
+  told: Told[];
+  /** no heads-up before this moment (after a SETUP message) */
+  quietUntil?: number;
+  /** what the AI got ready, of the last day */
+  prepared?: Prepared[];
+  /** a heads-up Telegram refused for certain: how many times in a row, and when last */
+  refused?: { n: number; at: number };
+}
+export async function liveRow(db: SupabaseClient, pair: Market): Promise<LivePayload | null> {
+  return (await rowsByKeys<LivePayload>(db, pair, [LIVE_KEY]))[0]?.payload ?? null;
+}
+/** The time stamp of the next write of a row: always later than the one it replaces, whatever the clocks of two servers say. */
+export const later = (old: string, nowMs: number) => new Date(Math.max(nowMs, Date.parse(old) + 1 || 0)).toISOString();
+/**
+ * Changes the live row on what it holds NOW: two runs a minute apart, the scan and the AI's preparing all write it, so a
+ * run that loses reads again. `change` gives the new content, or null to leave it. Null = not written.
+ */
+export async function changeLive(db: SupabaseClient, pair: Market, nowMs: number, change: (old: LivePayload) => Partial<LivePayload> | null): Promise<LivePayload | null> {
+  for (let n = 0; n < 4; n++) {
+    const old = await liveRow(db, pair);
+    const patch = old && change(old);
+    if (!old || !patch) return null;
+    const next = { ...old, ...patch, at: later(old.at, nowMs) };
+    if (await moveRow(db, pair, LIVE_KEY, { at: old.at }, next)) return next;
+  }
+  return null;
+}
+/** Writes the live row only if it is still the one this run read (`seen`); null = another run was first. */
+export async function moveLive(db: SupabaseClient, seen: LivePayload, nowMs: number, patch: Partial<LivePayload>): Promise<LivePayload | null> {
+  const next = { ...seen, ...patch, at: later(seen.at, nowMs) };
+  return (await moveRow(db, seen.pair, LIVE_KEY, { at: seen.at }, next)) ? next : null;
+}
+/**
+ * Puts the places of a good scan on the live row. What was told stays (`told` brings it up to the scan's candles), and what
+ * the AI prepared in the last day. False = not written.
+ */
+export async function putPlaces(db: SupabaseClient, p: ScanPayload, nowMs: number, told: (x: Told[]) => Told[] = (x) => x): Promise<boolean> {
+  const t = p.reading!.trend;
+  const now = { scanAt: p.close, atr: p.atr!, trend: { h4: t.h4.way, h1: t.h1.way, m15: t.m15.way }, places: p.places! };
+  if (!(await liveRow(db, p.pair)) && (await claimRow(db, p.pair, LIVE_KEY, { v: 1, pair: p.pair, told: [], ...now, at: new Date(nowMs).toISOString() } satisfies LivePayload)).ok) return true;
+  let newer = false;
+  const put = await changeLive(db, p.pair, nowMs, (old) => ((newer = old.scanAt >= p.close) ? null : { ...now, told: told(old.told), prepared: (old.prepared ?? []).filter((x) => x.at > p.close - 86_400) }));
+  return !!put || newer;
+}
+/** US$ the AI's preparing has cost in the UTC day of `nowSec`. */
+export const preparedCost = (live: Pick<LivePayload, "prepared"> | null, nowSec: number): number => (live?.prepared ?? []).filter((x) => Math.floor(x.at / 86_400) === Math.floor(nowSec / 86_400)).reduce((sum, x) => sum + x.costUsd, 0);
+
+// ───────────── the setup of an hour that is being sent or was ─────────────
+
+export const SETUP_PREFIX = "ailed:setup:";
+export const setupKey = (close: number) => `${SETUP_PREFIX}${key10(close)}`;
+
+export interface SetupPayload {
+  v: 1;
+  version: string;
+  pair: Market;
+  /** the 1-hour close it was found at */
+  close: number;
+  /** the moment of the last move: the guard of every conditional update */
+  at: string;
+  /** "stored": it certainly did not go out and is tried again; "withdrawn": not sent, not counted */
+  status: "sending" | "stored" | "sent" | "withdrawing" | "withdrawn";
+  /** written right before the message leaves */
+  out?: boolean;
+  /** which setup of the scan's list it is */
+  n: number;
+  setup: ScanSetup;
+  place: Place;
+  levels: Extract<Levels, { ok: true }>;
+  /** when that price was quoted (epoch seconds) */
+  priceAt: number;
+  trend: AiCharts<{ way: AiWay }>;
+  news: string[];
+  /** the key of its row in `signals`, and the row's id */
+  variant: string;
+  signalId?: string;
+  notice?: "sent" | "unknown";
+  push?: "sent" | "none";
+  reason?: string;
+}
+/** not settled yet: a later minute goes on with it */
+export const SETUP_GOING: readonly SetupPayload["status"][] = ["sending", "stored", "withdrawing"];
+
+/** The setup rows of a market with a close in [from, to]. */
+export async function setupRows(db: SupabaseClient, pair: Market, from: number, to: number): Promise<SetupPayload[]> {
+  const { data, error } = await db.from("market_state").select("dedupe_key,payload").eq("pair", pair).eq("timeframe", AI_TIMEFRAME).eq("kind", AI_KIND).gte("dedupe_key", setupKey(Math.max(0, from))).lte("dedupe_key", setupKey(to)).limit(200);
+  if (error) throw new Error(`ai-led setups: ${error.message}`);
+  return ((data ?? []) as Row<SetupPayload>[]).map((r) => r.payload).filter((p): p is SetupPayload => !!p);
+}
+/** The setups still followed in a market, whatever their age (`rows` = its open AI rows, when they have been read already). */
+export async function openSetups(db: SupabaseClient, pair: Market, rows?: readonly { variant: string | null }[]): Promise<SetupPayload[]> {
+  let open = rows;
+  if (!open) {
+    const { data, error } = await db.from("signals").select("variant").eq("pair", pair).like("variant", `${AI_KEY_PREFIX}%`).eq("status", "active").is("outcome", null).limit(20);
+    if (error) throw new Error(`open AI setups: ${error.message}`);
+    open = (data ?? []) as { variant: string | null }[];
+  }
+  const closes = open.map((r) => aiKeyCloseOf(r.variant)).filter((x): x is number => x != null);
+  if (!closes.length) return [];
+  return (await rowsByKeys<SetupPayload>(db, pair, [...new Set(closes.map(setupKey))])).map((r) => r.payload!).filter((p) => p && open!.some((r) => r.variant === p.variant));
+}
 
 /** The last drawings failed in a row (newest first, `asking` rows of a run still going left out): the backoff is on until the given moment. */
 export function drawBackoff(rows: DrawPayload[], nowSec: number): { on: boolean; until: number | null; fails: number; error: string | null } {
@@ -222,7 +440,7 @@ export const DECIDE_FAIL_RUN = 3;
  * key; the day's spend of drawings AND decisions against AI_DAILY_USD (at 100 % no decision is asked — "budget
  * reached"; at 60 % drawings stop while decisions go on); AI_DRAW (drawings only: decisions do not depend on it); the
  * last drawings failing in a row, and — where the AI decides — the last decisions asked all without an answer.
- * `decides` = the market's switch has passed (the AI decides its trades now). Pure.
+ * `decides` = the market's switch has passed (the AI analyses it now). Pure.
  */
 export function aiStatusOf(rows: DrawPayload[], nowSec: number, env: Env = process.env, x: { pair?: Market; decisions?: DecisionLite[]; /** in place of the switch (checks) */ decides?: boolean } = {}): { status: AiStatus; why: string | null; decides: boolean } {
   const decides = x.decides ?? (!!x.pair && DECIDE_MARKETS.includes(x.pair) && aiDecidesAt(x.pair, nowSec));
@@ -239,7 +457,7 @@ export function aiStatusOf(rows: DrawPayload[], nowSec: number, env: Env = proce
     if (d.status !== "no-answer") break;
     silent++;
   }
-  if (decides && silent >= DECIDE_FAIL_RUN) return { status: "failing", why: `the last ${silent} AI decisions got no answer${asked[0].reason ? `: ${asked[0].reason}` : ""}`, decides };
+  if (decides && silent >= DECIDE_FAIL_RUN) return { status: "failing", why: `the last ${silent} questions got no answer${asked[0].reason ? `: ${asked[0].reason}` : ""}`, decides };
   if (!aiDrawOn(env)) return { status: "drawings off", why: "AI_DRAW is off", decides };
   const back = drawBackoff(rows, nowSec);
   if (back.fails >= DRAW_BACKOFF_FAILS) return { status: "failing", why: `${back.fails} drawings in a row failed${back.error ? `: ${back.error}` : ""}`, decides };

@@ -88,6 +88,13 @@ export const STRATEGY_KEY_PREFIX: Record<StrategyId, string> = { trend: TREND_KE
 /** Each strategy's name as the owner reads it. */
 export const STRATEGY_NAMES: Record<StrategyId, string> = { trend: "Trend scalp", trendline: "Trendline touch", fibonacci: "Fibonacci retracement" };
 
+/**
+ * The four methods of the AI's analyses: the three above under their old names, and support/resistance & zones ("sr", a
+ * name the database has always allowed). A market has at most one open analysis of each.
+ */
+export const METHOD_IDS = [...STRATEGY_IDS, "sr"] as const;
+export type MethodId = (typeof METHOD_IDS)[number];
+
 /** The strategy that sent a signal, or null for a row of a removed system (or of the old copy: a row with no variant is never ours). */
 export function strategyOf(s: { strategy: string; variant?: string | null }): StrategyId | null {
   for (const id of STRATEGY_IDS) if (s.strategy === id && (s.variant ?? "").startsWith(STRATEGY_KEY_PREFIX[id])) return id;
@@ -124,11 +131,11 @@ export function signalCloseOf(s: { strategy: string; variant?: string | null }):
  * rules row, and the old copy's rows (no variant) are never AI rows.
  */
 export const AI_KEY_PREFIX = "ai:" as const;
-const AI_KEY = /^ai:(\d+):(trend|trendline|fibonacci):([ls])$/;
-/** The strategy an AI trade was decided for, or null for any other row (its name AND its key must match). */
-export function aiStrategyOf(s: { strategy: string; variant?: string | null }): StrategyId | null {
+const AI_KEY = /^ai:(\d+):(trend|trendline|fibonacci|sr):([ls])$/;
+/** The method of an AI analysis, or null for any other row (its name AND its key must match). */
+export function aiStrategyOf(s: { strategy: string; variant?: string | null }): MethodId | null {
   const m = AI_KEY.exec(s.variant ?? "");
-  return m && m[2] === s.strategy ? (m[2] as StrategyId) : null;
+  return m && m[2] === s.strategy ? (m[2] as MethodId) : null;
 }
 /** True for a trade the AI decided. */
 export const isAiSignal = (s: { strategy: string; variant?: string | null }): boolean => aiStrategyOf(s) !== null;
@@ -140,4 +147,4 @@ export function aiKeyCloseOf(variant: string | null | undefined): number | null 
   return m ? Number(m[1]) + 900 : null;
 }
 /** The key of an AI trade: the decision close's 15-minute candle open, the strategy and the side. */
-export const aiVariant = (candleOpen: number, strategy: StrategyId, side: "buy" | "sell"): string => `${AI_KEY_PREFIX}${Math.floor(candleOpen)}:${strategy}:${side === "buy" ? "l" : "s"}`;
+export const aiVariant = (candleOpen: number, strategy: MethodId, side: "buy" | "sell"): string => `${AI_KEY_PREFIX}${Math.floor(candleOpen)}:${strategy}:${side === "buy" ? "l" : "s"}`;

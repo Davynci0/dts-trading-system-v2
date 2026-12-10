@@ -1,5 +1,6 @@
 /**
- * A limit price the AI chose (AI-led design §4.4, step C). It lives only in
+ * An area to watch (AI-led design §4.4; "limit" in the stored names): the idea
+ * counts only if price comes to it in time. It lives only in
  * its decision row ("pending"), never in `signals`, until price reaches it.
  * Each run reads the 1-minute candles from the minute after the decision to
  * the limit's expiry (or now), at most about 60 of them:
@@ -12,7 +13,7 @@
  *    the limit was announced. A fill whose run was cut off is finished by the
  *    next run (finishFill), the stop in the fill minute included;
  *  - the expiry passed without a touch → claim pending → expired, and one
- *    short line "not reached … no trade, not counted" — only if the limit's own
+ *    short update "price did not come to the area" — only if the idea's own
  *    message went out (or may have);
  *  - minute candles still unreadable 6 hours after the expiry → expired "could
  *    not be checked" (no line). The strategy is free again either way.
@@ -32,7 +33,8 @@ export interface LimitDeps {
   nowSec: number;
   /** 1-minute candles with an open in [fromSec, toSec) */
   minutes: (pair: Market, fromSec: number, toSec: number) => Promise<Candle[]>;
-  sendText: (text: string) => Promise<"sent" | "unknown" | "failed">;
+  /** null = nothing is told any more (the hourly AI scan has taken over) */
+  sendText: ((text: string) => Promise<"sent" | "unknown" | "failed">) | null;
   /** ms left in the run */
   left: () => number;
 }
@@ -114,11 +116,11 @@ export async function followPending(db: SupabaseClient, pair: Market, key: strin
   const claim: DecisionPayload = { ...p, at, status: "expired" };
   if (!(await moveRow(db, pair, key, { at: p.at, status: "pending" }, claim))) return null;
   // one short line, only if the limit's own message went out (or may have)
-  if (p.notice !== "sent" && p.notice !== "unknown") {
+  if (!deps.sendText || (p.notice !== "sent" && p.notice !== "unknown")) {
     await moveRow(db, pair, key, { at }, { ...claim, line: "none" });
-    return `${tag}: limit not reached — expired (its message had not gone out: no line)`;
+    return `${tag}: limit not reached — expired (no line)`;
   }
-  const line = deps.left() > 10_000 ? await deps.sendText(notReachedLine({ pair, side: t.side, entry: t.entry, validUntil: t.validUntil })) : "failed";
+  const line = deps.left() > 10_000 ? await deps.sendText(notReachedLine({ pair, strategy: p.strategy, step: p.situation?.step, side: t.side, entry: t.entry, validUntil: t.validUntil })) : "failed";
   await moveRow(db, pair, key, { at }, { ...claim, line });
   return `${tag}: limit not reached — expired, line ${line}`;
 }

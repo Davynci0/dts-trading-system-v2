@@ -7,13 +7,10 @@ import type { Market } from "@/lib/ta/types";
 const noChange = () => () => undefined;
 
 /**
- * Whether the AI decides this market's trades now (its switch moment has passed, AI-led design §2.1). Read from the
- * clock in the browser; the server's first render says "not yet", so the page never disagrees with itself on load.
+ * Whether the AI analyses this market now (its switch moment has passed, AI-led design §2.1). Both switch moments are
+ * in the past since 10 December 2026, so the server's first render and the browser say the same.
  */
 export function useAiDecides(pair: Market): boolean {
-  return useSyncExternalStore(
-    noChange,
-    () => DECIDE_MARKETS.includes(pair) && aiDecidesAt(pair, Date.now() / 1000),
-    () => false
-  );
+  const now = () => DECIDE_MARKETS.includes(pair) && aiDecidesAt(pair, Date.now() / 1000);
+  return useSyncExternalStore(noChange, now, now);
 }

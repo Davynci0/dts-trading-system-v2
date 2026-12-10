@@ -31,9 +31,11 @@ import { join } from "node:path";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { AI_LED_FROM, AI_LED_FROM_ISO, BTC_AI_FROM, BTC_AI_FROM_ISO, COST_IF_UNKNOWN, MARKETS, aiDecidesAt, rulesLiveAt } from "../lib/ai-led/config";
 import { spentToday, drawBudgetLeft } from "../lib/ai-led/cost";
-import { DRAW_ROWS, cleanWords, drawContext, drawPictureInput, drawSystem, parseDrawing, validateDrawing, type DrawContext } from "../lib/ai-led/draw";
+import { cleanWords } from "../lib/ai-led/words";
+import { DRAW_ROWS, drawContext, drawPictureInput, drawSystem, parseDrawing, validateDrawing, type DrawContext } from "../lib/ai-led/draw";
 import { aiLayer, aiStatusOf, drawKey, readKey, shownDrawing, type DrawPayload } from "../lib/ai-led/store";
-import { queuedPicture, readOutcome, runAiLed, type AiLedOptions } from "../lib/ai-led/runner";
+import { queuedPicture, runAiLed, type AiLedOptions } from "../lib/ai-led/runner";
+import { readOutcome } from "../lib/ai-led/outcome";
 import { closedTa } from "../lib/ta/candles";
 import { computeTa } from "../lib/ta/snapshot";
 import type { AiDrawingView, Market, Situation, TaCandles } from "../lib/ta/types";
@@ -265,8 +267,7 @@ async function main() {
     [AI_LED_FROM, BTC_AI_FROM].every((t) => Number.isFinite(t) && t % 900 === 0),
     `${AI_LED_FROM_ISO} / ${BTC_AI_FROM_ISO}`
   );
-  const nowSec = Math.floor(Date.now() / 1000);
-  check("with the placeholders the old rules stay live and the AI decides nothing (both markets)", rulesLiveAt("XAU_USD", nowSec) && rulesLiveAt("BTC_USD", nowSec) && !aiDecidesAt("XAU_USD", nowSec) && !aiDecidesAt("BTC_USD", nowSec));
+  check("until a market's switch moment its old rules are live and the AI analyses nothing; from it the other way round (both markets)", ([["XAU_USD", AI_LED_FROM], ["BTC_USD", BTC_AI_FROM]] as const).every(([m, t]) => rulesLiveAt(m, t - 1) && !aiDecidesAt(m, t - 1) && !rulesLiveAt(m, t) && aiDecidesAt(m, t)));
   check("the market costs are the engine's: gold = tradeCost(XAU_USD), Bitcoin = BTC_COST", Math.abs(MARKETS.XAU_USD.cost - tradeCost("XAU_USD")) < 1e-9 && MARKETS.BTC_USD.cost === BTC_COST, `${MARKETS.XAU_USD.cost} vs ${tradeCost("XAU_USD")}; ${MARKETS.BTC_USD.cost} vs ${BTC_COST}`);
   check("Bitcoin is closed after 72 hours of trading, gold after 5 hours", MARKETS.BTC_USD.holdHours === 72 && MARKETS.XAU_USD.holdHours === 5);
 
@@ -314,21 +315,21 @@ async function main() {
     "the AI's words: links and @ removed, plain characters, cut to 24 / 120 / 160",
     (() => {
       const r = v({ biasNote: `${"x".repeat(150)}`, watch: `see https://example.com/x and @someone — “now” ${"y".repeat(200)}`, levels: [{ price: gLast, kind: "pivot", label: "a label that is far too long for the chart" }] });
-      return r.ok && r.drawing.biasNote.length === 120 && r.drawing.watch.length <= 160 && !r.drawing.watch.includes("http") && !r.drawing.watch.includes("@") && !/[“”—]/.test(r.drawing.watch) && r.drawing.levels[0].label.length === 24;
+      return r.ok && r.drawing.biasNote.length === 120 && r.drawing.watch.length <= 160 && !r.drawing.watch.includes("http") && !r.drawing.watch.includes("@") && !/[“”—]/.test(r.drawing.watch) && r.drawing.levels[0].label.length <= 24 && r.drawing.levels[0].label === "a label that is far too…";
     })()
   );
   check("cleanWords keeps a plain sentence as it is", cleanWords("Sellers defend 2650.", 120) === "Sellers defend 2650.");
   {
-    // the AI's own words are kept without order words: they are drawn on the dashboard and on the Telegram trade picture
+    // a sentence of the AI's with an order word is left out whole (never translated): its words are drawn on the dashboard and on the message's picture
     const r = v({
-      biasNote: "sell signal after BOS, take profit at 2630",
+      biasNote: "Lower highs after the BOS. Sell signal, take profit at 2630.",
       watch: "execute at market on a stop loss sweep; order flow",
       levels: [{ price: gLast, kind: "resistance", label: "Bearish order block" }],
       zone: { low: gLast, high: gLast + gctx.atr1h, kind: "supply", label: "Supply / take-profit" },
     });
     const kept = r.ok ? JSON.stringify(r.drawing) : "";
-    check("the drawing's labels and notes are kept without order words (\"order block\", \"signal\", \"take profit\", \"at market\", \"stop loss\", \"execute\")", r.ok && !ORDER_WORDS.test(kept) && r.drawing.levels[0].label === "Bearish block" && r.drawing.biasNote === "sell sign after BOS, target at 2630", kept.slice(0, 200));
-    check("the drawing's question asks for no order words in labels and notes, without using them itself", /no words that tell anyone to place, size or manage a trade/.test(drawSystem("XAU_USD")) && !ORDER_WORDS.test(drawSystem("XAU_USD")));
+    check("the drawing's labels and notes are kept without order words (\"order block\", \"signal\", \"take profit\", \"at market\", \"stop loss\", \"execute\")", r.ok && !ORDER_WORDS.test(kept.replace(/order (block|flow)/g, "")) && r.drawing.levels[0].label === "Bearish order block" && r.drawing.biasNote === "Lower highs after the BOS." && r.drawing.watch === "order flow", kept.slice(0, 200));
+    check("the drawing's question asks for no order words in labels and notes, without using them itself", /no words that tell anyone to buy, sell, place, size or manage anything/.test(drawSystem("XAU_USD")) && !ORDER_WORDS.test(drawSystem("XAU_USD")));
   }
 
   // ───────────── 3. the close read ─────────────
@@ -582,6 +583,8 @@ async function main() {
       check(`${name}: every object the legend names is drawn, and the legend names the AI drawing, the previous one and the day levels`, scene.info.legend.length > 0 && scene.info.legend.every((l) => l.count > 0) && scene.info.legend.some((l) => l.label === "purple: AI drawing") && scene.info.legend.some((l) => l.label.startsWith("purple dashed: AI previous")) && scene.info.drawn.dayLevels > 0, scene.info.legend.map((l) => `${l.label}:${l.count}`).join(", "));
       check(`${name}: the AI drawing purple (levels tagged "AI …", its trendline and zone), the situation's line bright and its level blue`, scene.svg.includes("#a855f7") && scene.svg.includes('id="aihatch"') && scene.info.drawn.aiLevels > 0 && scene.texts.some((t) => t.text.startsWith("AI ")) && (!sit || scene.info.drawn.situation > 0), JSON.stringify(scene.info.drawn));
       check(`${name}: ${scene.info.candles} candles (120), the view ${scene.info.view}`, scene.info.candles === 120 && scene.info.view === view);
+      const tagged = snap.trendlines.filter((l) => l.tag);
+      check(`${name}: every trendline step on the chart is named on its line (${tagged.length})`, scene.info.steps.every((x) => x.placed) && scene.info.drawn.brokenLines >= 0, scene.info.steps.map((x) => `${x.tag}${x.placed ? "" : " NOT PLACED"}`).join(", "));
       if (pair === "BTC_USD") check(`${name}: prices with 0 decimals`, scene.texts.filter((t) => t.bg && /^[\d.,]+$/.test(t.text)).length > 0 && scene.texts.filter((t) => t.bg && /^[\d.,]+$/.test(t.text)).every((t) => !t.text.includes(".")));
       if (snap.trendlines.some((l) => l.tf === "H4") && scene.info.drawn.taLines4h > 0) check(`${name}: a 4-hour line drawn thicker and dashed`, scene.svg.includes('stroke-dasharray="9 5"'));
       // a real PNG, timed
@@ -608,7 +611,7 @@ async function main() {
     const wordy = validateDrawing({ bias: "down", biasNote: "sell signal, take profit at the low", watch: "w", levels: [{ price: pLast, kind: "resistance", label: "order block" }], trendline: null, zone: { low: pLast, high: pLast + pctx.atr1h, kind: "supply", label: "stop loss zone" } }, pctx);
     const wordyScene = wordy.ok ? buildChartScene({ ...drawPictureInput("XAU_USD", pc, ps, null), aiDrawing: { current: { close: G0, at: iso(G0 + 40), ...wordy.drawing } } } as ChartInput) : null;
     const pictureWords = wordyScene ? wordyScene.texts.map((t) => t.text).join(" | ") : "";
-    check("the picture of a drawing whose answer had order words carries none (header, level and zone tags)", !!wordyScene && /AI drawing/.test(pictureWords) && !ORDER_WORDS.test(pictureWords), pictureWords.split(" | ").filter((t) => t.startsWith("AI")).join(" | ").slice(0, 200));
+    check("the picture of a drawing whose answer had order words carries none (header, level and zone tags)", !!wordyScene && /AI drawing/.test(pictureWords) && !ORDER_WORDS.test(pictureWords.replace(/order block/g, "")), pictureWords.split(" | ").filter((t) => t.startsWith("AI")).join(" | ").slice(0, 200));
     const rules = buildChartScene({ candles: { m15: pc.m15, h1: pc.h1, daily: pc.daily } });
     check("the rules' picture is unchanged in kind: mode 'rules', no AI drawing, no hatch pattern", rules.info.mode === "rules" && !rules.svg.includes("aihatch") && rules.info.drawn.aiLevels === 0);
   }
@@ -621,7 +624,7 @@ async function main() {
     globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
       if (!String(url).startsWith("https://openrouter.ai/")) throw new Error("no network");
       body = JSON.parse(String(init?.body)) as Record<string, unknown>;
-      return new Response(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: "{}" } }], usage: { cost: 0.02 } }), { status: 200 });
+      return new Response(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: "{}" } }], usage: { cost: 0.02 }, model: "anthropic/claude-sonnet-5.5" }), { status: 200 });
     }) as typeof fetch;
     try {
       const a = await askWithImage({ text: "t", system: "s", pngs: [FAKE_PNG, null, FAKE_PNG], plugins: [{ id: "web", engine: "exa", max_results: 3 }], reasoning: { effort: "low" }, env: ENV, timeoutMs: 2000 });

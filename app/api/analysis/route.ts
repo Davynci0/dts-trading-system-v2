@@ -11,9 +11,9 @@ import { fibStateAt } from "@/lib/analysis/fibonacci";
 import { anchorIdOf, fibOutOf, openFibsOf, openLinesOf, trendlineOut } from "@/lib/display/strategyRead";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { computeTa, withoutCandles } from "@/lib/ta/snapshot";
-import { TA_HISTORY } from "@/lib/ta/candles";
+import { splitM15, TA_HISTORY, TA_M15_READ } from "@/lib/ta/candles";
 import type { TaSnapshot } from "@/lib/ta/types";
-import { aiLayerWithAnswers } from "@/lib/ai-led/decisions";
+import { aiLayerWithAnswers, followedLines } from "@/lib/ai-led/decisions";
 
 export const maxDuration = 60;
 
@@ -62,12 +62,15 @@ export async function GET(req: NextRequest) {
 
   try {
     // the read always uses the scanner's own window, however few candles the chart asked for
-    const [fetched, h4View] = await Promise.all([
-      fetchScanCandles(instrument, to, Math.max(count, SCAN_HISTORY.m15)),
+    const [read, h4View] = await Promise.all([
+      // more 15-minute candles than the chart or the rules use: the older ones are for the touches of the trendlines (lib/ta/candles.ts)
+      fetchScanCandles(instrument, to, TA_M15_READ),
       // the 4-hour chart shows more candles than the rules read, and the drawings' 4-hour trendlines need 700 of them
       // (lib/ta/candles.ts) — one read for both, whatever the view
       fetchCandles({ instrument, granularity: "H4", count: TA_HISTORY.XAU_USD.h4, to }).catch(() => [] as Candle[]),
     ]);
+    const m15All = to ? closedCandles(read.m15, 900, toMs / 1000) : read.m15;
+    const fetched = { ...read, m15: m15All.slice(-Math.max(count, SCAN_HISTORY.m15)) };
     // the 4-hour candles the rules read: the scanner's own window (its structure is what the trendline and Fibonacci setups trade with)
     const h4All = fetched.h4;
     // asked for a past moment, the data feed also returns the 1-hour and daily candles that were still forming then —
@@ -174,9 +177,12 @@ export async function GET(req: NextRequest) {
     // its candles are the ones above, so they are not sent twice
     let ta: Omit<TaSnapshot, "candles"> | null = null;
     if (instrument === "XAU_USD" && data.m15.length > 0) {
-      ta = withoutCandles(computeTa("XAU_USD", view, { m15: data.m15.slice(-TA_HISTORY.XAU_USD.m15), h1: data.h1, daily: data.daily, h4: h4Shown }));
+      // the line behind an open trendline idea stays on the chart until the idea ends (live chart only)
+      const follow = to ? new Set<string>() : await followedLines(createAdminClient(), "XAU_USD");
+      const closed = { ...splitM15("XAU_USD", m15All), h1: data.h1, daily: data.daily, h4: h4Shown };
+      ta = withoutCandles(computeTa("XAU_USD", view, closed, { follow }));
       // the AI's own drawing shown at this moment (never one made after `to`), and the AI's state now
-      ta.ai = await aiLayerWithAnswers(createAdminClient(), "XAU_USD", { moment: Math.floor((to ? toMs : Date.now()) / 1000), past: !!to, m15: data.m15 });
+      ta.ai = await aiLayerWithAnswers(createAdminClient(), "XAU_USD", { moment: Math.floor((to ? toMs : Date.now()) / 1000), past: !!to, m15: data.m15, candles: closed, view });
     }
     return NextResponse.json({ candles, view, trend, trendline, fib, openDrawings, emas, structure, context, ta, build: process.env.APP_BUILD ?? null, asOf: to ?? null });
   } catch (e) {

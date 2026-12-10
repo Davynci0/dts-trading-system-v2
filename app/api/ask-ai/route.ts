@@ -1,13 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { isAuthorizedMutation } from "@/lib/apiGuard";
 import { claimAskAi } from "@/lib/ai/askLimit";
-import { askSuggestion } from "@/lib/ai/suggest";
-import { loadChartCandles, readOf } from "@/lib/chart-image";
-import { geminiAnalyze } from "@/lib/vision/gemini";
+import { askWithImage } from "@/lib/vision/openrouter";
 import { askAiPrompt } from "@/lib/vision/prompts";
+import { aiWords } from "@/lib/ai-led/words";
 import { createAdminClient } from "@/lib/supabase/admin";
 
-/** the AI may take up to 35 seconds to answer a suggestion, after the candles are read */
+/** the AI may take a while to answer */
 export const maxDuration = 60;
 
 /**
@@ -27,14 +26,10 @@ function tooMany(who: string): boolean {
 }
 
 /**
- * POST /api/ask-ai  { imageBase64: string (PNG, no data: prefix), question?: string, mode?: "read" | "suggest" }
- * Manual "Ask AI" (Section 6, use #2): the browser sends whatever is currently
- * on the chart; the response is advisory only.
- *   - "read" (the default): a short read of the chart, with the owner's question if any.
- *   - "suggest": the question the hourly AI suggestion asks (lib/ai/suggest.ts) — the
- *     screenshot, the 15-minute candles and the rules' read — answered as a setup and
- *     checked by the same rules in code, or "no setup now" with the reasons. Nothing is
- *     sent to Telegram and nothing is stored.
+ * POST /api/ask-ai  { imageBase64: string (PNG, no data: prefix), question?: string }
+ * The dashboard's "Ask AI": the browser sends whatever is on the chart now and gets a short read of it, with the
+ * owner's question if any. Analysis only: nothing is sent to Telegram and nothing is stored. (The old "Suggest a
+ * setup" mode was removed on 10 December 2026.)
  * Only from the dashboard itself (same origin) or with the scheduler's key; rate limited per minute
  * on each server instance, and at most ASK_AI_PER_DAY questions a UTC day in all (lib/ai/askLimit.ts).
  */
@@ -43,7 +38,6 @@ export async function POST(req: NextRequest) {
   const body = (await req.json().catch(() => null)) as {
     imageBase64?: string;
     question?: string;
-    mode?: string;
   } | null;
 
   if (!body?.imageBase64) {
@@ -58,38 +52,10 @@ export async function POST(req: NextRequest) {
   const claim = await claimAskAi(createAdminClient());
   if (!claim.ok) return NextResponse.json({ error: claim.reason }, { status: claim.status, ...(claim.status === 429 ? { headers: { "Retry-After": "3600" } } : {}) });
 
-  if (body.mode === "suggest") {
-    try {
-      const candles = await loadChartCandles("XAU_USD");
-      const read = readOf(candles, "XAU_USD");
-      if (!read) return NextResponse.json({ error: "Too little history for a read of the 15-minute chart." }, { status: 502 });
-      const r = await askSuggestion({ read, candles, imageBase64: body.imageBase64, screenshot: true });
-      const last = candles.m15[candles.m15.length - 1];
-      return NextResponse.json({
-        suggestion: r.checked?.ok ? { ...r.checked.suggestion, ratio: r.checked.ratio, riskAtr: r.checked.riskAtr } : null,
-        // a setup the AI gave that failed the checks in code, with the reason
-        rejected:
-          r.answer?.suggest && r.checked && !r.checked.ok
-            ? { reason: r.checked.reason, side: String(r.answer.side).slice(0, 8), entry: r.answer.entry, stop: r.answer.stop, target: r.answer.target, why: r.answer.why }
-            : null,
-        noSetup: r.answer && !r.answer.suggest ? { why: r.answer.why } : null,
-        unreadable: r.answer == null,
-        close: last?.close ?? null,
-        closedAt: last ? last.time + 900 : null,
-        dailyTrend: read.dailyTrend,
-        costUsd: r.costUsd ?? null,
-      });
-    } catch (e) {
-      return NextResponse.json({ error: (e as Error).message.slice(0, 200) }, { status: 502 });
-    }
-  }
-
   try {
-    const analysis = await geminiAnalyze({
-      prompt: askAiPrompt(body.question),
-      imageBase64: body.imageBase64,
-    });
-    return NextResponse.json({ analysis });
+    const { text: analysis } = await askWithImage({ text: askAiPrompt(body.question), imageBase64: body.imageBase64, maxTokens: 3000, timeoutMs: 50_000, title: "DTS Ask AI" });
+    // the same filter as everything the AI writes for the owner: a sentence that tells him to act is left out
+    return NextResponse.json({ analysis: aiWords(analysis, 1500) || "The answer was not plain analysis and was left out. Ask again." });
   } catch (e) {
     return NextResponse.json({ error: (e as Error).message }, { status: 502 });
   }

@@ -54,7 +54,7 @@ const M15 = 900;
 const H1 = 3600;
 const isoT = (t: number) => new Date(t * 1000).toISOString().slice(0, 16) + "Z";
 /** what a message must never say (verify-trend's ORDER_WORDS, plus "order") */
-const ORDER_WORDS = /\b(signal|at market|stop loss|take profit|close the trade|move the stop|execute|order)\b|\bsize:/i;
+const ORDER_WORDS = /\b(signal|at market|stop[- ]loss|take[- ]profit|close the trade|move (the|your) stop|execute|order|buy|sell|trades?|entry|limit|risking)\b|\bsize:|% of the account/i;
 const src = (f: string) => readFileSync(f, "utf8");
 const STEP_D = ".cache/research-2026-12-09/ai-led/stepD";
 const RECORDED = `${STEP_D}/btc-route-candles-2026-12-09T0800Z.json`;
@@ -236,7 +236,7 @@ async function main() {
   check("a recorded Bitcoin rule trade to replay was found", !!T, T ? `${isoT(T.entryTime)} ${T.direction} ${Math.round(T.entry)} → ${T.outcome} ${isoT(T.exitTime)}${T.lockTime ? `, lock ${isoT(T.lockTime)}` : ""}` : "none");
   if (T) {
     const mine = (msgs: { at: number; text: string }[]) => msgs.filter((m) => m.text.includes(dollars(T.entry)));
-    const kinds = (msgs: { at: number; text: string }[]) => mine(msgs).map((m) => (m.text.includes("new trade") ? "open" : m.text.includes("MOVE YOUR STOP") ? "lock" : "close"));
+    const kinds = (msgs: { at: number; text: string }[]) => mine(msgs).map((m) => (m.text.includes("new trade") ? "open" : m.text.startsWith("🔒") ? "lock" : "close"));
     const replay = async (from: number, to: number, step: number, aiFrom: number | undefined) => {
       const { db } = fakeDb();
       const msgs: { at: number; text: string }[] = [];
@@ -253,7 +253,7 @@ async function main() {
     check("with the placeholder the rule trade is announced, its stop move and close sent, as before", JSON.stringify(kinds(before.msgs)) === JSON.stringify(expected), kinds(before.msgs).join(", "));
     // the switch a quarter-hour after the trade began: announced before it, so it is followed to its end
     const after = await replay(T.entryTime - 600, Math.min(END, T.exitTime + 1800), 600, T.entryTime + M15);
-    check("a rule trade that began before BTC_AI_FROM keeps its messages after the switch: new trade, stop move, close (each once)", JSON.stringify(kinds(after.msgs)) === JSON.stringify(expected), kinds(after.msgs).join(", "));
+    check("a rule trade that began before BTC_AI_FROM keeps its updates after the switch, each once and in analysis words", JSON.stringify(kinds(after.msgs)) === JSON.stringify(expected) && mine(after.msgs).slice(1).every((m) => /^(🔒|✅|❌) Bitcoin update \(old rules, leaned (up|down) from \$/.test(m.text) && !ORDER_WORDS.test(m.text)), kinds(after.msgs).join(", "));
     // the switch at the trade's start: never announced, and no reads every minute for it
     const at = await replay(T.entryTime - 600, T.entryTime + 4 * H1, 120, T.entryTime);
     const was = await replay(T.entryTime - 600, T.entryTime + 4 * H1, 120, undefined);
@@ -310,17 +310,16 @@ async function main() {
     );
     const page = src("components/BtcDashboard.tsx");
     check(
-      "after the switch the page shows the AI: its drawing, three strategy panels, its trades on the chart and the Bitcoin feed",
+      "the page shows the AI analysis: its drawing, one panel per method, its ideas on the chart and the Bitcoin feed",
       page.includes('useAiDecides("BTC_USD")') && page.includes("<AiStrategyPanel") && page.includes('pair="BTC_USD"') && page.includes('<SignalFeed pair="BTC_USD"') && page.includes("/api/ai-led?pair=BTC_USD") && page.includes("aiStrategyOf(s)") && page.includes("<AiDrawingCard")
     );
     check(
-      "the old rules are labelled as such: sent to Telegram until the switch, not live since; their backtest is not what is live; only trades announced before it on the chart",
-      page.includes("Old rules (4-hour day-break) — sent to Telegram until") && page.includes("Backtest of the old rules — not what is live") && page.includes("t.entryTime < rulesUntil") && page.includes("btcTradeSent(open)") && page.includes("stopNow: openStopNow")
+      "the old rules are folded as history, not used for the analysis: their backtest, their results, only what was announced before the switch on the chart; one still open is said to be followed",
+      page.includes("<summary className=\"cursor-pointer text-xs text-neutral-400\">Old rules (history, not used for the analysis)</summary>") && page.includes("Backtest of the old rules") && page.includes("t.entryTime < rulesUntil") && page.includes("btcTradeSent(open)") && page.includes("wrongNow: openStopNow") && page.includes("Still followed: leaned") && !/nextLevel|Sells only|Buys only|trades are only taken/.test(page)
     );
-    check("…and an old rule trade still open beside an AI trade is explained", page.includes("a different strategy"));
     const feed = src("components/SignalFeed.tsx");
     check("the feed takes a market: Bitcoin's rows and answers on the Bitcoin page, gold's on the gold page", feed.includes('pair = "XAU_USD"') && feed.includes("/api/ai-led?pair=${pair}&days=1") && feed.includes("switchWords(pair)"));
-    check("the README has the Bitcoin AI section, no tested results for the AI", /## .*Bitcoin.*AI|Bitcoin AI trades/.test(src("README.md")) && /BTC_AI_FROM/.test(src("README.md")) && !/15[- ]year/i.test(src("README.md")));
+    check("the README has the Bitcoin AI section, no tested results for the AI", /^### Bitcoin$/m.test(src("README.md")) && /BTC_AI_FROM/.test(src("README.md")) && !/15[- ]year/i.test(src("README.md")));
   }
 
   // ───────────── 5. Bitcoin AI trades ─────────────
@@ -341,7 +340,7 @@ async function main() {
       const risk = Math.abs(stop - price);
       if (risk < min || risk > max) continue;
       const target = Math.round(side === "sell" ? price - 2 * risk : price + 2 * risk);
-      return { trade: true, direction: side, entryType: "market", entry: price, stop, target, stopWhy: "beyond the swing", for: ["structure"], against: ["the 4-hour trend"], risk: "a close beyond the swing", riskPct: 0.5, confidence: "medium" };
+      return { worth: true, leans: side === "sell" ? "down" : "up", from: "now", price, wrongAt: stop, target, wrongWhy: "beyond the swing", for: ["structure"], against: ["the 4-hour trend"], risk: "a close beyond the swing", confidence: "medium" };
     }
     return null;
   };
@@ -362,9 +361,10 @@ async function main() {
   check("a recorded Bitcoin close was found where the stand-in AI can give a trade the checks pass", C > 0, C ? isoT(C) : "none");
   if (!C) return;
   const mkAnswer = (q: ImageQuestion, nowSec: number, kind: "trade" | "no" = "trade"): string => {
-    const side = /THE SITUATION \([^,]+, (buy|sell) side/.exec(q.text)?.[1] as "buy" | "sell";
+    const way = /THE SITUATION \([^,]+, leans (up|down)/.exec(q.text)?.[1];
+    const side = way === "up" ? "buy" : way === "down" ? "sell" : null;
     const t = kind === "trade" && side ? planTrade(nowSec, side) : null;
-    return JSON.stringify(t ?? { trade: false, why: ["no rejection yet"], watchFor: "a rejection", askAgainIf: null });
+    return JSON.stringify(t ?? { worth: false, why: ["no rejection yet"], watchFor: "a rejection", askAgainIf: null });
   };
   const harness = (f: ReturnType<typeof fakeDb>, at: number, answer: (q: ImageQuestion) => ImageAnswer, out: Outbox, extra: Partial<AiLedOptions> = {}): AiLedOptions => ({
     mode: "watch",
@@ -390,7 +390,7 @@ async function main() {
     const f = fakeDb();
     const out = outbox();
     await runAiLed(f.db, { ...harness(f, C + 40, () => asAnswer("{}"), out), aiFrom: undefined });
-    check("with the placeholder Bitcoin decides nothing: nothing queued, no AI call", f.decisions("BTC_USD").length === 0 && out.asks.length === 0);
+    check("before its switch Bitcoin is not analysed: nothing queued, no AI call", f.decisions("BTC_USD").length === 0 && out.asks.length === 0);
   }
   const f = fakeDb();
   const out = outbox();
@@ -405,7 +405,7 @@ async function main() {
   await runAiLed(f.db, harness(f, C + 100, (q) => asAnswer(mkAnswer(q, C + 100)), out));
   const d1 = f.decisions("BTC_USD").find((d) => d.p.strategy === first.strategy)!.p;
   const row = f.tables.signals.find((r) => r.pair === "BTC_USD" && isAiSignal(r as { strategy: string; variant: string }));
-  check("one decision asked, for BTC/USD, three pictures, whole-dollar bounds, 72 hours of trading", out.asks.length === 1 && out.asks[0].pngs?.length === 3 && !!out.asks[0].system?.includes("for BTC/USD") && !!out.asks[0].system?.includes("72 hours of trading") && /stop distance from the entry: \$[\d,]+ to \$[\d,]+/.test(out.asks[0].text), `${d1.status}${d1.reason ? `: ${d1.reason}` : ""}`);
+  check("one decision asked, for BTC/USD, three pictures, whole-dollar bounds, 72 hours of trading", out.asks.length === 1 && out.asks[0].pngs?.length === 3 && !!out.asks[0].system?.includes("for BTC/USD") && !!out.asks[0].system?.includes("72 hours of open market") && /distance from the start price to the wrong level: \$[\d,]+ to \$[\d,]+/.test(out.asks[0].text), `${d1.status}${d1.reason ? `: ${d1.reason}` : ""}`);
   check(
     "the Bitcoin trade is stored as its own row beside the gold one with the same key: pair BTC_USD, no profit lock, 288 bars, created at the next whole minute",
     d1.status === "trade" && !!row && row.id !== "gold-same-key" && row.variant === variant && f.tables.signals.filter((r) => r.variant === variant).length === 2 && aiStrategyOf(row as { strategy: string; variant: string }) === first.strategy && strategyOf(row as { strategy: string; variant: string }) === null && lockOf(String(row.tp_basis)) === null && holdBarsOf(String(row.tp_basis)) === 288 && Date.parse(String(row.created_at)) / 1000 === Math.ceil((C + 100) / 60) * 60 && d1.signalId === row.id,
@@ -413,11 +413,11 @@ async function main() {
   );
   const cap = out.photos[0]?.caption ?? "";
   check(
-    "ONE message: BTC/USD in $ and R, the code's level, the AI's % risk, 72 hours of trading, no order words, the no-track-record line",
-    out.photos.length === 1 && out.texts.length === 0 && cap.startsWith(`🤖 AI TRADE · BTC/USD ${side.toUpperCase()}`) && /Stop [\d,]+ · \$[\d,]+ — (above|below) the .* · AI suggests risking 0\.5 % of the account/.test(cap) && /Target [\d,]+ · \$[\d,]+ · 1:2\.0/.test(cap) && cap.includes("Closed after 72 hours of trading if neither is hit") && !cap.includes("pips") && !ORDER_WORDS.test(cap) && cap.includes("no track record, no backtest"),
+    "ONE message: Bitcoin in $, the code's level, the target at 1:2, no order words, the no-track-record line",
+    out.photos.length === 1 && out.texts.length === 0 && cap.startsWith(`🤖 AI ANALYSIS · Bitcoin · leans ${side === "buy" ? "up" : "down"}\n`) && /\nWrong (above|below) [\d,]+ \(\$[\d,]+ away, just past the .*\)\n/.test(cap) && /\nPossible target [\d,]+ \(\$[\d,]+, 1:2\)\n/.test(cap) && !cap.includes("pips") && !ORDER_WORDS.test(cap) && cap.endsWith("Analysis only, no track record. You decide."),
     cap.split("\n").slice(0, 4).join(" | ")
   );
-  check("ONE calm phone notice, opening the live Bitcoin page (where the open AI trade is drawn)", out.pushes.length === 1 && /^AI trade — Bitcoin/.test(out.pushes[0].title) && out.pushes[0].url === "/btc" && !ORDER_WORDS.test(out.pushes[0].body), `${out.pushes[0]?.title} → ${out.pushes[0]?.url}`);
+  check("ONE calm phone notice, opening the live Bitcoin page (where the open AI trade is drawn)", out.pushes.length === 1 && /^Bitcoin analysis: leans (up|down)$/.test(out.pushes[0].title) && out.pushes[0].url === "/btc" && !ORDER_WORDS.test(out.pushes[0].body), `${out.pushes[0]?.title} → ${out.pushes[0]?.url}`);
   // the next runs: the other situations; no-trade sends nothing
   for (let k = 0; k < 3; k++) await runAiLed(f.db, harness(f, C + 160 + 60 * k, (q) => asAnswer(mkAnswer(q, C + 160, "no")), out));
   check("'no trade' on the other Bitcoin situations sends nothing", out.photos.length === 1 && out.texts.length === 0 && out.pushes.length === 1);
@@ -428,10 +428,10 @@ async function main() {
     await runAiLed(f.db, harness(f, C + 5 * 86400 + 300, () => asAnswer("{}"), out));
     await runAiLed(f.db, harness(f, C + 5 * 86400 + 360, () => asAnswer("{}"), out));
     const line = out.texts[0] ?? "";
-    check("when it ends, ONE close line in $ and R: closed after 72 hours of trading", out.texts.length === 1 && line.startsWith(`⏱ BTC/USD ${side.toUpperCase()} (`) && line.includes("closed after 72 hours of trading at") && /\+0\.4R \(\+\$[\d,]+\)/.test(line) && !ORDER_WORDS.test(line), line);
+    check("when it ends, ONE update in $ and R: neither level within 72 h of open market", out.texts.length === 1 && line.startsWith("⏱ Bitcoin update · ") && line.includes(": neither level within 72 h of open market. Price ") && /\$[\d,]+ its way \(\+0\.4R\)\.$/.test(line) && !ORDER_WORDS.test(line), line);
     check("the gold row with the same key was never touched", f.tables.signals.find((r) => r.id === "gold-same-key")!.outcome === null);
     const sample = closeLine({ pair: "BTC_USD", strategy: "trendline", direction: "long", entry: 92000, outcome: "win", outcome_r: 3, outcome_price: 95300, take_profit: 95300, enteredAt: 0, endedAt: 30 * H1 });
-    check("a Bitcoin target line: \"target reached 95,300: +3.0R (+$3,300), held 30 h\"", sample === "✅ BTC/USD BUY (Trendline touch, AI) — target reached 95,300: +3.0R (+$3,300), held 30 h", sample);
+    check("a Bitcoin update at the target level", sample === "✅ Bitcoin update · trendline (leaned up): reached the target level 95,300 after 30 h. Price went $3,300 its way (+3.0R).", sample);
   }
 
   // ───────────── 6. one key, two markets ─────────────

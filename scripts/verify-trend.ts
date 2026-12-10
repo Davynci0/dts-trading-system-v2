@@ -11,18 +11,20 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import crypto from "node:crypto";
-import { ALARM_REPEATS, encryptPayload, generateVapidKeys, setupNotice, tradeAlarm, vapidHeader } from "../lib/push";
+import { analysisNotice, encryptPayload, generateVapidKeys, setupNotice, vapidHeader } from "../lib/push";
 import { SEND_ATTEMPTS, SEND_TIMEOUT_MS, sendSetupAlert, setupMessage, type SetupNote } from "../lib/telegram";
 import { describeSetup } from "../lib/analysis/describe";
 import { closedCandles, pastRead } from "../lib/analysis/execution";
 import { chartPath, SITE_URL } from "../lib/site";
 import { recordEnd, RECORD_END_WORDS } from "../lib/analysis/record";
 import { confirmedOfRow, GRADE_A_CONFIRMATIONS, GRADE_TEST, gradeOfRow, gradeRate, gradeSentence, gradeTested, setupGrade } from "../lib/analysis/grade";
-import { askReview, parseReview, REVIEW_MODEL_DEFAULT, REVIEW_SYSTEM, reviewAvailable, reviewMessage, reviewNote, reviewPrompt, reviewSetup, type ReviewResult } from "../lib/ai/review";
+import { askReview, parseReview, REVIEW_SYSTEM, reviewAvailable, reviewMessage, reviewNote, reviewPrompt, reviewSetup, type ReviewResult } from "../lib/ai/review";
+import { AI_MODEL } from "../lib/vision/openrouter";
+import { LAYERS } from "../components/chartLayers";
 import type { MeterReading } from "../lib/analysis/meter";
 import { FEED_START } from "../lib/fresh";
 import { BTC_NOTICES_FROM, btcStopNow, btcTradeSent } from "../components/btcTrade";
-import { autoConfig, levelsFrom, lostToday, lotsFor, newYorkDayStart, readPosition, strategyIdOf } from "../lib/autotrade";
+
 import {
   buildTrendSeries,
   readStructure,
@@ -822,14 +824,13 @@ console.log("\nsend rules");
     check(`the meter looks back ${TREND_METER_DAYS} days and needs ${TREND_METER_MIN_TRADES} closed trades`, meterOf(ledger).at(104 * D).days === TREND_METER_DAYS && meterOf(ledger.slice(0, TREND_METER_MIN_TRADES - 1).map((x) => ({ ...x, r: 1 }))).at(104 * D).late === false);
   }
 
-  // ── the phone alarm (lib/push.ts) ──
+  // ── the phone notice (lib/push.ts) ──
   {
     const device = crypto.createECDH("prime256v1");
     device.generateKeys();
     const auth = crypto.randomBytes(16);
     const sub = { endpoint: "https://push.example.com/send/abc", p256dh: device.getPublicKey().toString("base64url"), auth: auth.toString("base64url") };
-    const trade = { id: "00000000-0000-4000-8000-000000000001", direction: "short" as const, entry: 4000, stop_loss: 4010, take_profit: 3970, tp_basis: `3 × the risk; ${lockSentence(LATE_LOCK)} (3990.00)` };
-    const message = Buffer.from(JSON.stringify(tradeAlarm(trade, 2)));
+    const message = Buffer.from(JSON.stringify(analysisNotice({ id: "00000000-0000-4000-8000-000000000001", title: "Gold analysis: leans down", body: "Trendline REJECTION at the falling 1-hour line.", closedAt: 1_796_716_800 })));
     const body = encryptPayload(sub, message);
     // read it back the way the phone does (RFC 8291)
     const salt = body.subarray(0, 16);
@@ -839,37 +840,17 @@ console.log("\nsend rules");
     const opener = crypto.createDecipheriv("aes-128-gcm", Buffer.from(crypto.hkdfSync("sha256", ikm, salt, Buffer.from("Content-Encoding: aes128gcm\0"), 16)), Buffer.from(crypto.hkdfSync("sha256", ikm, salt, Buffer.from("Content-Encoding: nonce\0"), 12)));
     opener.setAuthTag(sealed.subarray(sealed.length - 16));
     const plain = Buffer.concat([opener.update(sealed.subarray(0, sealed.length - 16)), opener.final()]);
-    check("an alarm encrypted for a phone is read back on it unchanged, and a second one is sealed differently", body.readUInt32BE(16) === 4096 && body[20] === 65 && plain[plain.length - 1] === 2 && plain.subarray(0, plain.length - 1).equals(message) && !encryptPayload(sub, message).equals(body));
+    check("a notice encrypted for a phone is read back on it unchanged, and a second one is sealed differently", body.readUInt32BE(16) === 4096 && body[20] === 65 && plain[plain.length - 1] === 2 && plain.subarray(0, plain.length - 1).equals(message) && !encryptPayload(sub, message).equals(body));
     const keys = generateVapidKeys();
     const m = /^vapid t=([^,]+), k=(.+)$/.exec(vapidHeader(sub.endpoint, keys, 1_800_000_000_000))!;
     const [h, c, sig] = m[1].split(".");
     const pub = Buffer.from(m[2], "base64url");
     const claims = JSON.parse(Buffer.from(c, "base64url").toString()) as { aud: string; exp: number; sub: string };
     const publicKey = crypto.createPublicKey({ key: { kty: "EC", crv: "P-256", x: pub.subarray(1, 33).toString("base64url"), y: pub.subarray(33).toString("base64url") }, format: "jwk" });
-    check("the push service can check who sent the alarm: signed for that service, for twelve hours", m[2] === keys.publicKey && pub.length === 65 && Buffer.from(keys.privateKey, "base64url").length === 32 && claims.aud === "https://push.example.com" && claims.exp === 1_800_000_000 + 12 * 3600 && /^https:/.test(claims.sub) && crypto.verify("sha256", Buffer.from(`${h}.${c}`), { key: publicKey, dsaEncoding: "ieee-p1363" }, Buffer.from(sig, "base64url")));
-    const first = tradeAlarm(trade, 1);
-    const second = tradeAlarm({ ...trade, direction: "long", tp_basis: `3 × the risk; ${lockSentence(FAST_LOCK)} (4004.00)` }, 2);
-    check("the alarm says the side, the three prices and which stop; a repeat is numbered and replaces the one before", first.title.includes("SELL") && !first.title.includes("/") && first.body.includes("4000.00") && first.body.includes("4010.00") && first.body.includes("3970.00") && first.body.includes("+1R") && second.title.includes(`(2/${ALARM_REPEATS})`) && second.title.includes("BUY") && second.body.includes("+0.4R") && first.tag === second.tag && first.signalId === trade.id);
+    check("the push service can check who sent the notice: signed for that service, for twelve hours", m[2] === keys.publicKey && pub.length === 65 && Buffer.from(keys.privateKey, "base64url").length === 32 && claims.aud === "https://push.example.com" && claims.exp === 1_800_000_000 + 12 * 3600 && /^https:/.test(claims.sub) && crypto.verify("sha256", Buffer.from(`${h}.${c}`), { key: publicKey, dsaEncoding: "ieee-p1363" }, Buffer.from(sig, "base64url")));
     check("the fresh start is a moment after the last trade before it and before any trade of the new record", Date.parse(FEED_START) > Date.parse("2026-11-27T01:45:22Z") && Date.parse(FEED_START) <= Date.parse("2026-11-30T12:00:00Z"));
   }
 
-  // ── auto-execution (lib/autotrade.ts): off unless every setting is there ──
-  {
-    const env = { AUTOTRADE: "on", TRADELOCKER_EMAIL: "a@b.c", TRADELOCKER_PASSWORD: "x", TRADELOCKER_SERVER: "S", TRADELOCKER_ACCOUNT: "123", AUTOTRADE_RISK_USD: "50" };
-    const on = autoConfig(env);
-    check("auto-execution is off by default, off when a setting is missing, and off with a bad risk", "off" in autoConfig({}) && "off" in autoConfig({ ...env, AUTOTRADE: "yes" }) && "off" in autoConfig({ ...env, TRADELOCKER_PASSWORD: undefined }) && "off" in autoConfig({ ...env, AUTOTRADE_RISK_USD: "0" }) && "off" in autoConfig({ ...env, AUTOTRADE_RISK_USD: "abc" }));
-    check("switched on it reads the demo host unless told live, the gold symbol, the risk and no daily limit unless given", !("off" in on) && on.base === "https://demo.tradelocker.com/backend-api" && on.symbol === "XAUUSD" && on.riskUsd === 50 && on.dailyLossUsd === null && !on.dryRun && (autoConfig({ ...env, TRADELOCKER_ENV: "live", AUTOTRADE_DAILY_LOSS_USD: "150", AUTOTRADE_DRY_RUN: "on" }) as typeof on & { base: string }).base === "https://live.tradelocker.com/backend-api");
-    const gold = { lotSize: 100, lotStep: 0.01, minLot: 0.01 };
-    check("the size never risks more than allowed: rounded DOWN to the lot step, and no trade when the smallest lot is too much", lotsFor(50, 10, gold) === 0.05 && lotsFor(50, 12, gold) === 0.04 && lotsFor(50, 12, gold)! * 12 * 100 <= 50 && lotsFor(5, 10, gold) === null && lotsFor(50, 0, gold) === null && lotsFor(100000, 10, { ...gold, maxLot: 5 }) === 5);
-    const sell = { direction: "short" as const, entry: 4000, stop_loss: 4010, take_profit: 3970 };
-    const lv = levelsFrom(3999.4, sell, 0.3);
-    check("stop, target and moved stop keep the signal's distances from the price really filled", near(lv.stopLoss, 4009.4) && near(lv.takeProfit, 3969.4) && near(lv.lockStop, 3996.4) && near(levelsFrom(100.5, { direction: "long", entry: 100, stop_loss: 90, take_profit: 130 }, 0.2).lockStop, 102.5));
-    const cols = ["id", "tradableInstrumentId", "routeId", "side", "qty", "avgPrice", "stopLossId", "takeProfitId", "openDate", "unrealizedPl", "strategyId"];
-    const pos = readPosition(cols, ["77", "206", "1152263", "sell", "0.05", "3999.40", null, null, "1767952099156", "-4.10", strategyIdOf("00000000-0000-4000-8000-000000000001")]);
-    check("a position is read by its column names and found again by the trade's tag (31 characters at most)", pos.id === "77" && pos.side === "sell" && pos.qty === 0.05 && pos.avgPrice === 3999.4 && pos.strategyId === "dts-00000000000040008000000000" && strategyIdOf("00000000-0000-4000-8000-000000000001").length <= 31);
-    const noon = Date.parse("2026-12-01T17:00:00Z"); // 12:00 in New York (winter)
-    check("the daily loss counts from midnight in New York, winter and summer, and a winning day is no loss", newYorkDayStart(noon) === Date.parse("2026-12-01T05:00:00Z") && newYorkDayStart(Date.parse("2026-07-01T03:30:00Z")) === Date.parse("2026-06-30T04:00:00Z") && near(lostToday([{ outcome_r: -1 }, { outcome_r: -1 }, { outcome_r: 0.3 }], 50), 85) && lostToday([{ outcome_r: 3 }, { outcome_r: -1 }], 50) < 0);
-  }
   const c = (high: number, low: number, close: number): Candle => ({ time: 0, open: 100, high, low, close, volume: 1 });
   const base = { ...setups.find((x) => x.s.setup!.direction === "long")!.s.setup!, direction: "long" as const, entry: 100, stopLoss: 80, risk: 20, takeProfit: 160 };
   const le = lateEntry(base, [c(106, 98, 105)]);
@@ -1006,7 +987,7 @@ const MARKS = /[*_`[\]]/;
   const notice = setupNotice({ id, direction: "short", close: 4000.5, closedAt: Date.UTC(2026, 11, 7, 14, 15) / 1000, trigger: "break of structure", confirmed: 6, aiFollows: true });
   check(
     "the phone notice of a setup is one calm push: its own kind, nothing to acknowledge, no repeat count, and it opens the chart as it stood",
-    notice.kind === "setup" && notice.signalId === undefined && notice.n === undefined && notice.of === undefined && notice.title === "Potential setup — gold, sell side" && notice.body === "Break of structure. Candle closed 14:15 UTC at 4000.50. 6 of 6 confirmations: grade A if the AI approves. A flag for your own analysis, not a trade." && !ORDER_WORDS.test(`${notice.title} ${notice.body}`) && !/trade open|alarm/i.test(`${notice.title} ${notice.body}`) && notice.tag === `setup-${id}` && notice.url === "/?asOf=2026-12-07T14:15:00Z" &&
+    notice.kind === "setup" && !("signalId" in notice) && !("n" in notice) && notice.title === "Potential setup — gold, sell side" && notice.body === "Break of structure. Candle closed 14:15 UTC at 4000.50. 6 of 6 confirmations: grade A if the AI approves. A flag for your own analysis, not a trade." && !ORDER_WORDS.test(`${notice.title} ${notice.body}`) && !/trade open|alarm/i.test(`${notice.title} ${notice.body}`) && notice.tag === `setup-${id}` && notice.url === "/?asOf=2026-12-07T14:15:00Z" &&
       setupNotice({ id, direction: "long", close: 1, closedAt: 0, trigger: "momentum candle", confirmed: 4, aiFollows: true }).body.includes("Grade B (4 of 6 confirmations).") && setupNotice({ id, direction: "long", close: 1, closedAt: 0, trigger: "momentum candle", confirmed: 6 }).body.includes("Grade B (6 of 6 confirmations).") && setupNotice({ id, direction: "long", close: 1, closedAt: 0, trigger: "momentum candle", confirmed: 5, aiFollows: true }).title === "Potential setup — gold, buy side"
   );
 
@@ -1072,21 +1053,19 @@ const MARKS = /[*_`[\]]/;
     const want = { target: "target", lock: "lock", stop: "level", time: "time" } as const;
     check("…and every closed backtest trade is read back the way it ended", stored.length > 100 && stored.every((x) => x.end === want[x.t.outcome as keyof typeof want]), `${stored.filter((x) => x.end !== want[x.t.outcome as keyof typeof want]).length} differ of ${stored.length}`);
     check(
-      "the page no longer speaks of a trade alarm or of signals to place: the feed shows the split, the phone button says setup notices",
-      sourceOf("components/SignalFeed.tsx").includes("reached the target ·") && !/ won ·|Signal feed/.test(sourceOf("components/SignalFeed.tsx")) && sourceOf("components/AlarmCenter.tsx").includes("Turn setup notices on") && !/Turn the trade alarm on|● Alarm on/.test(sourceOf("components/AlarmCenter.tsx")) && !/Gold Signals|gold signals|trade signals/.test(sourceOf("app/layout.tsx") + sourceOf("app/manifest.ts"))
+      "the page no longer speaks of a trade alarm, of setups or of signals to place: the old rows show how each ended, the phone button says analysis notices",
+      sourceOf("components/SignalFeed.tsx").includes("reached the target ·") && !/ won ·|Signal feed|Potential setup/.test(sourceOf("components/SignalFeed.tsx")) && sourceOf("components/AlarmCenter.tsx").includes("Turn analysis notices on") && !/[Aa]larm on|[Ss]etup notice|Trade open/.test(sourceOf("components/AlarmCenter.tsx")) && !/[Gg]old [Ss](ignals|etups)|trade signals/.test(sourceOf("app/layout.tsx") + sourceOf("app/manifest.ts"))
     );
   }
 
-  // nothing can reach an order, and nothing sends the old messages
-  check("auto-execution cannot be reached: no file but its own and this one mentions it", mentioning(/autotrade/i).join() === "lib/autotrade.ts,scripts/verify-trend.ts", mentioning(/autotrade/i).join());
+  // nothing can reach an order (scripts/verify-no-orders.ts checks the whole site), and the old messages are gone
   check(
-    "the old trade message, the \"move your stop\" message and the repeating alarm are still in their files, and nothing calls them",
-    mentioning(/\b(sendTrendSignal|sendStopMoved)\b/).join() === "lib/telegram.ts,scripts/verify-trend.ts" && mentioning(/\b(tradeAlarm|repeatTradeAlarms)\b/).join() === "lib/push.ts,scripts/verify-trend.ts" && !/MOVE YOUR STOP|pushAll|sendTelegram/.test(sourceOf("lib/engine/outcomes.ts")) && !sourceOf("app/api/watch/route.ts").includes("@/lib/push"),
-    `${mentioning(/\b(sendTrendSignal|sendStopMoved)\b/).join()} / ${mentioning(/\b(tradeAlarm|repeatTradeAlarms)\b/).join()}`
+    "the old trade message, the \"move your stop\" message and the repeating alarm are gone from the code",
+    ["lib/telegram.ts", "lib/push.ts", "components/AlarmCenter.tsx", "public/sw.js"].every((f) => sourceOf(f) !== "" && !/sendTrendSignal|sendStopMoved|tradeAlarm|repeatTradeAlarms|MOVE YOUR STOP|TRADE OPEN|dts-alarm/.test(sourceOf(f))) && !/MOVE YOUR STOP|pushAll|sendTelegram/.test(sourceOf("lib/engine/outcomes.ts")) && !sourceOf("app/api/watch/route.ts").includes("@/lib/push")
   );
   check(
-    "the open app rings only for an alarm of the old kind, never for a setup notice or from the feed, and the Test button sends a sample setup notice",
-    sourceOf("components/AlarmCenter.tsx").includes('m?.type === "dts-alarm" && m.data?.kind === "trade"') && !sourceOf("components/AlarmCenter.tsx").includes("/api/signals") && (sourceOf("components/AlarmCenter.tsx").match(/\bring\(/g) ?? []).length === 1 && /SAMPLE_NOTICE: AlarmPayload = \{ kind: "setup"/.test(sourceOf("app/api/push/test/route.ts"))
+    "the open app never rings: a notice is a line of text, and the Test button sends a sample analysis notice",
+    sourceOf("components/AlarmCenter.tsx").includes('m?.type === "dts-notice"') && !/new Audio|\bring\(|\/api\/signals/.test(sourceOf("components/AlarmCenter.tsx")) && /SAMPLE_NOTICE: AlarmPayload = \{ kind: "setup", title: "Test: analysis notice"/.test(sourceOf("app/api/push/test/route.ts"))
   );
 }
 
@@ -1160,7 +1139,7 @@ console.log("\nthe target, picked each quarter");
       [at(2026, 11, 20), NO_LOCK_FROM - 60, NO_LOCK_FROM, NO_LOCK_FROM + DAY].every((t) => targetNow(t).nextDue === "2027-01-01" && !targetNow(t).overdue) &&
       !targetNow(NO_LOCK_FROM - 60).owner && targetNow(NO_LOCK_FROM - 60).r === 3.5 && targetNow(NO_LOCK_FROM).owner && targetNow(NO_LOCK_FROM).r === 3 &&
       targetNow(at(2027, 1, 2)).overdue && targetNow(at(2027, 1, 2)).nextDue === "2027-01-01" &&
-      sourceOf("components/TrendTracker.tsx").includes("trend.targetOwner") && sourceOf("app/api/analysis/route.ts").includes("targetOwner: target.owner")
+      sourceOf("app/api/analysis/route.ts").includes("targetOwner: target.owner")
   );
   const mid = targetNow(at(2024, 11, 15));
   const early = targetNow(first - DAY);
@@ -1287,8 +1266,8 @@ console.log("\nthe target, picked each quarter");
     "no text promises 1:3 any more: the feed says \"reached the target\", the grade names the setup's own ratio and no other, the AI's brief gives the rate of each ratio, and the page reads a setup's ratio from its row",
     RECORD_END_WORDS.target === "reached the target level" && !/1:3/.test(gradeSentence(6, 6, "follows", 2.5) + gradeSentence(3, 6, "off", 2)) && (gradeSentence(6, 6, "follows", 3.5).match(/1:\d(\.\d)?/g) ?? []).join() === "1:3.5" && REVIEW_SYSTEM.includes("target level") &&
       [2, 2.5, 3, 3.5, 4].every((r) => REVIEW_SYSTEM.includes(`about ${GRADE_TEST[r].all} in 100 at ${targetLabel(r)}`)) && !REVIEW_SYSTEM.includes("one in five") && REVIEW_SYSTEM.includes("judge the level the note names") &&
-      !/1:3/.test(sourceOf("components/SignalFeed.tsx") + sourceOf("components/TrendTracker.tsx") + sourceOf("lib/analysis/record.ts") + sourceOf("lib/telegram.ts")) &&
-      sourceOf("components/SignalFeed.tsx").includes("targetROfRow(s)") && sourceOf("components/TrendTracker.tsx").includes("targetROfRow(open) ?? trend.targetR") && sourceOf("app/api/analysis/route.ts").includes("targetR: target.r")
+      !/1:3/.test(sourceOf("lib/analysis/record.ts") + sourceOf("lib/telegram.ts")) &&
+      sourceOf("components/SignalFeed.tsx").includes("targetROfRow(s)") && sourceOf("app/api/analysis/route.ts").includes("targetR: target.r")
   );
   check(
     "nothing reads a fixed target: the constant is gone, the scanner stores and says the setup's own ratio, and the meter's shadow trades can be given a test's ratio",
@@ -1374,7 +1353,7 @@ const OLD_BASIS = "3 × the risk; the stop moves to +0.2R as soon as price touch
     "the new exit in the owner's words, the same everywhere it is said: no profit lock, the stop stays, closed at market after 5 hours (= the 20 candles) — in the note, the AI prompt and the review's chart picture without the order words \"at market\"; the switch named with its time of day",
     NEW_EXIT_WORDS === "no profit lock: the stop stays where it is; closed at market after 5 hours if neither level is hit" && (TREND_MAX_HOLD_BARS * M15) / H1 === 5 &&
       NEW_EXIT_NOTE_WORDS === "no profit lock: the stop stays where it is; closed after 5 hours if neither level is hit" && !ORDER_WORDS.test(NEW_EXIT_NOTE_WORDS) &&
-      sourceOf("lib/telegram.ts").includes("${NEW_EXIT_NOTE_WORDS}") && sourceOf("components/TrendTracker.tsx").includes("${NEW_EXIT_WORDS}") && sourceOf("app/api/analysis/route.ts").includes('exitWords: exit === "new" ? NEW_EXIT_WORDS : null') &&
+      sourceOf("lib/telegram.ts").includes("${NEW_EXIT_NOTE_WORDS}") && sourceOf("app/api/analysis/route.ts").includes('exitWords: exit === "new" ? NEW_EXIT_WORDS : null') &&
       REVIEW_SYSTEM.includes(NEW_EXIT_NOTE_WORDS) && REVIEW_SYSTEM.includes(`from ${NO_LOCK_LIVE_FROM_WORDS} on`) && NO_LOCK_LIVE_FROM_WORDS === `${NO_LOCK_LIVE_FROM.slice(0, 10)} ${NO_LOCK_LIVE_FROM.slice(11, 16)} UTC` && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC$/.test(NO_LOCK_LIVE_FROM_WORDS) &&
       !REVIEW_SYSTEM.includes("The ratio changes every three months") && sourceOf("lib/ai/review.ts").includes('...(s.exit === "new" ? { exit: NEW_EXIT_NOTE_WORDS } : {})') && !sourceOf("lib/ai/review.ts").includes("NEW_EXIT_WORDS")
   );
@@ -1441,7 +1420,7 @@ const OLD_BASIS = "3 × the risk; the stop moves to +0.2R as soon as price touch
   );
   check(
     "nothing of a trade without a time limit is left: no paging of long trades, no null time limit, no 'open for days'",
-    !/followOpenTrade|NO_LIMIT|maxHoldBars === null|maxHoldBars: null|no time limit|open for days/.test(["lib/engine/outcomes.ts", "lib/backtest/trend.ts", "lib/analysis/lock.ts", "lib/engine/scanner.ts", "lib/telegram.ts", "components/TrendTracker.tsx", "lib/ai/review.ts", "app/api/analysis/route.ts", "app/backtests/page.tsx", "scripts/backtest.ts"].map(sourceOf).join("\n"))
+    !/followOpenTrade|NO_LIMIT|maxHoldBars === null|maxHoldBars: null|no time limit|open for days/.test(["lib/engine/outcomes.ts", "lib/backtest/trend.ts", "lib/analysis/lock.ts", "lib/engine/scanner.ts", "lib/telegram.ts", "lib/ai/review.ts", "app/api/analysis/route.ts", "app/backtests/page.tsx", "scripts/backtest.ts"].map(sourceOf).join("\n"))
   );
 
   // following a trade with no profit lock: minute by minute and on 15-minute candles
@@ -1538,30 +1517,21 @@ console.log("\nthe gold chart and panel");
   const overlay = sourceOf("components/chartOverlay.ts");
   const dash = sourceOf("components/Dashboard.tsx");
   check(
-    "the chart promises an entry only at a level a close beyond is an entry at; a 3/6/12/24-hour level says it counts only on a momentum candle, the tag names the momentum candle, and nothing is drawn while a setup is open",
-    overlay.includes('nearest(armed.filter((l) => (l.kind ?? "close") === "close"))') && overlay.includes("counts only on") && overlay.includes('entry: any ${up ? "rising" : "falling"}') &&
-      dash.includes('kind: isSwingLevel(l.label) ? "close" : "momentum"') && dash.includes("momentumAtr: TREND_MOMENTUM_ATR") && dash.includes("trend.dailyTrend !== 0 && positions.length === 0")
+    "the gold page and the chart show nothing of the old rules' next entry, quiet hours or hourly AI ideas: those panels, layers and drawings are gone",
+    ["TrendTracker", "TrendlinePanel", "FibPanel", "AISuggestionsCard", "StrategyOpenCard"].every((f) => sourceOf(`components/${f}.tsx`) === "" && !dash.includes(f)) && !/counts only on|a new trade's stop|BUY|SELL|quiet/i.test(overlay.replace(/leanOf|Quiet/g, "")) && !/Next entry|Quiet hours|Scan now|api\/ai-suggestions/.test(dash)
   );
   const lines = entryLines(false, { levels: [{ label: "last swing low", price: 100, armed: true }, { label: "3-hour low", price: 101, armed: true }], pullback: { level: 105 }, atr: 2 });
   check(
-    "the panel spells out the four entries in words, with the rules' own numbers: the swing, the momentum candle, the breakouts only on it, the pullback",
+    "the old rules' four entries in words, with the rules' own numbers: the swing, the momentum candle, the breakouts only on it, the pullback",
     lines.map((l) => l.name).join() === "Break of structure,Momentum candle,Breakout,Pullback" && lines[0].text.includes("below the last swing low (100.00)") && lines[1].text.includes(`${TREND_MOMENTUM_ATR} ATR or more`) && lines[1].text.includes("(2.40 now)") &&
-      lines[2].text.includes("3, 6, 12 or 24 hours") && lines[2].text.includes("only on such a momentum candle") && lines[3].text.includes("(105.00)") && lines[3].text.includes("07:00–14:00 UTC") && !/title=\{c\.label\}/.test(sourceOf("components/TrendTracker.tsx"))
+      lines[2].text.includes("3, 6, 12 or 24 hours") && lines[2].text.includes("only on such a momentum candle") && lines[3].text.includes("(105.00)") && lines[3].text.includes("07:00–14:00 UTC")
   );
-  const layer = (id: string) => new RegExp(`\\{ id: "${id}",[^}]*on: (true|false) \\}`).exec(dash)?.[1];
+  const on = (id: string) => LAYERS.find((l) => l.id === id)?.on;
   check(
-    "the layers the chart is read on are on by default — structure, both zones, the EMAs; yesterday's levels are on, and the old rules' next entry and quiet hours off (the approved AI-led plan, 9 Dec 2026, steps A and C); the choice is kept under a new key, so every browser gets them once",
-    ["position", "history", "structure", "zones", "sd", "emas", "volume"].every((id) => layer(id) === "true") && layer("context") === "true" && layer("trend") === "false" && layer("quiet") === "false" && dash.includes('"dts.chartLayers.v3"') && dash.includes("KEPT_FROM_V2") && !/KEPT_FROM_V2[^\n]*"(context|trend|quiet)"/.test(dash)
+    "on the chart by default: the AI's drawing, the open and the past analysis, the volume; everything the program draws itself is off and in the menu; a browser that kept an older choice starts from this",
+    ["aiDraw", "position", "history", "volume"].every((id) => on(id) === true) && ["trendline", "fib", "structure", "zones", "sd", "emas", "context"].every((id) => on(id) === false) && LAYERS.length === 11 && dash.includes('"dts.chartLayers.v4"') && sourceOf("components/BtcDashboard.tsx").includes('"dts.btcChartLayers.v2"')
   );
-  check(
-    "the quiet-hours band says only the pullback is taken then, not that nothing is",
-    QUIET_BAND_LABEL === "pullback entries only (07:00–14:00 UTC)" && dash.includes("label: QUIET_BAND_LABEL") && !/no new trades/.test(dash + overlay)
-  );
-  const tracker = sourceOf("components/TrendTracker.tsx");
-  check(
-    "the six confirmations are always in view in the panel, outside the folds, each with its ✓ or ✗; the folded list holds the other conditions",
-    tracker.indexOf("trend.confirmations.map((x)") > 0 && tracker.indexOf("trend.confirmations.map((x)") < tracker.indexOf("<details") && tracker.includes("!ownBlock(c.label)")
-  );
+  check("the quiet-hours words of the old rules are unchanged (their notes and the record use them)", QUIET_BAND_LABEL === "pullback entries only (07:00–14:00 UTC)");
   // a stored row keeps the count and the entry type: the feed card shows both
   const seeded = setups.slice(0, 50).map(({ s, i }) => ({ s, row: setupRow(s.setup!, s, m15[i], null) }));
   check(
@@ -1577,7 +1547,7 @@ console.log("\nthe gold chart and panel");
   check(
     "a chart of a past moment draws the setups entered by then: the reviewed one and any still open as open setups, an earlier one ended by then as a result, nothing later",
     review.open.map((r) => r.id).join() === "this,still open then" && review.closed.map((r) => r.id).join() === "earlier" && enteredAt(row("this", at - 900, null)) === at &&
-      dash.includes("reviewed ? reviewed.open :") && dash.includes("reviewed ? reviewed.closed : pairSignals") && dash.includes('"THIS SETUP"')
+      dash.includes("reviewed ? reviewed.open :") && dash.includes("reviewed ? reviewed.closed : pairSignals")
   );
   // the lines are for the next candle, whose close decides the quiet hours: the 06:45 read promises only the pullback for 07:00,
   // the 13:45 read (stopped by the quiet hours alone) every entry for 14:00; any other stop draws nothing
@@ -1588,11 +1558,7 @@ console.log("\nthe gold chart and panel");
     nextCandleEntries(null, read(6, 30)) === "all" && nextCandleEntries(null, read(6, 45)) === "pullback" && nextCandleEntries(quietStop, read(13, 30)) === "pullback" && nextCandleEntries(quietStop, read(13, 45)) === "all" &&
       nextCandleEntries("only 3 of 6 trend confirmations — a trade needs 4", read(10, 0)) === "none" && nextCandleEntries("only 3 of 6 trend confirmations — a trade needs 4", read(6, 45)) === "none" &&
       // the rules' own quiet-hours stop is the one the page recognises
-      sourceOf("lib/analysis/trend.ts").includes("— only a pullback to a broken level is traded`") && dash.includes('nextCandleEntries(trend.blocked, trend.readAt) === "all"') && dash.includes('nextCandleEntries(trend.blocked, trend.readAt) === "pullback"')
-  );
-  check(
-    "the panel says 'this candle is an entry' only for a flagged setup; an entry candle the rules stopped says what stopped it",
-    tracker.includes("? `This candle is an entry (${trend.setup.trigger})`") && !tracker.includes("entryCheck.met ? `This candle is an entry") && tracker.includes("This candle would be an entry, but: ${trend.blocked}")
+      sourceOf("lib/analysis/trend.ts").includes("— only a pullback to a broken level is traded`")
   );
 }
 
@@ -1701,8 +1667,8 @@ console.log("\nthe three gold strategies: identity, send rules, rows, notes");
     hash
   );
   check(
-    "the new modules mention neither the auto-execution nor a tori-… key; the scanner reads each strategy's rows by name AND prefix; the trend scalp's send rules see only its own rows",
-    ["lib/analysis/trendline.ts", "lib/analysis/fibonacci.ts", "lib/analysis/patterns.ts", "lib/engine/strategies.ts", "lib/display/strategyRead.ts"].every((f) => sourceOf(f).length > 0 && !/autotrade/i.test(sourceOf(f)) && !/["'`]tori-/.test(sourceOf(f))) &&
+    "the strategies' modules mention no tori-… key; the scanner reads each strategy's rows by name AND prefix; the trend scalp's send rules see only its own rows",
+    ["lib/analysis/trendline.ts", "lib/analysis/fibonacci.ts", "lib/analysis/patterns.ts", "lib/engine/strategies.ts", "lib/display/strategyRead.ts"].every((f) => sourceOf(f).length > 0 && !/["'`]tori-/.test(sourceOf(f))) &&
       sourceOf("lib/engine/scanner.ts").includes('.eq("strategy", id).like("variant", `${STRATEGY_KEY_PREFIX[id]}%`)') && sourceOf("lib/engine/scanner.ts").includes("return strategyBlock(rows, c.strategy, c.signal, c.late, c.anchorClaim != null);") && !sourceOf("lib/engine/scanner.ts").includes('.in("strategy"')
   );
 }
@@ -1832,13 +1798,14 @@ void (async () => {
     const pushOf = (payload: object) => ({ data: { json: () => payload } });
     const clickOf = (payload: object) => ({ notification: { data: payload, close: () => undefined } });
     const setup = setupNotice({ id: "s1", direction: "long", close: 4000, closedAt: Date.UTC(2026, 11, 7, 14, 15) / 1000, trigger: "break of structure", confirmed: 4 });
-    const old = tradeAlarm({ id: "t1", direction: "short", entry: 4000, stop_loss: 4010, take_profit: 3970 }, 2);
+    const analysis = analysisNotice({ id: "a1", title: "Gold analysis: leans down", body: "b", closedAt: 0, url: "/btc" });
 
     windows = [win(true)];
     await fire("push", pushOf(setup));
     check("on the phone a setup notice is not sticky, buzzes once, and does not start the alarm in the open app", shown.length === 1 && shown[0].title === setup.title && shown[0].opts.requireInteraction === false && shown[0].opts.renotify === false && shown[0].opts.vibrate.length === 1 && shown[0].opts.tag === "setup-s1" && posted.length === 1 && posted[0].type === "dts-notice");
-    await fire("push", pushOf(old));
-    check("an alarm of the old kind still arrives as it did: sticky, a long buzz, and the open app rings (going back one deployment works)", shown.length === 2 && shown[1].opts.requireInteraction === true && shown[1].opts.renotify === true && shown[1].opts.vibrate.length === 16 && posted.length === 2 && posted[1].type === "dts-alarm");
+    await fire("push", pushOf(analysis));
+    await fire("push", pushOf({ kind: "trade", title: "x", tag: "t" }));
+    check("every push arrives the same calm way, an analysis notice too; nothing can ring any more", shown.length === 3 && shown.slice(1).every((x) => !x.opts.requireInteraction && !x.opts.renotify && x.opts.vibrate.length === 1) && posted.slice(1).every((x) => x.type === "dts-notice"));
 
     posted.length = 0;
     await fire("notificationclick", clickOf(setup));
@@ -1851,8 +1818,8 @@ void (async () => {
     check("…and with no window open, one is opened on that chart", opened.join() === setup.url);
     windows = [win(true)];
     posted.length = 0;
-    await fire("notificationclick", clickOf(old));
-    check("tapping an alarm of the old kind still acknowledges it and brings the app forward without moving it", acked.join() === "/api/push/ack" && posted.length === 1 && posted[0].type === "dts-ack" && navigated.length === 1 && opened.length === 1);
+    await fire("notificationclick", clickOf(analysis));
+    check("tapping an analysis notice opens its market's live page in the window that is already open", navigated[navigated.length - 1] === "/btc" && acked.length === 0);
   }
 
   // ── the AI's second reading (lib/ai/review.ts): asked once per flagged setup, after the note has gone ──
@@ -1867,7 +1834,7 @@ void (async () => {
     check(
       "the AI is given the note and only candles that had closed, and is told to judge from them alone, not to trade, and not to guess about news",
       prompt.includes("POTENTIAL SETUP") && prompt.includes("15-minute, last 64:") && prompt.includes("1-hour, last 72:") && prompt.includes("Daily, last 20:") && lastRow.includes(`C ${m15[at.i].close.toFixed(2)}`) && lastRow.startsWith(new Date(m15[at.i].time * 1000).toISOString().slice(0, 16).replace("T", " ")) && !prompt.includes(m15[at.i + 1].close.toFixed(2) + "\n") &&
-        REVIEW_SYSTEM.includes("nobody is told to trade") && REVIEW_SYSTEM.includes("do not guess about them") && REVIEW_SYSTEM.includes("When you are unsure, do not approve") && REVIEW_SYSTEM.includes('"approve": true or false') && !ORDER_WORDS.test(REVIEW_SYSTEM) && REVIEW_MODEL_DEFAULT === "anthropic/claude-sonnet-5.5"
+        REVIEW_SYSTEM.includes("nobody is told to trade") && REVIEW_SYSTEM.includes("do not guess about them") && REVIEW_SYSTEM.includes("When you are unsure, do not approve") && REVIEW_SYSTEM.includes('"approve": true or false') && !ORDER_WORDS.test(REVIEW_SYSTEM) && AI_MODEL === "anthropic/claude-sonnet-5.5"
     );
     const yes = '{"approve": true, "for": ["Clean higher lows on the 1-hour chart.", "Pullback held above 3769.00."], "against": ["Resistance at 3781.00 is close."], "risk": "A rejection at 3781.00."}';
     check(
@@ -1909,12 +1876,11 @@ void (async () => {
         return Promise.resolve({ ok: r.status === 200, status: r.status, text: () => Promise.resolve("upstream said no"), json: () => Promise.resolve(r.json) });
       }) as typeof fetch;
     };
-    const completion = (content: string) => ({ status: 200, json: { choices: [{ finish_reason: "stop", message: { content } }], usage: { cost: 0.0312 } } });
+    const completion = (content: string) => ({ status: 200, json: { choices: [{ finish_reason: "stop", message: { content } }], usage: { cost: 0.0312 }, model: "anthropic/claude-sonnet-5.5" } });
     const updates: Record<string, unknown>[] = [];
     const db = { from: () => ({ update: (row: Record<string, unknown>) => ({ eq: () => (updates.push(row), Promise.resolve({ error: null })) }) }) } as unknown as Parameters<typeof reviewSetup>[0];
-    const saved = { key: process.env.OPENROUTER_API_KEY, model: process.env.OPENROUTER_REVIEW_MODEL, token: process.env.TELEGRAM_BOT_TOKEN, chat: process.env.TELEGRAM_CHAT_ID };
+    const saved = { key: process.env.OPENROUTER_API_KEY, token: process.env.TELEGRAM_BOT_TOKEN, chat: process.env.TELEGRAM_CHAT_ID };
     process.env.OPENROUTER_API_KEY = "check-key";
-    delete process.env.OPENROUTER_REVIEW_MODEL;
     process.env.TELEGRAM_BOT_TOKEN = "check";
     process.env.TELEGRAM_CHAT_ID = "1";
     try {
@@ -1960,7 +1926,7 @@ void (async () => {
       );
     } finally {
       globalThis.fetch = realFetch;
-      for (const [name, value] of [["OPENROUTER_API_KEY", saved.key], ["OPENROUTER_REVIEW_MODEL", saved.model], ["TELEGRAM_BOT_TOKEN", saved.token], ["TELEGRAM_CHAT_ID", saved.chat]] as const) {
+      for (const [name, value] of [["OPENROUTER_API_KEY", saved.key], ["TELEGRAM_BOT_TOKEN", saved.token], ["TELEGRAM_CHAT_ID", saved.chat]] as const) {
         if (value === undefined) delete process.env[name];
         else process.env[name] = value;
       }
@@ -2085,7 +2051,7 @@ void (async () => {
     check(
       "the Bitcoin page draws and prints the moved stop, the one the Telegram note gives, and keeps the first stop as the first",
       btcStopNow(sell) === 49846.36 && btcStopNow({ ...sell, lockTime: undefined, lockStop: undefined }) === null && btcStopNow({ ...sell, lockStop: sell.stopLoss }) === null &&
-        page.includes("stopNow: openStopNow") && page.includes("Stop now ${usd(openStopNow)}") && page.includes("Moved from {usd(open.stopLoss)}")
+        page.includes("wrongNow: openStopNow") && page.includes("wrong level now ${usd(openStopNow)}") && page.includes("Moved from {usd(open.stopLoss)}")
     );
     check(
       "the Bitcoin page says a trade went to Telegram only when it could have: not the 4 Dec sell, every trade from 7 Dec on",

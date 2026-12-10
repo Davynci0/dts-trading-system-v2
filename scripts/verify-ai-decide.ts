@@ -38,25 +38,31 @@ import { readFileSync } from "node:fs";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { AI_LED_FROM, BTC_AI_FROM, DECIDE_MARKETS, MARKETS, aiDecidesAt, rulesLiveAt } from "../lib/ai-led/config";
 import { askAgainMet, askAgainOf, checkDecision, decidePrompt, decideSystem, limitValidUntil, parseDecision, stopPlaces, targetCapOf, type StopPlace } from "../lib/ai-led/decide";
-import { IN_FLIGHT, decideKey, inFlightRows, slimSituation, tradedKey, type DecisionAnswer, type DecisionPayload } from "../lib/ai-led/decisions";
-import { planQueue, followUp, certainlyNotSent, liveQuote, telegramReady, DECIDE_LIMITS, type DecideDeps } from "../lib/ai-led/job";
+import { IN_FLIGHT, askedStepOf, decideKey, deleteTradedMarker, followedLines, inFlightRows, slimSituation, tradedKey, tradedMarkers, writeTradedMarker, type DecisionAnswer, type DecisionPayload } from "../lib/ai-led/decisions";
+import { planQueue, followUp, DECIDE_LIMITS, type DecideDeps } from "../lib/ai-led/job";
+import { certainlyNotSent, liveQuote, telegramReady } from "../lib/ai-led/send";
 import { aiSignalRow, aiTpBasis, busyOf, MESSAGE_SENT, unsentAiRow } from "../lib/ai-led/trades";
-import { closeLine, notReachedLine, tradeMessage, aiWords, type TradeWords } from "../lib/ai-led/messages";
+import { analysisMessage, closeLine, type AnalysisWords } from "../lib/ai-led/messages";
+import { aiWords } from "../lib/ai-led/words";
 import { fillMinute } from "../lib/ai-led/limits";
 import { calendarLines, calendarNow, isoWeek, parseCalendar } from "../lib/ai-led/context";
 import { runAiLed, type AiLedOptions } from "../lib/ai-led/runner";
+import { readOutcome } from "../lib/ai-led/outcome";
+import { detectLineBreaks, lateBy, lineBreakOf, type LineNote } from "../lib/ai-led/lineNotes";
+import { nearestAllowed } from "../lib/ai-led/places";
 import { closedTa } from "../lib/ta/candles";
 import { computeTa } from "../lib/ta/snapshot";
-import type { Market, Situation, TaCandles } from "../lib/ta/types";
+import type { AskedStep, Market, Situation, TaCandles, TaLine } from "../lib/ta/types";
 import { buildTrendSeries, TREND_MIN_CANDLES } from "../lib/analysis/trend";
 import { buildTrendlineSeries } from "../lib/analysis/trendline";
+import { NONE_TAKEN } from "../lib/analysis/lineSteps";
 import { closedCandles, SCAN_HISTORY } from "../lib/analysis/execution";
 import { situationsAt } from "../lib/ai-led/situations";
 import { holdBarsOf, lockOf } from "../lib/analysis/lock";
 import { aiEndTime, aiGridOffset, aiOn15m, followTradeMinutes } from "../lib/engine/outcomes";
 import { fitCaption, TELEGRAM_NOT_SET } from "../lib/telegram";
-import { aiStatusOf } from "../lib/ai-led/store";
-import { aiTradeNotice } from "../lib/push";
+import { aiStatusOf, readKey } from "../lib/ai-led/store";
+import { analysisNotice } from "../lib/push";
 import { aiStatusLine } from "../components/AiDrawingCard";
 import { haltedWords } from "../components/AiStrategyPanel";
 import { aiKeyCloseOf, aiStrategyOf, aiVariant, isAiSignal, isLiveSignal, isShownSignal, keyCloseOf, strategyOf, type Candle } from "../lib/types";
@@ -74,7 +80,7 @@ const M15 = 900;
 const H1 = 3600;
 const isoT = (t: number) => new Date(t * 1000).toISOString().slice(0, 16) + "Z";
 /** what a message must never say (verify-trend's ORDER_WORDS, plus "order") */
-const ORDER_WORDS = /\b(signal|at market|stop loss|take profit|close the trade|move the stop|execute|order)\b|\bsize:/i;
+const ORDER_WORDS = /\b(signal|at market|stop[- ]loss|take[- ]profit|close the trade|move the stop|execute|order|buy|sell|trades?|entry|limit|risking)\b|\bsize:|% of the account/i;
 const src = (f: string) => readFileSync(f, "utf8");
 
 // ───────────── the cached candles (as verify-ai-draw) ─────────────
@@ -246,7 +252,7 @@ function sit(over: Partial<Situation> = {}): Situation {
     atr1h: 12,
     stateKey: "3:touch",
     words: "3rd touch of a 1-hour falling line, at 2651.00 under this candle (sell side)",
-    facts: ["This side (sell) is against the 1-hour structure and with the 4-hour structure"],
+    facts: ["Structure: 15-minute up, 1-hour up, 4-hour down; daily trend down", "This way (down) is against the 1-hour structure and with the 4-hour structure"],
     ...over,
   };
 }
@@ -265,7 +271,7 @@ async function main() {
     check("name and key must match; a row with no variant (the old copy) is never AI", aiStrategyOf({ strategy: "fibonacci", variant: v }) === null && aiStrategyOf({ strategy: "fibonacci", variant: null }) === null && aiStrategyOf({ strategy: "trend", variant: "ai:x:trend:l" }) === null);
     check("the site shows rules rows and AI rows, nothing else", isShownSignal(row) && isShownSignal({ strategy: "trend", variant: "trend:1796716800" }) && !isShownSignal({ strategy: "fibonacci", variant: null }) && isAiSignal(row));
     check("an AI trade has no profit lock; gold closed after 5 h (20 bars), Bitcoin after 72 h of trading (288 bars)", lockOf(aiTpBasis("XAU_USD", 3)) === null && lockOf(aiTpBasis("BTC_USD", 3)) === null && holdBarsOf(aiTpBasis("XAU_USD", 3)) === 20 && holdBarsOf(aiTpBasis("BTC_USD", 3)) === 288, aiTpBasis("BTC_USD", 3));
-    check("decisions for gold and Bitcoin (step D), each behind its own switch", DECIDE_MARKETS.join() === "XAU_USD,BTC_USD" && !aiDecidesAt("BTC_USD", Date.now() / 1000));
+    check("the AI analyses gold and Bitcoin, each from its own switch moment on (10 December 2026 06:45 UTC)", DECIDE_MARKETS.join() === "XAU_USD,BTC_USD" && [AI_LED_FROM, BTC_AI_FROM].every((t) => t === Date.parse("2026-12-10T06:45:00Z") / 1000) && aiDecidesAt("BTC_USD", BTC_AI_FROM) && !aiDecidesAt("BTC_USD", BTC_AI_FROM - 1));
   }
 
   // ───────────── 2. situations on the recorded candles ─────────────
@@ -289,7 +295,7 @@ async function main() {
       const ts = buildTrendSeries({ m15, h1, daily });
       const tl = buildTrendlineSeries({ h1, h4 });
       for (let li = SCAN_HISTORY.m15; li < ts.n; li++) {
-        const ss = situationsAt("XAU_USD", ts, tl, li, { tradedLines: new Set() });
+        const ss = situationsAt("XAU_USD", ts, tl, li, {});
         for (const s of ss) {
           seen.push({ s, i: li, close: s.close, h1: ts.h1Trend[li], h4: Number(s.facts.find((f) => f.startsWith("Structure:"))?.includes("4-hour up") ? 1 : s.facts.find((f) => f.startsWith("Structure:"))?.includes("4-hour down") ? -1 : 0) });
           if (s.strategy === "trendline" && !tlProbe) tlProbe = { ts, tl, i: li, s };
@@ -308,9 +314,11 @@ async function main() {
     const p = tlProbe as { ts: ReturnType<typeof buildTrendSeries>; tl: ReturnType<typeof buildTrendlineSeries>; i: number; s: Situation } | null;
     if (p) {
       const lineId = p.s.line!.id.replace(/^H1:/, "");
-      const again = situationsAt("XAU_USD", p.ts, p.tl, p.i, { tradedLines: new Set([lineId]) });
-      check("one attempt per traded line: with its line traded, the trendline situation is gone", !again.some((x) => x.strategy === "trendline" && x.line?.id === p.s.line!.id), lineId);
-    } else check("one attempt per traded line", false, "no trendline situation found");
+      const step = p.s.step!;
+      const again = situationsAt("XAU_USD", p.ts, p.tl, p.i, { taken: { ...NONE_TAKEN, [step]: new Set([lineId]) } });
+      const other = situationsAt("XAU_USD", p.ts, p.tl, p.i, { taken: { ...NONE_TAKEN, [step === "retest" ? "breakout" : "retest"]: new Set([lineId]) } });
+      check("one analysis per line and step: with that step used on the line it is gone, with another step used it stays", !again.some((x) => x.strategy === "trendline" && x.line?.id === p.s.line!.id) && other.some((x) => x.id === p.s.id), `${step} ${lineId}`);
+    } else check("one analysis per line and step", false, "no trendline situation found");
     check("the situation keeps its line without the drawn points on a decision row", (() => { const x = seen.find((y) => y.s.line); return !x || slimSituation(x.s).line!.points.length === 0; })());
   }
 
@@ -347,11 +355,11 @@ async function main() {
     add({ strategy: "trend", variant: "don30" });
     check("the old copy's rows (variant NULL) and removed systems' rows never block", (await busyOf(f.db, "XAU_USD", "fibonacci", [])) === null && (await busyOf(f.db, "XAU_USD", "trend", [])) === null);
     add({ strategy: "trendline", variant: aiVariant(1_796_716_800, "trendline", "sell") });
-    check("an open AI trade of the strategy blocks it (and only it)", /AI Trendline touch trade is open/.test((await busyOf(f.db, "XAU_USD", "trendline", [])) ?? "") && (await busyOf(f.db, "XAU_USD", "fibonacci", [])) === null);
+    check("an open AI trade of the strategy blocks it (and only it)", /an earlier Trendline idea is still being followed \(leaned down from 2650\.00\)/.test((await busyOf(f.db, "XAU_USD", "trendline", [])) ?? "") && (await busyOf(f.db, "XAU_USD", "fibonacci", [])) === null);
     add({ strategy: "trend", variant: "trend:1796716800" });
-    check("an open OLD-rules trade of the same strategy blocks it until it ends (gold)", /old-rules/.test((await busyOf(f.db, "XAU_USD", "trend", [])) ?? ""));
+    check("an open idea of the OLD rules of the same strategy blocks it until it ends (gold)", /an idea of the old rules/.test((await busyOf(f.db, "XAU_USD", "trend", [])) ?? ""));
     const pend = [{ key: decideKey("fibonacci", 1), payload: payload({ strategy: "fibonacci", status: "pending" }) }];
-    check("a pending limit or a decision in flight blocks its strategy", /still going on \(pending\)/.test((await busyOf(f.db, "XAU_USD", "fibonacci", pend)) ?? "") && (await busyOf(f.db, "XAU_USD", "fibonacci", pend, pend[0].key)) === null);
+    check("a pending limit or a decision in flight blocks its strategy", /another Fibonacci question is still open/.test((await busyOf(f.db, "XAU_USD", "fibonacci", pend)) ?? "") && (await busyOf(f.db, "XAU_USD", "fibonacci", pend, pend[0].key)) === null);
   }
 
   // ───────────── 5. the answer and the checks ─────────────
@@ -359,10 +367,18 @@ async function main() {
   {
     const good = { trade: true, direction: "sell", entryType: "market", entry: 2650.2, stop: 2659, target: 2632.6, stopWhy: "above the 1-hour swing high", for: ["lower highs"], against: ["4-hour up"], risk: "a close above 2658", riskPct: 0.5, confidence: "medium" };
     const a = parseDecision(`Here: ${JSON.stringify(good)}`);
-    check("a trade answer is read (first { to last })", !!a && a.trade && a.entry === 2650.2 && a.riskPct === 0.5);
+    check("the answer's old shape (asked for until 10 December 2026) is still read (first { to last })", !!a && a.trade && a.entry === 2650.2);
+    const fresh = { worth: true, leans: "down", from: "now", price: 2650.2, wrongAt: 2659, target: 2632.6, wrongWhy: "above the 1-hour swing high", for: ["lower highs"], against: ["4-hour up"], risk: "a close above 2658", confidence: "medium" };
+    const n = parseDecision(`Here: ${JSON.stringify(fresh)}`);
+    check("the new answer, in analysis words, is kept under the stored names: leans down = sell, from now = market, an area = limit", JSON.stringify(n) === JSON.stringify(a) && (parseDecision(JSON.stringify({ ...fresh, leans: "up", from: "area" })) as { direction: string; entryType: string }).direction === "buy" && (parseDecision(JSON.stringify({ ...fresh, from: "area" })) as { entryType: string }).entryType === "limit");
+    check("the new answer is read as strictly: a way or a start it does not know, a price as text, neither worth nor trade = unreadable", [{ ...fresh, leans: "sideways" }, { ...fresh, from: "later" }, { ...fresh, price: "2650.2" }, { ...fresh, worth: "yes" }].every((x) => parseDecision(JSON.stringify(x)) === null));
+    const nope = parseDecision(JSON.stringify({ worth: false, why: ["no turn yet"], watchFor: "a pin bar at the line", askAgainIf: { closeBelow: 2645 } }));
+    check("\"not worth it\" keeps its reasons and its condition", !!nope && !nope.trade && nope.why[0] === "no turn yet" && nope.askAgainIf?.closeBelow === 2645);
     check("prices given as text make the answer unreadable", parseDecision(JSON.stringify({ ...good, entry: "2650.2" })) === null);
     check("prose is unreadable; a missing side or entry type too", parseDecision("I would sell here.") === null && parseDecision(JSON.stringify({ ...good, direction: "short" })) === null && parseDecision(JSON.stringify({ ...good, entryType: "stop" })) === null);
-    check("riskPct is clamped to 0.25–1; none given = none shown", (parseDecision(JSON.stringify({ ...good, riskPct: 3 })) as { riskPct: number }).riskPct === 1 && (parseDecision(JSON.stringify({ ...good, riskPct: 0.1 })) as { riskPct: number }).riskPct === 0.25 && (parseDecision(JSON.stringify({ ...good, riskPct: undefined })) as { riskPct: number | null }).riskPct === null);
+    check("no share of an account is asked for or kept, whatever the answer says", (parseDecision(JSON.stringify({ ...good, riskPct: 3 })) as { riskPct: number | null }).riskPct === null && !/riskPct|% of the account/.test(decideSystem("XAU_USD") + decideSystem("BTC_USD")));
+    const longItem = parseDecision(JSON.stringify({ ...fresh, for: [`${"lower highs on the chart ".repeat(9)}end`] })) as { for: string[] };
+    check("a 200-character point is kept cut at a full word, never mid-word", longItem.for[0].length <= 140 && /(chart|highs|lower|on|the)…$/.test(longItem.for[0]), longItem.for[0].slice(-24));
     const no = parseDecision(JSON.stringify({ trade: false, why: ["no rejection yet", "against the 4-hour"], watchFor: "a pin bar at the line", askAgainIf: { closeBelow: 2645 } }));
     check("a 'no trade' answer keeps its reasons and its condition", !!no && !no.trade && no.why.length === 2 && no.askAgainIf?.closeBelow === 2645);
 
@@ -379,26 +395,26 @@ async function main() {
     check("a good sell at the price, stop just above the found swing: passes; the entry used is the live price, the target is exactly 1:2 of it (not the AI's own 2632.60); the level is the code's", ok.ok && ok.entry === 2650 && ok.found.price === 2657.8 && ok.target === 2632 && Math.abs(ok.ratio - 2) < 1e-9, ok.ok ? `${ok.found.words}, 1:${ok.ratio.toFixed(2)}` : ok.reason);
     const why = (c: ReturnType<typeof T>) => (c.ok ? "passed" : c.reason);
     const table: [string, ReturnType<typeof T>, RegExp][] = [
-      ["the other side than the situation's", T({ direction: "buy", stop: 2640.5, target: 2680 }), /not this strategy's side/],
-      ["an entry now 0.6 ATR from the price (misread)", T({ entry: 2653 }), /misread the price/],
+      ["the other side than the situation's", T({ direction: "buy", stop: 2640.5, target: 2680 }), /leans the other way/],
+      ["an entry now 0.6 ATR from the price (misread)", T({ entry: 2653 }), /its price 2653.00 is not the price now, 2650.00/],
       ["a sell limit below the price", T({ entryType: "limit", entry: 2648 }), /wrong side of the price/],
       ["a limit 2 x ATR away", T({ entryType: "limit", entry: 2660, stop: 2669, target: 2633 }), /more than 1.5/],
-      ["a limit whose target is not 1R beyond the price now", T({ entryType: "limit", entry: 2656, stop: 2661, target: 2646 }), /1R beyond/],
-      ["a stop on the wrong side", T({ stop: 2645 }), /stop is on the wrong side/],
+      ["an area whose target is too close to the price now", T({ entryType: "limit", entry: 2656, stop: 2661, target: 2646 }), /target is too close to the price now/],
+      ["a stop on the wrong side", T({ stop: 2645 }), /wrong level is on the wrong side/],
       ["a target on the wrong side", T({ target: 2660 }), /target is on the wrong side/],
-      ["a risk of 0.4 x ATR15 (too tight)", T({ stop: 2652, target: 2644 }), /outside 0.6-3|cost/],
-      ["a risk of 3.4 x ATR15 (too wide)", T({ stop: 2667, target: 2600 }), /outside 0.6-3/],
-      ["the stop not beyond a swing (7.2 past it, more than 0.5 x ATR1h)", T({ stop: 2665, target: 2605 }), /not beyond a swing/],
-      ["the stop below the swing (nothing between entry and stop)", T({ stop: 2656, target: 2632 }), /not beyond a swing/],
+      ["a risk of 0.4 x ATR15 (too tight)", T({ stop: 2652, target: 2644 }), /0.6-3 is accepted|spread/],
+      ["a risk of 3.4 x ATR15 (too wide)", T({ stop: 2667, target: 2600 }), /0.6-3 is accepted/],
+      ["the stop not beyond a swing (7.2 past it, more than 0.5 x ATR1h)", T({ stop: 2665, target: 2605 }), /not just beyond a swing/],
+      ["the stop below the swing (nothing between entry and stop)", T({ stop: 2656, target: 2632 }), /not just beyond a swing/],
       ["its own target at 1:1.3 (not about 1:2)", T({ target: 2638.3 }), /not about 1:2/],
       ["its own target at 1:3 (not about 1:2)", T({ target: 2623 }), /not about 1:2/],
       ["no reason for the stop", T({ stopWhy: "" }), /no reason given/],
     ];
     for (const [name, c, re] of table) check(`refused: ${name}`, !c.ok && re.test(c.reason), why(c));
     const capped = checkDecision(a!, { ...ctx, targetCap: 15 });
-    check("refused: a gold target further than the 5-hour move reaches 4 times in 5", !capped.ok && /4 times in 5/.test(capped.reason), why(capped));
+    check("refused: a gold target further than the 5-hour move reaches 4 times in 5", !capped.ok && /further than price usually moves in 5 hours/.test(capped.reason), why(capped));
     const cost = checkDecision({ ...(a as Extract<DecisionAnswer, { trade: true }>), stop: 2654, target: 2638 }, { ...ctx, atr15: 2, places: [{ price: 2653.5, kind: "high", words: "x" }] });
-    check("refused: the cost (0.35) over 6 % of the risk (4.00)", !cost.ok && /cost would be 8.8 %/.test(cost.reason), why(cost));
+    check("refused: the cost (0.35) over 6 % of the risk (4.00)", !cost.ok && /spread would be 8.8 %/.test(cost.reason), why(cost));
     const fri = checkDecision(a!, { ...ctx, nowSec: Date.parse("2026-12-11T16:20:00Z") / 1000 });
     const brk = checkDecision(a!, { ...ctx, nowSec: Date.parse("2026-12-09T21:20:00Z") / 1000 });
     check("refused: gold on Friday from 16:00 UTC and in the 21-22 UTC break", !fri.ok && /weekend/.test(fri.reason) && !brk.ok && /daily break/.test(brk.reason), `${why(fri)} / ${why(brk)}`);
@@ -412,9 +428,9 @@ async function main() {
     const bok = checkDecision(bA, bctx);
     check("a good Bitcoin sell: risk $1,100 = 2.75 x ATR1h, stop $150 past the swing, 1:2 — passes (no target cap)", bok.ok && bok.target === 89800, why(bok));
     const bcost = checkDecision({ ...bA, stop: 92700, target: 89900 }, { ...bctx, places: [{ price: 92650, kind: "high", words: "x" }] });
-    check("Bitcoin: a $700 risk is in the ATR band but the $45 cost is over 6 % of it", !bcost.ok && /cost would be/.test(bcost.reason), why(bcost));
+    check("Bitcoin: a $700 risk is in the ATR band but the $45 cost is over 6 % of it", !bcost.ok && /spread would be/.test(bcost.reason), why(bcost));
     const bband = checkDecision({ ...bA, stop: 92500, target: 90500 }, { ...bctx, places: [{ price: 92450, kind: "high", words: "x" }] });
-    check("Bitcoin: the risk band is in 1-hour ATR (1.5–5), not the 15-minute one", !bband.ok && /1-hour ATR, outside 1.5-5/.test(bband.reason), why(bband));
+    check("Bitcoin: the risk band is in 1-hour ATR (1.5–5), not the 15-minute one", !bband.ok && /1-hour ATR \(1.5-5 is accepted\)/.test(bband.reason), why(bband));
     const bfri = checkDecision(bA, { ...bctx, nowSec: Date.parse("2026-12-11T20:10:00Z") / 1000 });
     check("Bitcoin: no trade from Friday 20:00 UTC", !bfri.ok && /Friday 20:00/.test(bfri.reason), why(bfri));
   }
@@ -422,44 +438,29 @@ async function main() {
   // ───────────── 6. the words ─────────────
   console.log("\nthe words");
   {
-    const w: TradeWords = {
+    // (the texts word for word, and the sweep over every owner-facing text: scripts/verify-analysis-words.ts)
+    const w: AnalysisWords = {
       pair: "XAU_USD",
       strategy: "trendline",
+      situation: sit(),
       side: "sell",
       entryType: "market",
       entry: 2651.4,
       stop: 2658.9,
-      target: 2628.9,
+      target: 2636.4,
       priceNow: 2651.4,
       at: Date.parse("2026-12-09T13:47:00Z") / 1000,
-      foundLevel: "above the 1-hour swing high 2657.80 (14:00 UTC)",
-      riskPct: 0.5,
-      for: ["lower highs since the break", "a pin bar at the line — the order block above holds"],
+      foundLevel: "the 1-hour swing high 2657.80",
+      for: ["lower highs since the break", "a pin bar at the line; the order block above holds"],
       against: ["the 4-hour structure is up"],
-      risk: "a close above the stop loss level would end it",
+      risk: "a close above 2658 would end it",
       news: ["USD CPI 13:30 UTC, high — already out"],
-      alsoOpen: ["AI Fibonacci sell 2649.10, stop 2655.00"],
+      alsoOpen: ["Fibonacci idea, leans down from 2649.10, wrong above 2655.00"],
     };
-    const msg = tradeMessage(w);
-    check(
-      "the message: headline, entry now, stop in pips with the AI's % risk and the code's level, target in pips with 1:3.0, the 5 h close, reasons, news, also open, the footer",
-      msg.startsWith("🤖 AI TRADE · XAU/USD SELL · Trendline touch") && msg.includes("Entry 2651.40 now (13:47 UTC)") && msg.includes("Stop 2658.90 · 75 pips — above the 1-hour swing high 2657.80") && msg.includes(" · AI suggests risking 0.5 % of the account") && msg.includes("Target 2628.90 · 225 pips · 1:3.0") && msg.includes("Closed after 5 h if neither is hit") && msg.includes("AI's reasons — for:") && msg.includes("News: USD CPI") && msg.includes("Also open: AI Fibonacci sell") && msg.endsWith("A flag for your own call; nothing is traded for you."),
-      msg.split("\n").slice(0, 4).join(" | ")
-    );
-    const lim = tradeMessage({ ...w, entryType: "limit", entry: 2655, validUntil: Date.parse("2026-12-09T14:45:00Z") / 1000 });
-    const btc = tradeMessage({ ...w, pair: "BTC_USD", entry: 92000, stop: 93100, target: 88700, priceNow: 92000, foundLevel: "above the 1-hour swing high 92,950" });
-    check("a limit says it is a trade only if reached, with its expiry", lim.includes("SELL at 2655.00 if price comes back (now 2651.40) · until 14:45 UTC — a trade only if reached"));
-    check("Bitcoin in $: \"Stop 93,100 · $1,100\", closed after 72 hours of trading", btc.includes("Stop 93,100 · $1,100") && btc.includes("Target 88,700 · $3,300 · 1:3.0") && btc.includes("72 hours of trading"));
-    const all = [msg, lim, btc, notReachedLine({ pair: "XAU_USD", side: "buy", entry: 2645, validUntil: Date.parse("2026-12-09T14:45:00Z") / 1000 })];
-    check("no order words in any message, even when the AI's own words had them (\"order block\", \"stop loss\")", all.every((m) => !ORDER_WORDS.test(m)) && aiWords("sell the order block, stop loss above", 100) === "sell the block, stop above", all.map((m) => m.match(ORDER_WORDS)?.[0]).filter(Boolean).join());
-    const long = tradeMessage({ ...w, for: Array(3).fill("x".repeat(140)), against: Array(3).fill("y".repeat(140)), risk: "z".repeat(200) });
-    check("a message with long reasons still fits a caption (≤ 1024)", long.length <= 1024 && fitCaption(long) === long, `${long.length} characters`);
-    const enteredAt = Date.parse("2026-12-09T13:48:00Z") / 1000;
-    const base = { pair: "XAU_USD" as Market, strategy: "trendline" as const, direction: "short" as const, entry: 2651.4, take_profit: 2628.9, enteredAt };
-    const won = closeLine({ ...base, outcome: "win", outcome_r: 3, outcome_price: 2628.9, endedAt: enteredAt + 2 * H1 + 600 });
-    const lost = closeLine({ ...base, outcome: "loss", outcome_r: -1, outcome_price: 2658.9, endedAt: enteredAt + 3000 });
-    const timed = closeLine({ ...base, outcome: "expired", outcome_r: 0.97, outcome_price: 2644.1, endedAt: enteredAt + 5 * H1 });
-    check("the close lines: target (+3.0R, +225 pips, held 2 h 10 min), stop (−1.0R, −75 pips), the 5 h close", won === "✅ XAU/USD SELL (Trendline touch, AI) — target reached 2628.90: +3.0R (+225 pips), held 2 h 10 min" && lost.startsWith("❌ XAU/USD SELL (Trendline touch, AI) — stop reached 2658.90: −1.0R (−75 pips)") && timed === "⏱ XAU/USD SELL (Trendline touch, AI) — closed after 5 h at 2644.10: +1.0R (+73 pips)" && ![won, lost, timed].some((m) => ORDER_WORDS.test(m)), `${won} / ${timed}`);
+    const msg = analysisMessage(w);
+    check("the message: which way it leans, what price is doing, the price now, where it is wrong with the distance in pips, the target at 1:2, news, what else is followed, the footer", msg.startsWith("🤖 AI ANALYSIS · Gold · leans down\nTrendline: 3rd touch of a 1-hour falling line") && msg.includes("\nPrice now 2651.40 (13:47 UTC)\n") && msg.includes("\nWrong above 2658.90 (75 pips away, just past the 1-hour swing high 2657.80)\n") && msg.includes("\nPossible target 2636.40 (150 pips, 1:2)\n") && msg.includes("News: USD CPI") && msg.includes("Also followed: Fibonacci idea") && msg.endsWith("Analysis only, no track record. You decide."), msg.split("\n").slice(0, 4).join(" | "));
+    const long = analysisMessage({ ...w, for: Array(3).fill("the lower highs ".repeat(12)), against: Array(3).fill("the higher lows ".repeat(12)), risk: "a close above the line ".repeat(12), news: Array(4).fill("USD Non-Farm Employment Change 13:30 UTC, high — in 1 h 10 min"), alsoOpen: Array(4).fill(w.alsoOpen![0]) });
+    check("a message with the longest reasons still fits a caption (≤ 1024)", long.length <= 1024 && fitCaption(long) === long && long.endsWith("You decide."), `${long.length} characters`);
   }
 
   // ───────────── 7. the calendar ─────────────
@@ -502,7 +503,7 @@ async function main() {
       const ratio = 2;
       if (ratio * risk > cap * 0.97) continue;
       const target = side === "sell" ? price - ratio * risk : price + ratio * risk;
-      return { trade: true, direction: side, entryType: "market", entry: price, stop: Number(stop.toFixed(2)), target: Number(target.toFixed(2)), stopWhy: "beyond the swing", for: ["structure"], against: ["none"], risk: "a close beyond the swing", riskPct: 0.5, confidence: "medium" };
+      return { worth: true, leans: side === "sell" ? "down" : "up", from: "now", price, wrongAt: Number(stop.toFixed(2)), target: Number(target.toFixed(2)), wrongWhy: "beyond the swing", for: ["structure"], against: ["a small candle"], risk: "a close beyond the swing", confidence: "medium" };
     }
     return null;
   };
@@ -538,8 +539,8 @@ async function main() {
     check("the decision prompt carries none of the old review's phrases or test figures", !banned.test(text + sys), (text + sys).match(banned)?.[0] ?? "");
     check(
       "it gives the situation, the live price, the bounds in pips, the missing picture, the candles (15m 64, 1h 72, 4h 30, daily 20) and says when unsure no trade is good",
-      text.includes(s0.words) && text.includes("LIVE PRICE NOW") && /stop distance from the entry: \d+ pips to \d+ pips/.test(text) && text.includes("the 4-hour picture could not be made") && text.includes("15-minute, last 64:") && text.includes("1-hour, last 72:") && text.includes("4-hour, last 30:") && text.includes("Daily, last 20:") && sys.includes("no trade is a good answer") && sys.includes("TRENDLINE TOUCH") && sys.includes("FIBONACCI RETRACEMENT") && sys.includes("TREND SCALP"),
-      text.split("\n").find((l) => l.includes("stop distance")) ?? ""
+      text.includes(s0.words) && text.includes("LIVE PRICE NOW") && /distance from the start price to the wrong level: \d+ pips to \d+ pips/.test(text) && text.includes("the 4-hour picture could not be made") && text.includes("15-minute, last 64:") && text.includes("1-hour, last 72:") && text.includes("4-hour, last 30:") && text.includes("Daily, last 20:") && sys.includes('"not worth it" is a good answer') && ["REJECTION:", "BREAKOUT:", "RETEST:", "FIBONACCI RETRACEMENT", "PULLBACK after a break of structure"].every((x) => sys.includes(x)) && sys.includes("nothing is bought or sold by this system") && sys.includes("Never claim a chance"),
+      text.split("\n").find((l) => l.includes("to the wrong level")) ?? ""
     );
   }
 
@@ -547,9 +548,10 @@ async function main() {
   console.log("\nthe flow");
   /** a stand-in AI: a valid trade for the side asked about, with its stop just beyond a place the code will find; or "no trade" */
   const mkAnswer = (q: ImageQuestion, nowSec: number, kind: "trade" | "no" = "trade"): string => {
-    const side = /THE SITUATION \([^,]+, (buy|sell) side/.exec(q.text)?.[1] as "buy" | "sell";
+    const way = /THE SITUATION \([^,]+, leans (up|down)/.exec(q.text)?.[1];
+    const side = way === "up" ? "buy" : way === "down" ? "sell" : null;
     const t = kind === "trade" && side ? planTrade(nowSec, side) : null;
-    return JSON.stringify(t ?? { trade: false, why: ["no rejection candle yet"], watchFor: "a rejection at the level", askAgainIf: null });
+    return JSON.stringify(t ?? { worth: false, why: ["no rejection candle yet"], watchFor: "a rejection at the level", askAgainIf: null });
   };
   function harness(f: ReturnType<typeof fakeDb>, at: number, answer: (q: ImageQuestion) => Promise<ImageAnswer> | ImageAnswer, out: Outbox, extra: Partial<AiLedOptions> = {}): AiLedOptions {
     return {
@@ -576,12 +578,12 @@ async function main() {
   const outbox = (): Outbox => ({ photos: [], texts: [], pushes: [], asks: [] });
   const asAnswer = (text: string): ImageAnswer => ({ text, finishReason: "stop", costUsd: 0.06, model: "test-model", withImage: true, images: 3 });
 
-  // the placeholders: nothing queued, the rules live
+  // before the switch: nothing queued, the rules live
   {
     const f = fakeDb();
     const out = outbox();
     const notes = await runAiLed(f.db, { ...harness(f, C + 40, () => asAnswer("{}"), out), aiFrom: undefined });
-    check("with the placeholders the rules stay live, the AI decides nothing and nothing is queued", rulesLiveAt("XAU_USD", C) && !aiDecidesAt("XAU_USD", C) && Number.isFinite(AI_LED_FROM) && Number.isFinite(BTC_AI_FROM) && f.decisions().length === 0 && out.asks.length === 0, notes.join(" | ").slice(0, 160));
+    check("before the switch the rules stay live, the AI analyses nothing and nothing is queued", rulesLiveAt("XAU_USD", C) && !aiDecidesAt("XAU_USD", C) && Number.isFinite(AI_LED_FROM) && Number.isFinite(BTC_AI_FROM) && f.decisions().length === 0 && out.asks.length === 0, notes.join(" | ").slice(0, 160));
   }
 
   const f = fakeDb();
@@ -591,7 +593,7 @@ async function main() {
   // two runs at once at the close: one set of decision rows
   const r1 = await Promise.all([runAiLed(f.db, harness(f, C + 40, (q) => asAnswer(mkAnswer(q, C + 40)), out, { mode: "read-only" })), runAiLed(f.db, harness(f, C + 40, (q) => asAnswer(mkAnswer(q, C + 40)), out, { mode: "read-only" }))]);
   const queued = f.decisions();
-  check("the close read queues each situation once, under two runs at once (read-only: no AI call)", queued.length === snapC.situations.length && queued.every((d) => d.p.status === "queued" && d.p.ask === 1) && out.asks.length === 0, `${queued.map((d) => d.p.strategy).join(", ")}; ${r1.flat().join(" | ").slice(0, 200)}`);
+  check("the close read queues each situation once, under two runs at once (read-only: no AI call)", queued.length === new Set(snapC.situations.filter((x) => !x.hold).map((x) => x.strategy)).size && queued.every((d) => d.p.status === "queued" && d.p.ask === 1) && out.asks.length === 0, `${queued.map((d) => d.p.strategy).join(", ")}; ${r1.flat().join(" | ").slice(0, 200)}`);
   // the first decision, a minute later: the AI answers a trade
   const firstStrategy = [...queued].sort((a, b) => ["trend", "trendline", "fibonacci"].indexOf(a.p.strategy) - ["trend", "trendline", "fibonacci"].indexOf(b.p.strategy))[0].p.strategy;
   const n2 = await runAiLed(f.db, harness(f, C + 100, (q) => asAnswer(mkAnswer(q, C + 100)), out));
@@ -602,11 +604,11 @@ async function main() {
     const row = f.tables.signals.find((r) => isAiSignal(r as { strategy: string; variant: string }))!;
     return row.variant === aiVariant(C - 900, firstStrategy, d1.p.trade!.side) && Date.parse(String(row.created_at)) / 1000 === Math.ceil((C + 100) / 60) * 60 && String(row.sl_basis).startsWith("Beyond the ") && lockOf(String(row.tp_basis)) === null && holdBarsOf(String(row.tp_basis)) === 20 && (row.confirmations as Record<string, boolean>)[MESSAGE_SENT] === true && f.tables.market_state.some((m) => String(m.dedupe_key) === tradedKey(firstStrategy, d1.p.situation.id));
   })(), d1.p.reason ?? d1.p.trade ? `${d1.p.trade?.side} ${d1.p.trade?.entry} / ${d1.p.trade?.stop} / ${d1.p.trade?.target}` : String(d1.p.reason));
-  check("exactly ONE Telegram message for the trade (a picture with its caption) and ONE calm phone notice", out.photos.length === 1 && out.texts.length === 0 && out.pushes.length === 1 && out.photos[0].caption.startsWith("🤖 AI TRADE · XAU/USD") && !ORDER_WORDS.test(out.photos[0].caption) && d1.p.notice === "sent" && d1.p.push === "sent", out.photos[0]?.caption.split("\n").slice(0, 3).join(" | "));
+  check("exactly ONE Telegram message for the trade (a picture with its caption) and ONE calm phone notice", out.photos.length === 1 && out.texts.length === 0 && out.pushes.length === 1 && out.photos[0].caption.startsWith("🤖 AI ANALYSIS · Gold · leans ") && !ORDER_WORDS.test(out.photos[0].caption) && d1.p.notice === "sent" && d1.p.push === "sent", out.photos[0]?.caption.split("\n").slice(0, 3).join(" | "));
   // the other decisions of the close: the AI says no — nothing sent
   for (let k = 0; k < 4; k++) await runAiLed(f.db, harness(f, C + 160 + 60 * k, (q) => asAnswer(mkAnswer(q, C + 160, "no")), out));
   const rest = f.decisions().filter((d) => d.p.strategy !== firstStrategy);
-  check("the other situations of the close are asked in the next runs; 'no trade' sends nothing", (snapC.situations.length < 2 || rest.length > 0) && rest.every((d) => d.p.status === "no-trade") && out.photos.length === 1 && out.texts.length === 0 && out.pushes.length === 1, rest.map((d) => `${d.p.strategy} ${d.p.status}`).join(", "));
+  check("the other situations of the close are asked in the next runs; 'no trade' sends nothing", (queued.length < 2 || rest.length > 0) && rest.every((d) => d.p.status === "no-trade") && out.photos.length === 1 && out.texts.length === 0 && out.pushes.length === 1, rest.map((d) => `${d.p.strategy} ${d.p.status}`).join(", "));
   const spent = f.decisions().filter((d) => d.p.called).length;
   check("each AI call is recorded with its cost on its row", spent === out.asks.length && f.decisions().every((d) => !d.p.called || (d.p.costKnown && d.p.costUsd === 0.06)), `${spent} calls`);
   // the same strategy at a later close: busy while the AI trade is open
@@ -615,7 +617,7 @@ async function main() {
     const next = { ...later.p.situation, close: C + 900, id: `${later.p.situation.id}-other` };
     const { queueDecisions } = await import("../lib/ai-led/job");
     const notes = await queueDecisions(f.db, "XAU_USD", C + 900, { ...snapC, situations: [next], candles: snapC.candles }, (C + 940) * 1000, ENV);
-    check("a new situation of the same strategy is not queued while its AI trade is open", notes.some((n) => /not queued — an AI .* trade is open/.test(n)) && !f.decisions().some((d) => d.p.close === C + 900), notes.join(" | "));
+    check("a new situation of the same strategy is not queued while its AI trade is open", notes.some((n) => /not queued — an earlier .* idea is still being followed/.test(n)) && !f.decisions().some((d) => d.p.close === C + 900), notes.join(" | "));
   }
   // the trade ends (the follower writes its outcome): one close line, once
   {
@@ -623,7 +625,7 @@ async function main() {
     Object.assign(row, { outcome: "loss", outcome_r: -1, outcome_price: row.stop_loss, outcome_at: new Date((C + 1800) * 1000).toISOString() });
     await runAiLed(f.db, harness(f, C + 2000, () => asAnswer("{}"), out));
     await runAiLed(f.db, harness(f, C + 2060, () => asAnswer("{}"), out));
-    check("when the trade ends, ONE close line, never twice", out.texts.length === 1 && /^❌ XAU\/USD (BUY|SELL) \(.*, AI\) — stop reached .*: −1\.0R \(−\d+ pips\)/.test(out.texts[0]), out.texts[0]);
+    check("when the trade ends, ONE close line, never twice", out.texts.length === 1 && /^❌ Gold update · .* \(leaned (up|down)\): the idea was wrong at [\d.]+ after .*\. Price went \d+ pips against it \(−1\.0R\)\.$/.test(out.texts[0]), out.texts[0]);
     // no close line for a row whose message never went out
     f.tables.signals.push({ ...structuredClone(row), id: "silent", variant: aiVariant(C - 1800, "fibonacci", "buy"), strategy: "fibonacci", confirmations: { [MESSAGE_SENT]: false } });
     await runAiLed(f.db, harness(f, C + 2120, () => asAnswer("{}"), out));
@@ -769,7 +771,7 @@ async function main() {
     const p3 = { ...p };
     put(g3, p3);
     await Promise.all([followUp(g3.db, "XAU_USD", deps(g3, C + 3700, o3, { minutes: async () => [] })), followUp(g3.db, "XAU_USD", deps(g3, C + 3700, o3, { minutes: async () => [] }))]);
-    check("not reached by its expiry, two runs at once: expired, ONE 'not reached' line, no row", statusOf(g3, p3).status === "expired" && o3.texts.length === 1 && /^⌛ XAU\/USD buy at 2645\.00 not reached by .* — no trade, not counted$/.test(o3.texts[0]) && g3.tables.signals.length === 0, o3.texts[0]);
+    check("not reached by its expiry, two runs at once: expired, ONE 'not reached' line, no row", statusOf(g3, p3).status === "expired" && o3.texts.length === 1 && /^⌛ Gold update · trendline \(leaned up\): price did not come to the area 2645\.00 by \d\d:\d\d UTC\. Dropped, not counted\.$/.test(o3.texts[0]) && g3.tables.signals.length === 0, o3.texts[0]);
     const g4 = fakeDb();
     const o4 = outbox();
     const p4 = { ...p, notice: "failed" as const };
@@ -832,7 +834,7 @@ async function main() {
     check("the hourly AI suggestion runs only while the old rules are live", /if \(rulesLiveAt\("XAU_USD", Math\.floor\(started \/ 1000\)\)\) \{\s*after\(async \(\) => \{\s*const ai = await runAiSuggest/.test(watch) && !watch.includes("@/lib/push"));
     check("the follower follows AI rows minute by minute with their own stop rule and time close (both readers)", outcomes.includes("(strategyOf(r) !== null || aiStrategyOf(r) !== null)") && outcomes.includes("const ai = aiStrategyOf(r) !== null;") && outcomes.includes("gridOffset: aiGridOffset(firedAt)"));
     check("the feed route shows rules and AI rows, and every open AI row whatever its age", signals.includes(".filter(isShownSignal)") && signals.includes('.like("variant", `${AI_KEY_PREFIX}%`).eq("status", "active").is("outcome", null)'));
-    check("the repeated alarm keeps the rules' rows only (an AI trade gets one calm notice, no alarm)", src("lib/push.ts").includes("if (!isLiveSignal(s as") && src("lib/push.ts").includes('kind: "setup", title: s.title'));
+    check("a push is one calm notice: the repeating alarm is gone from the code", !/tradeAlarm|repeatTradeAlarms|TRADE OPEN/.test(src("lib/push.ts")) && src("lib/push.ts").includes('kind: "setup", title: s.title'));
     check("the Backtests page says there is no backtest of the AI; the README too", /There is no backtest of the AI/.test(src("app/backtests/page.tsx")) && /no backtest of the AI/i.test(src("README.md")));
   }
 
@@ -933,7 +935,7 @@ async function main() {
     const path = [...mk(at, 6), { time: at + 360, open: 2645, high: 2645, low: 2637, close: 2638, volume: 1 }];
     const f = followTradeMinutes({ direction: "long", entry: 2645, stop_loss: 2638, take_profit: 2666, firedAt: at * 1000 }, path, { lock: null, maxHoldBars: 20, now: at + 600, gridOffset: aiGridOffset(at * 1000) });
     const line = f.settlement ? closeLine({ pair: "XAU_USD", strategy: "trendline", direction: "long", entry: 2645, outcome: "loss", outcome_r: -1, outcome_price: 2638, take_profit: 2666, enteredAt: at, endedAt: aiEndTime(f.settlement) }) : "";
-    check("the close line's held time is from the real minute (stop reached at 14:13 after an entry at 14:07: held 6 min)", / held 6 min$/.test(line) && src("lib/engine/outcomes.ts").includes("hitTime: ai ? aiEndTime(res)"), line);
+    check("the close line's held time is from the real minute (stop reached at 14:13 after an entry at 14:07: held 6 min)", / after 6 min\. Price went 70 pips against it \(−1\.0R\)\.$/.test(line) && src("lib/engine/outcomes.ts").includes("hitTime: ai ? aiEndTime(res)"), line);
     // the 15-minute fallback never scores the candle of the entry
     const entry = Date.parse("2026-12-01T14:14:00Z");
     const c15 = [
@@ -987,11 +989,11 @@ async function main() {
     const drawOff = aiStatusOf([], at, { ...ENV, AI_DRAW: "off" }, { decides: true });
     const spent = aiStatusOf([], at, { ...ENV, AI_DAILY_USD: "0.1" }, { decides: true, decisions: [{ close: at - 900, status: "no-trade", called: true, costUsd: 0.06, costKnown: true }, { close: at - 1800, status: "no-trade", called: true, costUsd: 0.06, costKnown: true }] });
     check(
-      "the AI's state: decisions that keep getting no answer = failing; AI_DRAW=off says drawings off and AI trades still sent; the budget spent by decisions = no AI trade until 00:00 UTC",
-      failing.status === "failing" && /the last 3 AI decisions got no answer/.test(failing.why ?? "") && aiStatusLine({ drawing: null, stale: false, note: null, status: drawOff.status, statusWhy: drawOff.why, decides: true, lastAnswers: [] }).text.startsWith("AI drawings off — AI trades still sent") && spent.status === "budget reached" && aiStatusLine({ drawing: null, stale: false, note: null, status: "budget reached", decides: true, lastAnswers: [] }).text === "Daily AI budget reached — no AI trade is sent until 00:00 UTC",
+      "the AI's state: questions that keep getting no answer = failing; AI_DRAW=off says drawings off and analysis still sent; the budget spent = no analysis until 00:00 UTC",
+      failing.status === "failing" && /the last 3 questions got no answer/.test(failing.why ?? "") && aiStatusLine({ drawing: null, stale: false, note: null, status: drawOff.status, statusWhy: drawOff.why, decides: true, lastAnswers: [] }).text.startsWith("AI drawings off, analysis still sent") && spent.status === "budget reached" && aiStatusLine({ drawing: null, stale: false, note: null, status: "budget reached", decides: true, lastAnswers: [] }).text === "Today's AI budget is used: no analysis until 00:00 UTC",
       `${failing.status}: ${failing.why} / ${drawOff.status} / ${spent.status}`
     );
-    check("the strategy panels do not say 'the AI decides' when nothing can be decided (off, not configured, budget reached); /api/ai-led gives the same state", haltedWords("budget reached") === "daily AI budget reached — no AI trade until 00:00 UTC" && haltedWords("on") === null && haltedWords("failing") === null && src("app/api/ai-led/route.ts").includes("live: switched && canDecide(st.status)"));
+    check("the panels say so when nothing can be analysed (off, not configured, budget reached); /api/ai-led gives the same state", haltedWords("budget reached") === "today's AI budget is used: no analysis until 00:00 UTC" && haltedWords("on") === null && haltedWords("failing") === null && src("app/api/ai-led/route.ts").includes("live: switched && canDecide(st.status)"));
   }
   {
     // the one-minute check: the AI work starts beside the settle; a slow settle answers 200
@@ -1002,14 +1004,230 @@ async function main() {
     );
     check("/api/watch answers 200 (with a warning) when the check is only slow; 500 for a real error", /if \(settleTimedOut\(message\)\) return NextResponse\.json\(\{ ok: true, settled: null, warning:/.test(watch) && watch.includes('{ status: 500 }'));
     // the phone notice and the open AI trade card
-    check("the AI trade's phone notice opens the LIVE page (gold '/', Bitcoin '/btc'), where its levels are drawn", aiTradeNotice({ id: "x", title: "t", body: "b", closedAt: C }).url === "/" && src("lib/ai-led/job.ts").includes('pair === "BTC_USD" ? "/btc" : "/"'));
-    const card = src("components/StrategyOpenCard.tsx");
-    check("the open AI trade's card says it was sent to Telegram — never 'followed silently' or 'setup'", src("components/AiStrategyPanel.tsx").includes("<StrategyOpenCard ai ") && card.includes("AI trade, sent to Telegram — followed to its stop, its target or the time close; no new AI trade of this strategy until it ends.") && /ai \? `AI trade, /.test(card));
+    check("the phone notice opens the LIVE page (gold '/', Bitcoin '/btc'), where the idea is drawn", analysisNotice({ id: "x", title: "t", body: "b", closedAt: C }).url === "/" && src("lib/ai-led/job.ts").includes('pair === "BTC_USD" ? "/btc" : "/"'));
     check("the chart's 'AI bias' tag sits at the bottom-left of the pane, not under the legend at the top-left", /tag\(`AI bias: [^\n]*, 8, mediaSize\.height - 6,/.test(src("components/chartOverlay.ts")));
     // the AI's reasons in the feed carry no order words
     const pv = payload({ trade: tradeOf({ for: ["sell signal at the order block"], against: ["take profit too far"], risk: "a stop loss sweep" }), variant: aiVariant(C - 900, "trendline", "sell") });
     const note = String(aiSignalRow(pv, C + 120, { with4h: false, newsNear: false }).vision_note);
-    check("the AI's reasons kept on the row (shown in the feed) carry no order words", !ORDER_WORDS.test(note) && /For: sell sign at the block/.test(note), note);
+    check("the AI's points kept on the row carry no order words: such a point is left out, never translated", note === "" && aiWords("lower highs below the order block", 100) === "lower highs below the order block", note);
+  }
+
+  // ───────────── 15. the trendline steps (10 December 2026) ─────────────
+  console.log("\nthe trendline steps");
+  const T0 = C - (C % H1) + 900; // a quarter past the hour
+  const lineOf = (id = "H1:d:100-200", dir: 1 | -1 = -1, tf: "H1" | "H4" = "H1"): TaLine => ({ tf, id, dir, a: { time: 100, price: 2651 }, b: { time: 200, price: 2651 }, points: [], touches: [], state: "touching", valueNow: 2651, slope: 0, band: 2 });
+  const stepSit = (step: AskedStep, over: Partial<Situation> = {}): Situation => {
+    const dir: 1 | -1 = step === "rejection" ? -1 : 1;
+    return sit({ step, dir, id: `tl:d:100-200:${step === "rejection" ? "300" : step === "breakout" ? "brk:400" : "ret:500"}`, stateKey: step === "rejection" ? "3:rejection" : step === "retest" ? "retest:1" : "breakout", close: T0, level: 2651, band: 2, line: lineOf(), words: `${step.toUpperCase()}: x`, places: [], ...over });
+  };
+  const asked = (s: Situation, over: Partial<DecisionPayload> = {}): DecisionPayload => payload({ version: "ai-led-v2", situation: s, close: s.close, called: true, ...over });
+  const none = new Set<string>();
+  const cap = { today: 0, max: 30 };
+  const q = (ss: Situation[], recent: DecisionPayload[] = [], traded = none, c = cap) => planQueue(ss, recent, traded, 2650, c);
+  {
+    const rej = stepSit("rejection");
+    const brk = stepSit("breakout", { close: T0 + 900 });
+    const ret = stepSit("retest", { close: T0 + 1800 });
+    check("rejection, breakout and retest of one line are three questions: each is asked although the one before was answered", q([rej]).queue.length === 1 && q([brk], [asked(rej)]).queue.length === 1 && q([ret], [asked(rej), asked(brk)]).queue.length === 1);
+    check("one question per method a close, and a retest already asked does not hide a breakout beside it", (() => { const r = q([{ ...ret, close: brk.close + 900 }, stepSit("breakout", { close: brk.close + 900, id: "tl:d:7-8:brk:9", level: 2690, line: lineOf("H1:d:7-8") })], [asked({ ...ret, close: brk.close })]); return r.queue.length === 1 && r.queue[0].situation.step === "breakout"; })() && q([ret, { ...brk, close: ret.close }]).queue.length === 1);
+    const twin = stepSit("rejection", { id: "tl:d:101-200:300", line: lineOf("H1:d:101-200"), level: 2654, close: T0 + 3600 });
+    check("the same place: another line's same step and way within two bands is not asked again for 4 hours; further away, or 4 hours on, it is", q([twin], [asked(rej)]).queue.length === 0 && q([{ ...twin, level: 2656 }], [asked(rej)]).queue.length === 1 && q([{ ...twin, close: T0 + 4 * H1 + 900 }], [asked(rej)]).queue.length === 1, q([twin], [asked(rej)]).notes.join());
+    check("…the wider band of the two lines counts, and only a question really put to the AI blocks", q([{ ...twin, level: 2659, band: 5 }], [asked(rej)]).queue.length === 0 && q([twin], [asked(rej, { status: "late", called: false })]).queue.length === 1);
+    const other = stepSit("breakout", { id: "tl:d:101-200:brk:9", line: lineOf("H1:d:101-200"), close: T0 + 1800 });
+    check("the other way at the same place is not asked for 4 closes — unless it is the same line moving on from its rejection to its breakout", q([other], [asked(rej)]).queue.length === 0 && q([{ ...other, close: T0 + 4 * 900 }], [asked(rej)]).queue.length === 1 && q([{ ...brk, close: T0 + 900 }], [asked(rej)]).queue.length === 1);
+    const later = { ...ret, close: ret.close + 900 };
+    check("a step whose question got no answer, came too late or met a busy method is asked ONCE more while it is there", (["no-answer", "late"] as const).every((status) => q([later], [asked(ret, { status })]).queue[0]?.ask === 2) && q([later], [asked(ret, { status: "skipped", busy: true, called: false })]).queue.length === 1 && q([later], [asked(ret, { status: "skipped", reason: "today's AI budget is used", called: false })]).queue.length === 0 && q([{ ...ret, close: ret.close + 1800 }], [asked(ret, { status: "no-answer" }), asked(later, { status: "no-answer" })]).queue.length === 0);
+    const again = asked(ret, { askAgainIf: { closeBelow: 2660 } });
+    check("repeated questions stop at 24 of the day's 30; a new situation may still use all 30", q([later], [again], none, { today: 24, max: 30 }).queue.length === 0 && q([later], [again], none, { today: 23, max: 30 }).queue.length === 1 && q([ret], [], none, { today: 29, max: 30 }).queue.length === 1 && q([ret], [], none, { today: 30, max: 30 }).queue.length === 0);
+    check("what is shown but not to be asked about (the daily break, no near level) is not queued, with its reason", q([{ ...brk, hold: "no near level where the idea would be wrong" }]).queue.length === 0 && /no near level/.test(q([{ ...brk, hold: "no near level where the idea would be wrong" }]).notes.join()));
+  }
+  {
+    // a row queued by the version before: a bare touch is not asked about; a touch with its candle is a rejection
+    const g = fakeDb();
+    const o = outbox();
+    const touch = payload({ close: C, status: "queued", attempts: 0, at: isoS(C + 20), situation: sit({ close: C, stateKey: "3:touch" }) });
+    put(g, touch);
+    // the close itself was read already (by the version before): only the question is left
+    g.tables.market_state.push({ pair: "XAU_USD", timeframe: "AI", kind: "zone", dedupe_key: readKey(C), payload: { v: 1, status: "done", at: isoS(C + 20), close: C } });
+    await runAiLed(g.db, { ...harness(g, C + 100, () => asAnswer("{}"), o), load: async (_p, sec) => candlesAt(sec) });
+    check("a bare touch queued before this change is not asked about: no AI call, its row says why", o.asks.length === 0 && g.decisions().some((d) => d.key === decideKey("trendline", C) && d.p.status === "skipped" && /touch alone/.test(d.p.reason ?? "")), g.decisions().map((d) => `${d.p.strategy} ${d.p.status}`).join(", "));
+    check("the step of a stored row: its own; an old touch with its candle is a rejection, a bare touch none", askedStepOf(sit({ stateKey: "3:engulfing" })) === "rejection" && askedStepOf(sit()) === null && askedStepOf(stepSit("retest")) === "retest" && askedStepOf(sit({ strategy: "trend" })) === null);
+  }
+  {
+    // the markers: one per line and step; an old one is a rejection; taken back when the idea is not sent
+    const g = fakeDb();
+    g.tables.market_state.push({ pair: "XAU_USD", timeframe: "AI", kind: "zone", dedupe_key: "ailed:traded:trendline:tl:u:1-2:3", payload: { v: 1, lineId: "u:1-2" } });
+    const s = stepSit("breakout", { line: lineOf("H4:d:5-6", -1, "H4") });
+    await writeTradedMarker(g.db, "XAU_USD", "trendline", s, { close: T0, signalId: "s9", variant: "ai:1:trendline:l" });
+    const t = (await tradedMarkers(g.db, "XAU_USD", [])).taken;
+    check("a marker names its line and step; one written before the steps had names counts as a rejection, the line's breakout and retest stay open", [...t.rejection].join() === "u:1-2" && [...t.breakout].join() === "H4:d:5-6" && t.retest.size === 0);
+    await deleteTradedMarker(g.db, "XAU_USD", "trendline", s, "ai:other");
+    const still = (await tradedMarkers(g.db, "XAU_USD", [])).taken.breakout.size;
+    await deleteTradedMarker(g.db, "XAU_USD", "trendline", s, "ai:1:trendline:l");
+    check("only the idea that wrote a marker takes it back", still === 1 && (await tradedMarkers(g.db, "XAU_USD", [])).taken.breakout.size === 0);
+
+    const run = async (refuse: boolean, over: Partial<DecisionPayload> = {}, d: Partial<DecideDeps> = {}) => {
+      const h = fakeDb();
+      const o = outbox();
+      const sitn = stepSit("rejection", { close: C });
+      const p = asked(sitn, { close: C, status: "stored", at: isoS(C + 60), askedAt: C + 60, trade: tradeOf({ stop: 2659, target: 2632 }), variant: aiVariant(C - 900, "trendline", "sell"), signalId: "s1", foundLevel: "x", ...over });
+      put(h, p);
+      h.tables.signals.push({ ...aiSignalRow(p, C + 120, { with4h: false, newsNear: false }), id: "s1", created_at: isoS(C + 120) });
+      await writeTradedMarker(h.db, "XAU_USD", "trendline", sitn, { close: C, signalId: "s1", variant: p.variant! });
+      await followUp(h.db, "XAU_USD", deps(h, C + 180, o, refuse ? { sendPhoto: () => Promise.reject(tgError(400)), sendText: () => Promise.reject(tgError(400)), ...d } : d));
+      return { h, o, p, used: (await tradedMarkers(h.db, "XAU_USD", [])).taken.rejection.size };
+    };
+    const refused = await run(true);
+    const went = await run(false);
+    check("an idea Telegram refused is withdrawn with its marker: the line and step may be analysed again; a sent one keeps it", statusOf(refused.h, refused.p).status === "invalid" && refused.used === 0 && statusOf(went.h, went.p).status === "trade" && went.used === 1);
+    const back = await run(false, {}, { price: async () => ({ price: 2651.5, at: C + 180 }) });
+    check("price back through the line before it could be sent: not sent, withdrawn, with that reason", statusOf(back.h, back.p).status === "invalid" && /price is back through the line/.test(statusOf(back.h, back.p).reason ?? "") && back.o.photos.length + back.o.texts.length === 0 && back.used === 0, statusOf(back.h, back.p).reason);
+    // cut off between storing and the marker: the recovery writes it
+    const h = fakeDb();
+    const cutp = asked(stepSit("rejection", { close: C }), { close: C, status: "sending", at: isoS(C + 60), trade: tradeOf(), variant: aiVariant(C - 900, "trendline", "sell") });
+    put(h, cutp);
+    h.tables.signals.push({ ...aiSignalRow(cutp, C + 120, { with4h: false, newsNear: false }), id: "s1" });
+    await followUp(h.db, "XAU_USD", deps(h, C + 200, outbox()));
+    check("a run cut off before the marker was written: the recovery writes it", (await tradedMarkers(h.db, "XAU_USD", [])).taken.rejection.size === 1);
+  }
+  {
+    // the checks: the step's own candle as the wrong level; price back through the line; an area beyond it
+    const wed = Date.parse("2026-12-09T10:20:00Z") / 1000;
+    const a = { trade: true, direction: "buy", entryType: "market", entry: 2654, stop: 2645, target: 2672, stopWhy: "past the breakout candle", for: [], against: [], risk: "", riskPct: null, confidence: "low" } as Extract<DecisionAnswer, { trade: true }>;
+    const s = stepSit("breakout", { close: wed - 300, level: 2651 });
+    const ctx = { pair: "XAU_USD" as Market, situation: s, priceNow: 2654, atr15: 5, atr1h: 12, places: [{ price: 2646, kind: "low" as const, words: "the low of the breakout candle 2646.00" }], targetCap: 40, nowSec: wed };
+    const r = checkDecision(a, ctx);
+    check("the step's own candle is a place to be wrong at", r.ok && r.found.words === "the low of the breakout candle 2646.00", r.ok ? "" : r.reason);
+    const why = (x: ReturnType<typeof checkDecision>) => (x.ok ? "passed" : x.reason);
+    check("a breakout with price back under its line is refused; the line moves on at its own slope", why(checkDecision({ ...a, entry: 2650.5 }, { ...ctx, priceNow: 2650.5 })) === "price is back through the line" && why(checkDecision(a, { ...ctx, situation: { ...s, line: { ...lineOf(), slope: 24 } } })) === "price is back through the line", why(checkDecision(a, { ...ctx, situation: { ...s, line: { ...lineOf(), slope: 24 } } })));
+    check("an area more than the touch band beyond the line is refused; one at the line passes", why(checkDecision({ ...a, entryType: "limit", entry: 2648.9, stop: 2645 }, ctx)) === "the area is on the far side of the line" && checkDecision({ ...a, entryType: "limit", entry: 2651, stop: 2645, target: 2663 }, ctx).ok, why(checkDecision({ ...a, entryType: "limit", entry: 2651, stop: 2645, target: 2663 }, ctx)));
+    const b = (price: number, places: StopPlace[], area?: number, capAt: number | null = 40) => nearestAllowed("XAU_USD", 1, price, 5, 12, capAt, places, area == null ? undefined : { line: area });
+    const low = (p: number): StopPlace => ({ price: p, kind: "low", words: `low ${p}` });
+    check("the nearest place a breakout may be wrong at: from the price, else from an area toward the line, else none (then it is not asked about)", b(2670, [low(2662)])?.area === false && b(2670, [low(2651)]) === null && b(2670, [low(2651)], 2663)?.area === true && b(2670, [low(2640)], 2663) === null && b(2670, [low(2662)], 2663, 10) === null);
+    // a wrong level short of the line disproves nothing: not accepted, and not offered to the AI
+    const near = { ...ctx, places: [{ price: 2653, kind: "low" as const, words: "a swing before the line" }, ...ctx.places], priceNow: 2658 };
+    check("a wrong level on the near side of a trendline step's line is refused, whatever swing it stands behind; one beyond the line passes; a pullback has no such line", why(checkDecision({ ...a, entry: 2658, stop: 2651.5, target: 2671 }, near)) === "the wrong level is not beyond the line" && why(checkDecision({ ...a, entry: 2658, stop: 2645, target: 2684 }, near)) === "passed" && why(checkDecision({ ...a, entry: 2658, stop: 2651.5, target: 2671 }, { ...near, situation: { ...s, strategy: "trend", step: undefined } })) === "passed", why(checkDecision({ ...a, entry: 2658, stop: 2651.5, target: 2671 }, near)));
+    check("…and the AI is told so, in the list of the checks", /for a trendline step, the wrong level is not beyond the line/.test(decideSystem("XAU_USD")));
+    const step = (places: StopPlace[], extreme?: number) => nearestAllowed("XAU_USD", 1, 2656, 5, 12, 40, places, { line: 2650, extreme });
+    check("the place offered to the AI is one whose wrong level ends up beyond the line, and beyond the touch's own furthest price", nearestAllowed("XAU_USD", 1, 2656, 5, 12, 40, [low(2648), low(2653)])?.place.price === 2653 && step([low(2653), low(2648)])!.distance > 6 && step([low(2646.5), low(2648)], 2646.5)!.distance === 9.5 && step([low(2630)]) === null && step([low(2657)]) === null && step([low(2648)], 2630) === null, JSON.stringify(step([low(2646.5), low(2648)], 2646.5)));
+    const ret = { ...stepSit("retest", { close: wed - 300, level: 2651 }), places: [{ price: 2646.4, kind: "low" as const, words: "the low of the retest 2646.40" }] };
+    check("a rejection or a retest is refused with a wrong level inside the touch itself: price has been there already", why(checkDecision({ ...a, stop: 2647, target: 2668 }, { ...ctx, situation: ret })) === "the wrong level is not beyond the low of the retest 2646.40" && why(checkDecision({ ...a, stop: 2646, target: 2670 }, { ...ctx, situation: ret, places: ret.places })) === "passed", why(checkDecision({ ...a, stop: 2646, target: 2670 }, { ...ctx, situation: ret, places: ret.places })));
+  }
+  {
+    // the late 1-hour candle: without it a broken line would read as live
+    const t = C - (C % (4 * H1)) - 7 * H1 + 900; // a quarter past an hour
+    const c = candlesAt(t);
+    const late = { ...c, h1: c.h1.slice(0, -1) };
+    check("at a quarter past, a missing 1-hour candle of the finished hour makes the read wait, then incomplete — never 'done'", readOutcome("XAU_USD", c, t, 40).status === "done" && readOutcome("XAU_USD", late, t, 40).status === "retry" && readOutcome("XAU_USD", late, t, 400).status === "incomplete", `${readOutcome("XAU_USD", late, t, 40).why}`);
+    const late4 = { ...c, h4: c.h4.slice(0, -1) };
+    check("the same for gold's 4-hour candle; Bitcoin's are built from its 1-hour ones", readOutcome("XAU_USD", late4, t, 40).status === "retry" && readOutcome("BTC_USD", late4, t, 40).status === "done");
+    // New York's clocks change at the weekend: gold's 4-hour grid moves an hour before the first candle of the new week
+    const grid = (lastFriday: string, open: string, first4: string, days: string[]) => {
+      const sec = (x: string) => Date.parse(x) / 1000;
+      const bars = (from: number, to: number, n: number): Candle[] => Array.from({ length: Math.max(0, Math.floor((to - from) / n)) }, (_, k) => ({ time: from + k * n, open: 1, high: 1, low: 1, close: 1, volume: 1 }));
+      const friday = sec(lastFriday);
+      return days.map((x) => {
+        const at = sec(x);
+        const h4 = [{ ...bars(friday, friday + 4 * H1, 4 * H1)[0] }, ...bars(sec(first4), at, 4 * H1)];
+        const full: TaCandles = { m15: [...bars(friday, friday + 4 * H1, 900), ...bars(sec(open), at, 900)], h1: [...bars(friday, friday + 4 * H1, H1), ...bars(sec(open), at, H1)], h4, daily: [] };
+        return [readOutcome("XAU_USD", full, at, 40).status, readOutcome("XAU_USD", { ...full, h4: h4.slice(0, -1) }, at, 40).status];
+      });
+    };
+    // autumn 2026: the week opens on Sunday 1 Nov 23:00 UTC, its first 4-hour candle is 22:00-02:00; spring: Sunday 8 Mar 22:00, 21:00-01:00
+    const autumn = grid("2026-10-30T17:00:00Z", "2026-11-01T23:00:00Z", "2026-11-01T22:00:00Z", ["2026-11-02T01:00:00Z", "2026-11-02T01:15:00Z", "2026-11-02T01:30:00Z", "2026-11-02T01:45:00Z", "2026-11-02T02:15:00Z"]);
+    const spring = grid("2026-03-06T18:00:00Z", "2026-03-08T22:00:00Z", "2026-03-08T21:00:00Z", ["2026-03-09T00:45:00Z", "2026-03-09T01:00:00Z"]);
+    check("the Monday after New York's clocks change gold is read at every close: no wait for a 4-hour candle that never comes, and the real first one is still waited for", autumn.every(([x]) => x === "done") && autumn[4][1] === "retry" && spring.every(([x]) => x === "done") && spring[1][1] === "retry", JSON.stringify([autumn, spring]));
+  }
+
+  // ───────────── 16. "the line behind your idea has broken" ─────────────
+  console.log("\nthe line behind an idea");
+  {
+    // 30 one-hour candles at 2640, a flat falling-line at 2651 through the 3rd and the 12th; the idea is read at the 25th close
+    const h0 = Date.parse("2026-12-08T00:00:00Z") / 1000;
+    const bar = (k: number, close: number): Candle => ({ time: h0 + k * H1, open: 2645, high: Math.max(2651, close + 1), low: 2635, close, volume: 1 });
+    const IDEA = h0 + 25 * H1;
+    const world = (closes: number[]): TaCandles => {
+      const h1 = [...Array.from({ length: 25 }, (_, k) => bar(k, 2640)), ...closes.map((x, k) => bar(25 + k, x))];
+      return { h1, h4: [], daily: [], m15: h1.slice(25).flatMap((x) => [0, 1, 2, 3].map((n) => ({ ...x, time: x.time + n * 900, high: Math.min(x.high, 2655) }))) };
+    };
+    const line = { ...lineOf(`H1:d:${h0 + 3 * H1}-${h0 + 12 * H1}`), a: { time: h0 + 3 * H1, price: 2651 }, b: { time: h0 + 12 * H1, price: 2651 } };
+    const oldSit = sit({ close: IDEA, line, stateKey: "3:engulfing" }); // stored since 06:45 UTC: no step, no band, no level
+    const idea = (over: Partial<DecisionPayload> = {}) => payload({ close: IDEA, status: "trade", notice: "sent", situation: oldSit, trade: tradeOf({ entry: 2645, stop: 2659, target: 2617 }), variant: aiVariant(IDEA - 900, "trendline", "sell"), signalId: "i1", ...over });
+    const up = (over: Partial<DecisionPayload> = {}) => idea({ situation: { ...oldSit, step: "breakout", dir: 1 }, trade: tradeOf({ side: "buy", entry: 2654, stop: 2630, target: 2702 }), variant: aiVariant(IDEA - 900, "trendline", "buy"), ...over });
+    check("a rejection's line has broken at a clear close, or at a second close beyond — not by a hair that is taken back, nor before the idea", lineBreakOf(idea(), world([2640, 2655]), IDEA)?.price === 2655 && lineBreakOf(idea(), world([2651.2, 2640]), IDEA) === null && lineBreakOf(idea(), world([2651.2, 2651.3]), IDEA)?.price === 2651.3 && lineBreakOf(idea(), world([2640, 2655]), IDEA + 2 * H1) === null);
+    check("a breakout has failed at the first close back through, by any margin", lineBreakOf(up(), world([2655, 2650.9]), IDEA)?.price === 2650.9 && lineBreakOf(up(), world([2655, 2656]), IDEA) === null);
+    const set = (p: DecisionPayload, signal = true) => {
+      const g = fakeDb();
+      put(g, p);
+      if (signal) g.tables.signals.push({ ...aiSignalRow(p, IDEA + 60, { with4h: false, newsNear: false }), id: "i1", created_at: isoS(IDEA + 60), confirmations: { [MESSAGE_SENT]: true } });
+      return g;
+    };
+    const note = (g: ReturnType<typeof fakeDb>) => g.tables.market_state.find((r) => String(r.dedupe_key).endsWith(":line"))?.payload as LineNote | undefined;
+    const broken = world([2640, 2655]);
+    const at = IDEA + 2 * H1;
+    const g = set(idea());
+    const before = JSON.stringify(g.tables.signals);
+    await Promise.all([detectLineBreaks(g.db, "XAU_USD", broken, (at + 40) * 1000), detectLineBreaks(g.db, "XAU_USD", broken, (at + 40) * 1000)]);
+    const due = note(g)?.status;
+    const o = outbox();
+    await Promise.all([followUp(g.db, "XAU_USD", deps(g, at + 100, o)), followUp(g.db, "XAU_USD", deps(g, at + 100, o))]);
+    await detectLineBreaks(g.db, "XAU_USD", broken, (at + 940) * 1000);
+    await followUp(g.db, "XAU_USD", deps(g, at + 960, o));
+    check("the idea is open, its line breaks: ONE update, under two runs at once, also for an idea stored before the steps had names", due === "due" && o.texts.length === 1 && o.photos.length === 0 && o.pushes.length === 0 && o.texts[0] === `⚠️ Gold update · BREAKOUT of the line behind the ${isoS(IDEA).slice(11, 16)} idea (leans down): a 1-hour candle closed above the falling 1-hour line at 2655.00 (line 2651.00, ${isoS(at).slice(11, 16)} UTC). That weakens the idea. It is wrong above 2659.00.` && note(g)?.status === "sent", o.texts[0]);
+    check("…and the record is unchanged by it: the idea goes on to its own levels", JSON.stringify(g.tables.signals) === before);
+    const w = set(idea({ status: "pending", signalId: undefined, trade: tradeOf({ entryType: "limit", entry: 2649, stop: 2659, target: 2629, fillFrom: at + 8000, validUntil: at + 9000 }) }), false);
+    await detectLineBreaks(w.db, "XAU_USD", broken, (at + 40) * 1000);
+    const ow = outbox();
+    await followUp(w.db, "XAU_USD", deps(w, at + 100, ow));
+    check("an idea still waiting for its area gets it too", ow.texts.length === 1 && /^⚠️ Gold update/.test(ow.texts[0]));
+    const f = set(up());
+    await detectLineBreaks(f.db, "XAU_USD", world([2655, 2650]), (at + 40) * 1000);
+    const of = outbox();
+    await followUp(f.db, "XAU_USD", deps(f, at + 100, of));
+    check("a breakout idea whose breakout fails gets its own words", of.texts.length === 1 && /BREAKOUT FAILED behind the .* idea \(leans up\): a 1-hour candle closed back below/.test(of.texts[0]), of.texts[0]);
+    const reached = world([2640, 2660]);
+    reached.m15[reached.m15.length - 1].high = 2661;
+    const e = set(idea());
+    await detectLineBreaks(e.db, "XAU_USD", reached, (at + 40) * 1000);
+    const oe = outbox();
+    await followUp(e.db, "XAU_USD", deps(e, at + 100, oe));
+    check("no line update when the same candles reached the idea's wrong level: its end update says enough", note(e)?.status === "ended" && oe.texts.length === 0);
+    const x = set(idea());
+    await detectLineBreaks(x.db, "XAU_USD", broken, (at + 40) * 1000);
+    Object.assign(x.tables.signals[0], { outcome: "loss", outcome_r: -1, outcome_price: 2659, outcome_at: isoS(at + 60), status: "closed" });
+    const ox = outbox();
+    await followUp(x.db, "XAU_USD", deps(x, at + 100, ox));
+    check("…nor when it ended before the update could go out: one end update only", note(x)?.status === "ended" && ox.texts.length === 1 && /^❌ Gold update/.test(ox.texts[0]), ox.texts.join(" | "));
+    const send = async (fail: () => Promise<void>) => {
+      const y = set(idea());
+      await detectLineBreaks(y.db, "XAU_USD", broken, (at + 40) * 1000);
+      let n = 0;
+      for (const s of [100, 160]) await followUp(y.db, "XAU_USD", deps(y, at + s, outbox(), { sendText: () => (n++, n === 1 ? fail() : Promise.resolve()) }));
+      return { n, status: note(y)?.status };
+    };
+    const refusedOnce = await send(() => Promise.reject(tgError(429)));
+    const unknown = await send(() => Promise.reject(timeoutError()));
+    check("a refused update is tried again; one whose fate is unknown is never repeated", refusedOnce.n === 2 && refusedOnce.status === "sent" && unknown.n === 1 && unknown.status === "unknown", JSON.stringify([refusedOnce, unknown]));
+    const l = set(idea());
+    await detectLineBreaks(l.db, "XAU_USD", broken, (at + 40) * 1000);
+    const ol = outbox();
+    await followUp(l.db, "XAU_USD", deps(l, at + 3 * H1, ol));
+    check("one found more than 2 hours late is not sent", note(l)?.status === "late" && ol.texts.length === 0);
+    // found late: after an outage the market was open all the time (late); over a weekend it was shut (not late)
+    const found = async (world: TaCandles, after: number) => {
+      const y = set(idea({ pair: "XAU_USD" }));
+      await detectLineBreaks(y.db, "XAU_USD", world, (at + after) * 1000);
+      const oy = outbox();
+      await followUp(y.db, "XAU_USD", deps(y, at + after + 60, oy));
+      return { status: note(y)?.status, texts: oy.texts };
+    };
+    const outage = await found(world([2640, 2655, 2654, 2654, 2654]), 3 * H1 + 40);
+    const weekend = { ...broken, m15: [...broken.m15, { ...broken.m15[broken.m15.length - 1], time: at + 45 * H1 }] };
+    const monday = await found(weekend, 45 * H1 + 940);
+    check("a line broken by the last candle of the week is told at the first read after the weekend, with its day; one first found after 3 hours of open market (an outage) is too late", monday.status === "sent" && monday.texts.length === 1 && monday.texts[0].includes(`(line 2651.00, ${new Date(at * 1000).getUTCDate()} Dec ${isoS(at).slice(11, 16)} UTC)`) && outage.status === "late" && outage.texts.length === 0, `${monday.texts[0]} / ${outage.status}`);
+    check("…a note stored before this is measured from the break itself", lateBy({ breakClose: at }, at + 8000) === 8000 && lateBy({ breakClose: at, seenAt: at + 160_000, openBefore: 900 }, at + 160_060) === 960);
+    check("the line behind an open idea, and behind one waiting for its area, is followed on the chart", (await followedLines(g.db, "XAU_USD")).has(line.id.replace("H1:", "")) && (await followedLines(w.db, "XAU_USD")).size === 1 && (await followedLines(x.db, "XAU_USD")).size === 0);
+    check("the runner looks at the lines behind ideas at every close read, before any question", src("lib/ai-led/runner.ts").indexOf("await detectLineBreaks(") > 0 && src("lib/ai-led/runner.ts").indexOf("await detectLineBreaks(") < src("lib/ai-led/runner.ts").indexOf("await decisionJob("));
   }
 
   console.log(`\n${passed} passed, ${failed} failed`);

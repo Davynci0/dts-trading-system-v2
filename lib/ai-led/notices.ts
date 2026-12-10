@@ -1,19 +1,21 @@
 /**
- * The close line of an AI trade (AI-led design §4.5, step C): one line when it
- * ends — at its target, its stop, or the time close — for the AI rows that
+ * The update when an AI idea ends (AI-led design §4.5): one line — the target
+ * level, the wrong level, or the time — for the AI rows that
  * ended in the last 6 hours and whose own message went out (or may have).
  * Claimed by inserting `ailed:note:<signal id>:close` (one line however many
- * runs). Nothing is sent for "no trade", "no answer", "invalid" or "late":
- * those were never sent in the first place.
+ * runs). Nothing is sent for "not worth it", "no answer", "invalid" or "late":
+ * those were never sent in the first place. Nor for a setup of the hourly scan: its end is on the dashboard only, and
+ * from AI_WATCH_FROM on nothing here runs.
  */
 import type { SupabaseClient } from "@supabase/supabase-js";
-import type { Market } from "@/lib/ta/types";
+import type { AskedStep, Market } from "@/lib/ta/types";
 import { AI_KEY_PREFIX, aiStrategyOf } from "@/lib/types";
 import { CLOSE_LINE_S } from "./config";
 import { noteKey } from "./decisions";
 import { AI_KIND, AI_TIMEFRAME } from "./store";
 import { closeLine } from "./messages";
-import { MESSAGE_SENT, type AiSignalRow } from "./trades";
+import { isSetupRow } from "@/lib/display/analysis";
+import { MESSAGE_SENT, stepOfRow, type AiSignalRow } from "./trades";
 
 export interface NoticeDeps {
   nowSec: number;
@@ -21,7 +23,7 @@ export interface NoticeDeps {
   left: () => number;
 }
 
-/** Sends the close lines due in a market. Returns a line per thing done, for the log. */
+/** Sends the end updates due in a market. Returns a line per thing done, for the log. */
 export async function closeLines(db: SupabaseClient, pair: Market, deps: NoticeDeps): Promise<string[]> {
   const since = new Date((deps.nowSec - CLOSE_LINE_S) * 1000).toISOString();
   const { data, error } = await db
@@ -32,8 +34,8 @@ export async function closeLines(db: SupabaseClient, pair: Market, deps: NoticeD
     .not("outcome", "is", null)
     .gte("outcome_at", since)
     .limit(20);
-  if (error) return [`${pair}: ended AI trades not read (${error.message.slice(0, 60)})`];
-  const rows = ((data ?? []) as AiSignalRow[]).filter((r) => aiStrategyOf(r) !== null && r.confirmations?.[MESSAGE_SENT] === true && r.outcome && r.outcome_price != null && r.outcome_r != null);
+  if (error) return [`${pair}: ended ideas not read (${error.message.slice(0, 60)})`];
+  const rows = ((data ?? []) as AiSignalRow[]).filter((r) => aiStrategyOf(r) !== null && !isSetupRow(r) && r.confirmations?.[MESSAGE_SENT] === true && r.outcome && r.outcome_price != null && r.outcome_r != null);
   if (!rows.length) return [];
   const keys = rows.map((r) => noteKey(r.id));
   const { data: done } = await db.from("market_state").select("dedupe_key").eq("pair", pair).eq("timeframe", AI_TIMEFRAME).eq("kind", AI_KIND).in("dedupe_key", keys);
@@ -48,6 +50,7 @@ export async function closeLines(db: SupabaseClient, pair: Market, deps: NoticeD
     const text = closeLine({
       pair,
       strategy: aiStrategyOf(r)!,
+      step: stepOfRow(r.confirmations) as AskedStep | null,
       direction: r.direction,
       entry: r.entry,
       outcome: r.outcome!,

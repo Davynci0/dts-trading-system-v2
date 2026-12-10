@@ -12,7 +12,8 @@ import { ImageResponse } from "next/og";
 import { fetchCandles } from "@/lib/oanda";
 import { SCAN_HISTORY } from "@/lib/analysis/execution";
 import type { TrendState } from "@/lib/analysis/trend";
-import { buildChartScene, type ChartCandles, type ChartInput, type ChartLevels, type ChartScene } from "./scene";
+import { buildChartScene, type ChartCandles, type ChartInput, type ChartLevels } from "./scene";
+import type { PictureScene } from "./aiScene";
 
 export interface ChartPngOptions {
   /** gold, or (the "ta" pictures, AI-led design §2.6) Bitcoin */
@@ -50,7 +51,7 @@ export async function loadChartCandles(instrument = "XAU_USD"): Promise<ChartCan
 }
 
 /** The scene as the element tree the renderer draws: the lines and candles as one picture, the text on top of it. */
-function sceneElement(scene: ChartScene) {
+function sceneElement(scene: PictureScene) {
   const src = `data:image/svg+xml;base64,${Buffer.from(scene.svg).toString("base64")}`;
   return (
     <div style={{ width: scene.width, height: scene.height, display: "flex", position: "relative", backgroundColor: scene.background }}>
@@ -82,7 +83,7 @@ function sceneElement(scene: ChartScene) {
 }
 
 /** A scene as PNG bytes. */
-export async function renderChartPng(scene: ChartScene): Promise<Buffer> {
+export async function renderChartPng(scene: PictureScene): Promise<Buffer> {
   const res = new ImageResponse(sceneElement(scene), { width: scene.width, height: scene.height });
   const bytes = Buffer.from(await res.arrayBuffer());
   // the renderer reports its failures inside the stream; an empty or broken answer is a failure too

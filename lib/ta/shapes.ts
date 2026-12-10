@@ -2,26 +2,50 @@
  * The trendline and Fibonacci objects of lib/analysis in the shapes the chart
  * and the AI layer use (lib/ta/types.ts). Pure.
  */
-import { lineAtTime, linePoints, type TlLine, type TlSeries } from "@/lib/analysis/trendline";
+import type { LineRead } from "@/lib/analysis/lineSteps";
 import type { FibView } from "@/lib/analysis/fibonacci";
 import type { Candle } from "@/lib/types";
-import type { TaFib, TaLine } from "./types";
+import { lineTag, lineWords, type LineState } from "./lineWords";
+import type { Market, TaFib, TaLine } from "./types";
 
-/** A live 1-hour line: points at `times` from A on; "touching" while a touch is being read on it. */
-export function taLine1h(tl: Pick<TlSeries, "h1">, line: TlLine, touches: { time: number; price: number }[], state: "watching" | "touching" | "spent", times: number[], readAt: number): TaLine {
+/** A trendline as drawn: points at `times` from A on, its step, its words and whether it is drawn bright. */
+export function taLineOf(pair: Market, x: LineRead, c: Candle[], times: number[], readAt: number, followed = false): TaLine {
+  const r = x.r;
+  const valueNow = r.value(readAt);
+  const closeAt = (q: number) => c[q].time + 900;
+  const broke = x.broke ? { time: x.broke.time, close: x.broke.close, line: x.broke.line, atr: x.broke.atr, at: x.broke.at } : undefined;
+  const retest = x.retest ? { n: x.retest.n, start: c[x.retest.start].time, extreme: x.retest.extreme, heldAt: x.retest.held ? closeAt(x.retest.held.q) : null } : undefined;
+  const state: LineState = { tf: r.tf, dir: r.line.dir, step: x.step, touchNo: x.touch?.no, over: x.over, counted: x.counted, validated: x.validated, valueNow, broke, retest, failedAt: x.failedAt ?? undefined };
+  const tag = lineTag(state, readAt);
+  const words = lineWords(pair, state, readAt);
+  const touches = r.touchesBy(x.broke ? x.broke.time : readAt).map((p, k) => ({ time: p.time, price: p.price, n: k + 3 }));
   return {
-    tf: "H1",
-    id: `H1:${line.id}`,
-    dir: line.dir,
-    a: { time: line.a.time, price: line.a.price },
-    b: { time: line.b.time, price: line.b.price },
-    points: linePoints(tl, line, times),
-    touches: touches.map((p, k) => ({ time: p.time, price: p.price, n: k + 3 })),
-    // "spent" is the old rule's word (its 4th touch counted, or already sent): drawn as any other live line here
-    state: state === "touching" ? "touching" : "watching",
-    valueNow: lineAtTime(tl, line, readAt),
+    tf: r.tf,
+    id: r.tf === "H1" ? `H1:${r.id}` : r.id,
+    dir: r.line.dir,
+    a: { ...r.a },
+    b: { ...r.b },
+    points: times.filter((t) => t >= r.a.time).map((t) => ({ time: t, price: r.value(t) })),
+    touches,
+    count: Math.max(2 + touches.length, x.validated ? 3 : 0, x.touch?.no ?? 0),
+    validated: x.validated,
+    state: x.step === "rejected" || x.step === "touching" ? "touching" : "watching",
+    valueNow,
+    step: x.step,
+    lean: x.step === "rejected" ? r.line.dir : (x.step === "broken" && x.broke?.at != null) || x.step === "retesting" || x.step === "held" ? (-r.line.dir as 1 | -1) : 0,
+    ...(tag ? { tag } : {}),
+    ...(words ? { words } : {}),
+    ...(x.bright || followed ? { bright: true } : {}),
+    ...(followed ? { followed: true } : {}),
+    slope: r.line.slope,
+    band: r.line.touch,
+    ...(broke ? { broke } : {}),
+    ...(retest ? { retest } : {}),
+    ...(x.failedAt != null ? { failedAt: x.failedAt } : {}),
   };
 }
+/** The id a line is kept under (traded markers, notes): without the "H1:" of a 1-hour line. */
+export const bareLineId = (id: string) => id.replace(/^H1:/, "");
 
 /** A Fibonacci leg as drawn. Only "forming" and "in zone" legs are drawn; the caller filters. */
 export function taFib(v: FibView, primary: boolean): TaFib {

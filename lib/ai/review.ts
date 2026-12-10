@@ -24,7 +24,7 @@ import { STRATEGY_NAMES, type StrategyId } from "@/lib/types";
  *
  * Off unless OPENROUTER_API_KEY is set in the hosting settings (the key the
  * Ask AI panel uses); AI_REVIEW=off switches it off. The model is
- * OPENROUTER_REVIEW_MODEL, or the default below. One call per flagged setup,
+ * Claude Sonnet 5.5 (lib/vision/openrouter.ts). One call per flagged setup,
  * so the cost is bounded by the number of setups (about one to two a day).
  *
  * Since 8 December 2026 the model is also shown a picture of the 15-minute
@@ -35,7 +35,6 @@ import { STRATEGY_NAMES, type StrategyId } from "@/lib/types";
  * No picture (it could not be made in time, or the upload failed) never stops
  * the review: it goes on from the numbers, and the text goes out alone.
  */
-export const REVIEW_MODEL_DEFAULT = "anthropic/claude-sonnet-5.5";
 /** The scan's function may run 60 seconds in all; the review gets most of what is left after the scan itself. */
 const TIMEOUT_MS = 40_000;
 /** Room for the model's own reasoning as well as its short answer. */
@@ -229,7 +228,6 @@ export async function askReview(
       system: reviewSystem(opts.strategy ?? "trend"),
       text: reviewPrompt(noteText, candles, { picture: !!png, drawing: opts.drawing }),
       png,
-      model: env.OPENROUTER_REVIEW_MODEL || REVIEW_MODEL_DEFAULT,
       maxTokens: MAX_TOKENS,
       timeoutMs,
       title: "DTS setup review",

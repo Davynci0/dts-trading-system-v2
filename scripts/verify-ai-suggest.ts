@@ -44,7 +44,7 @@ const outDir = outAt > 0 ? process.argv[outAt + 1] : null;
 if (outDir) mkdirSync(outDir, { recursive: true });
 
 // no real key may be used by these checks, whatever the shell has
-for (const k of ["OANDA_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "OPENROUTER_API_KEY", "OPENROUTER_REVIEW_MODEL", "AI_SUGGEST", "CRON_SECRET", "NEXT_PUBLIC_SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"]) delete process.env[k];
+for (const k of ["OANDA_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "OPENROUTER_API_KEY", "AI_SUGGEST", "CRON_SECRET", "NEXT_PUBLIC_SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"]) delete process.env[k];
 const ENV = { OPENROUTER_API_KEY: "sk-or-fake-key" };
 
 // ───────────── a generated market (seeded), as scripts/verify-ai-image.ts makes it ─────────────
@@ -518,7 +518,7 @@ const row = (db: ReturnType<typeof fakeDb>, hour = HOUR) => db.tables.market_sta
     globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
       if (String(url).startsWith("data:")) return realFetch(url as string, init);
       body = JSON.parse(String(init?.body));
-      return new Response(j({ choices: [{ finish_reason: "stop", message: { content: VALID_SELL } }], usage: { cost: 0.03 } }), { status: 200 });
+      return new Response(j({ choices: [{ finish_reason: "stop", message: { content: VALID_SELL } }], usage: { cost: 0.03 }, model: "anthropic/claude-sonnet-5.5" }), { status: 200 });
     }) as typeof fetch;
     const r = await askSuggestion({ read: READ, candles: CANDLES, png: FAKE_PNG, env: ENV, ask: askWithImage });
     globalThis.fetch = realFetch;

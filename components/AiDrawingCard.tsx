@@ -7,17 +7,17 @@ export function aiStatusLine(ai: TaAi | null): { text: string; tone: string } {
   const decides = !!ai?.decides;
   switch (ai?.status) {
     case "on":
-      return { text: decides ? "AI on — it decides the trades; its drawing is redrawn at each hourly close" : "AI on — the drawing is redrawn at each hourly close", tone: "text-purple-300" };
+      return { text: "AI on: its drawing is redrawn every hour", tone: "text-purple-300" };
     case "off":
-      return { text: "AI off — no new drawings, and no AI trade is sent", tone: "text-neutral-400" };
+      return { text: "AI off: no new drawing, no analysis is sent", tone: "text-neutral-400" };
     case "drawings off":
-      return { text: `AI drawings off${decides ? " — AI trades still sent" : ""}${ai.statusWhy ? ` (${ai.statusWhy})` : ""}`, tone: "text-amber-300" };
+      return { text: `AI drawings off${decides ? ", analysis still sent" : ""}${ai.statusWhy ? ` (${ai.statusWhy})` : ""}`, tone: "text-amber-300" };
     case "budget reached":
-      return { text: decides ? "Daily AI budget reached — no AI trade is sent until 00:00 UTC" : "Daily AI budget reached — no new drawing until 00:00 UTC", tone: "text-amber-300" };
+      return { text: `Today's AI budget is used: no ${decides ? "analysis" : "new drawing"} until 00:00 UTC`, tone: "text-amber-300" };
     case "failing":
-      return { text: `AI failing — ${ai.statusWhy ?? ai.note ?? "the last answers did not come back"}`, tone: "text-rose-300" };
+      return { text: `AI failing: ${ai.statusWhy ?? ai.note ?? "the last answers did not come back"}`, tone: "text-rose-300" };
     case "not configured":
-      return { text: "AI not configured on the server — nothing is drawn or sent", tone: "text-neutral-500" };
+      return { text: "AI not set up on the server: nothing is drawn or sent", tone: "text-neutral-500" };
     default:
       return { text: "AI state not known yet", tone: "text-neutral-500" };
   }
@@ -74,7 +74,7 @@ export default function AiDrawingCard({ ai, digits }: { ai: TaAi | null; digits:
           {ai?.stale && ai.note && <p className="text-[11px] text-amber-300/80">{ai.note}</p>}
         </div>
       )}
-      <p className="mt-2 text-[10px] text-neutral-600">The AI&apos;s own read, purple on the chart. An opinion, not the rules; no track record, not tested.</p>
+      <p className="mt-2 text-[10px] text-neutral-600">The AI&apos;s own read, purple on the chart. An opinion; no track record, not tested.</p>
     </div>
   );
 }

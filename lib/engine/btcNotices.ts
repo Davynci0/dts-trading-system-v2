@@ -4,7 +4,7 @@ import { runBtcBacktest, type BtcTrade } from "@/lib/backtest/btc";
 import results from "@/lib/backtest/btc-results.json";
 import { fetchCandles } from "@/lib/oanda";
 import { sendTelegramMessage } from "@/lib/telegram";
-import { rulesLiveAt } from "@/lib/ai-led/config";
+import { rulesLiveAt, watchesAt } from "@/lib/ai-led/config";
 import type { Candle } from "@/lib/types";
 
 /**
@@ -41,12 +41,14 @@ import type { Candle } from "@/lib/types";
  * message was not sent (it started before this went live, was found more than
  * four hours late, or was already over) gets no messages.
  *
- * From BTC_AI_FROM (lib/ai-led/config.ts, the AI-led design step D) the AI
- * decides Bitcoin's trades: a rule trade that begins at or after that moment
+ * From BTC_AI_FROM (lib/ai-led/config.ts, the AI-led design step D) the site
+ * is AI analysis only: a rule trade that begins at or after that moment
  * is never announced, and the candles are no longer read for it (neither
  * after a 4-hour close nor every minute while it would be open). A rule trade
  * announced before the switch keeps its stop-move and close messages to its
  * end, exactly as before. With the far-future placeholder nothing changes.
+ * From AI_WATCH_FROM nothing is sent from here at all: only setups and
+ * heads-ups of the AI scan go to Telegram.
  */
 
 const TIMEFRAME = "H4";
@@ -103,11 +105,11 @@ async function loadCandles(nowSec: number): Promise<BtcCandles> {
 
 const usd = (n: number) => `$${Math.round(n).toLocaleString("en-US")}`;
 const side = (t: BtcTrade) => (t.direction === "long" ? "🟢 BUY" : "🔴 SELL");
-const word = (t: BtcTrade) => (t.direction === "long" ? "BUY" : "SELL");
 const utc = (sec: number) => `${new Date(sec * 1000).toISOString().slice(11, 16)} UTC`;
 const r = (n: number) => `${n >= 0 ? "+" : "−"}${Math.abs(n).toFixed(2)}R`;
 const riskOf = (t: BtcTrade) => Math.abs(t.entry - t.stopLoss);
 
+/** The first message of a rule trade. Never sent since BTC_AI_FROM (a later rule trade is not announced); kept for the replay checks of the record. */
 export function entryMessage(t: BtcTrade, nowSec: number, priceNow: number | null): string {
   const risk = riskOf(t);
   const dir = t.direction === "long" ? 1 : -1;
@@ -124,29 +126,24 @@ export function entryMessage(t: BtcTrade, nowSec: number, priceNow: number | nul
   ].join("\n");
 }
 
+/** Updates of an idea the old rules announced before the switch (one may still be open): analysis words, no instruction. */
+const oldIdea = (t: BtcTrade) => `Bitcoin update (old rules, leaned ${t.direction === "long" ? "up" : "down"} from ${usd(t.entry)})`;
+
 export function lockMessage(t: BtcTrade): string {
   const risk = riskOf(t);
   const dir = t.direction === "long" ? 1 : -1;
-  return [
-    `🔒 BTC/USD ${word(t)} from ${usd(t.entry)}: MOVE YOUR STOP to ${usd(t.lockStop ?? t.entry + dir * BTC_LOCK_TO_R * risk)} (+${BTC_LOCK_TO_R}R)`,
-    `Price has reached ${usd(t.entry + dir * BTC_LOCK_AT_R * risk)} (+${BTC_LOCK_AT_R}R). Take profit stays at ${usd(t.takeProfit)}.`,
-    `If price is already back beyond the new stop, close the trade at market.`,
-  ].join("\n");
+  return `🔒 ${oldIdea(t)}: price has gone +${BTC_LOCK_AT_R}R its way. In the record the wrong level moves to ${usd(t.lockStop ?? t.entry + dir * BTC_LOCK_TO_R * risk)} (+${BTC_LOCK_TO_R}R).`;
 }
 
 const HOW: Record<Exclude<BtcTrade["outcome"], "open">, string> = {
-  target: "take profit hit",
-  stop: "stopped out",
-  lock: "closed at the moved stop",
-  time: `closed at the ${(BTC_MAX_HOLD_BARS * 900) / 3600}-hour limit`,
+  target: "reached the target level",
+  stop: "the idea was wrong",
+  lock: "ended at the moved level",
+  time: `neither level within ${(BTC_MAX_HOLD_BARS * 900) / 3600} h of open market`,
 };
 
 export function closeMessage(t: BtcTrade): string {
-  const won = t.rAchieved > 0;
-  return [
-    `${won ? "✅" : "❌"} BTC/USD ${word(t)} from ${usd(t.entry)} — ${HOW[t.outcome as Exclude<BtcTrade["outcome"], "open">]} at ${usd(t.exitPrice)}`,
-    `Result: ${r(t.rAchieved)} after costs · held ${Math.round((t.bars * 900) / 3600)} h`,
-  ].join("\n");
+  return `${t.rAchieved > 0 ? "✅" : "❌"} ${oldIdea(t)}: ${HOW[t.outcome as Exclude<BtcTrade["outcome"], "open">]} at ${usd(t.exitPrice)}, ${r(t.rAchieved)} after costs, after ${Math.round((t.bars * 900) / 3600)} h.`;
 }
 
 type Payload = { status?: string; at?: string; entryTime?: number; open?: boolean; checked?: number } | null;
@@ -182,11 +179,14 @@ export async function runBtcNotices(
     load?: (nowSec: number) => Promise<BtcCandles>;
     /** for the checks only: a switch moment in place of BTC_AI_FROM (the constant stays a placeholder until the deploy) */
     aiFrom?: number;
+    /** …and one in place of AI_WATCH_FROM */
+    watchFrom?: number;
   } = {}
 ): Promise<string[]> {
   if (!supabase) return [];
   if (process.env.BTC_TELEGRAM === "off") return [];
   const nowSec = Math.floor((opts.now ?? Date.now()) / 1000);
+  if (watchesAt(nowSec, process.env, opts.watchFrom)) return [];
   const nowIso = new Date(nowSec * 1000).toISOString();
   const deadline = opts.deadline ?? Infinity;
   const left = () => deadline - Date.now();
@@ -198,7 +198,7 @@ export async function runBtcNotices(
   if (stateError) throw new Error(`btc state: ${stateError.message}`);
   const state = ((stateRows?.[0] as Row | undefined)?.payload ?? null) as Payload;
   const lastClose = Math.floor(nowSec / BTC_CHART_SECONDS) * BTC_CHART_SECONDS;
-  /** a rule trade that began at this moment is announced: only before BTC_AI_FROM (from then the AI decides Bitcoin's trades) */
+  /** a rule trade that began at this moment is announced: only before BTC_AI_FROM */
   const announces = (entryTime: number) => (opts.aiFrom != null ? entryTime < opts.aiFrom : rulesLiveAt(BTC_PAIR, entryTime));
   // a trade of a close at or after the switch would never be announced: that close is not read for one
   const entryDue = state?.checked !== lastClose && nowSec - lastClose <= ENTRY_RETRY_SECONDS && announces(lastClose);

@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { loadTaCandles } from "@/lib/ta/candles";
 import { computeTa } from "@/lib/ta/snapshot";
 import { MARKETS_TA, TA_VIEWS, type Market, type TaView } from "@/lib/ta/types";
-import { aiLayerWithAnswers } from "@/lib/ai-led/decisions";
+import { aiLayerWithAnswers, followedLines } from "@/lib/ai-led/decisions";
 import { createAdminClient } from "@/lib/supabase/admin";
 
 export const maxDuration = 60;
@@ -15,7 +15,8 @@ const ROUTE_READ_MS = 10_000;
  * The technical-analysis layer of one market and chart view (lib/ta): the
  * closed candles of the view and what is drawn on them — structure and
  * BOS/CHoCH, support/resistance, fresh supply/demand, yesterday's high and
- * low, the EMAs, the live 1-hour and 4-hour trendlines, the Fibonacci leg of
+ * low, the EMAs, the 1-hour and 4-hour trendlines with their steps (touch,
+ * rejection, breakout, retest, failed), the Fibonacci leg of
  * the newest 1-hour break of structure — plus the directions and the
  * situations the three methods see. `to` returns the read as it stood then:
  * only candles that had CLOSED by that moment are read, on every timeframe.
@@ -25,7 +26,9 @@ const ROUTE_READ_MS = 10_000;
  * made at an hourly close at or before it (read from market_state, the last
  * 24 hours; for a past moment the newest of the 7 days kept), whether it is
  * stale (a newer hourly close passed without a new one), and the AI's state
- * now. Never a drawing made after `to`.
+ * now. Never a drawing made after `to`. From AI_WATCH_FROM on it is `ai.scan`:
+ * the AI scan's reading with its objects put on this chart's candles
+ * (lib/ai-led/scanLayer.ts).
  */
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
@@ -45,11 +48,13 @@ export async function GET(req: NextRequest) {
   // a moment still ahead is read as now (the data feed refuses a `to` in the future)
   const to = Number.isFinite(toMs) && toMs < Date.now() ? new Date(toMs).toISOString() : undefined;
   try {
-    const candles = await loadTaCandles(pair as Market, to, { timeoutMs: ROUTE_READ_MS });
-    const snap = computeTa(pair as Market, view as TaView, candles);
+    const db = createAdminClient();
+    // the line behind an open trendline idea stays on the chart until the idea ends (live chart only)
+    const [candles, follow] = await Promise.all([loadTaCandles(pair as Market, to, { timeoutMs: ROUTE_READ_MS }), to ? new Set<string>() : followedLines(db, pair as Market)]);
+    const snap = computeTa(pair as Market, view as TaView, candles, { follow });
     if (snap.candles.length === 0) return NextResponse.json({ error: `No candles returned for ${pair}` }, { status: 502 });
     const moment = to ? Math.floor(Date.parse(to) / 1000) : Math.floor(Date.now() / 1000);
-    snap.ai = await aiLayerWithAnswers(createAdminClient(), pair as Market, { moment, past: !!to, m15: candles.m15 });
+    snap.ai = await aiLayerWithAnswers(db, pair as Market, { moment, past: !!to, m15: candles.m15, candles, view: view as TaView });
     return NextResponse.json({ ...snap, build: process.env.APP_BUILD ?? null, asOf: to ?? null });
   } catch (e) {
     return NextResponse.json({ error: (e as Error).message }, { status: 502 });

@@ -17,6 +17,7 @@ import {
   type UTCTimestamp,
 } from "lightweight-charts";
 import type { Candle } from "@/lib/types";
+import { openingView } from "@/components/chartLabels";
 import { OverlayPrimitive, EMPTY_OVERLAY, CHART_COLORS, type OverlayData } from "@/components/chartOverlay";
 import { DrawingsPrimitive, TimeMap, DRAW_COLOR, type Drawing, type DrawTool } from "@/components/chartDrawings";
 
@@ -200,6 +201,8 @@ export default function Chart({
   layers?: LegendLayer[];
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
+  /** the symbol and the prices at the top left: the overlay writes nothing under it */
+  const legendRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const seriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const volumeRef = useRef<ISeriesApi<"Histogram"> | null>(null);
@@ -436,11 +439,9 @@ export default function Chart({
     // refreshing with new bars must never destroy the user's zoom/pan.
     if (rangeAppliedForRef.current !== viewKey && candles.length > 0) {
       rangeAppliedForRef.current = viewKey;
-      const visibleBars = 150;
-      chartRef.current?.timeScale().setVisibleLogicalRange({
-        from: Math.max(0, candles.length - visibleBars),
-        to: candles.length + 14, // room on the right for level labels, clear of the candles
-      });
+      // the right part is left free for the names (the price scale takes its own width)
+      const { bars, room } = openingView((containerRef.current?.clientWidth ?? 1000) - 68);
+      chartRef.current?.timeScale().setVisibleLogicalRange({ from: Math.max(0, candles.length - bars), to: candles.length + room });
     }
   }, [candles, timeframe, viewKey]);
 
@@ -485,21 +486,19 @@ export default function Chart({
       overlayRef.current = null;
     }
     const has =
-      overlay.trend != null ||
-      (overlay.positions?.length ?? 0) > 0 ||
+      (overlay.ideas?.length ?? 0) > 0 ||
       (overlay.history?.length ?? 0) > 0 ||
       overlay.structure != null ||
       (overlay.zones?.length ?? 0) > 0 ||
       (overlay.sdZones?.length ?? 0) > 0 ||
       (overlay.emas?.length ?? 0) > 0 ||
-      (overlay.quiet?.length ?? 0) > 0 ||
-      (overlay.ai?.length ?? 0) > 0 ||
       (overlay.trendlines?.length ?? 0) > 0 ||
       (overlay.fibs?.length ?? 0) > 0 ||
       overlay.aiDraw != null ||
+      overlay.aiScan != null ||
       overlay.dayLevels != null;
     if (has) {
-      const p = new OverlayPrimitive(overlay, () => timeMapRef.current);
+      const p = new OverlayPrimitive(overlay, () => timeMapRef.current, () => ({ right: (legendRef.current?.offsetLeft ?? 0) + (legendRef.current?.offsetWidth ?? 0), bottom: (legendRef.current?.offsetTop ?? 0) + (legendRef.current?.offsetHeight ?? 0) }));
       series.attachPrimitive(p);
       overlayRef.current = p;
     }
@@ -598,7 +597,7 @@ export default function Chart({
       </div>
 
       <div className="relative min-w-0 flex-1">
-        <div className="pointer-events-none absolute left-1 top-1 z-10 flex max-w-[calc(100%-4.5rem)] flex-col gap-0.5 rounded bg-[#131722]/80 px-1 py-0.5 text-[13px] leading-5">
+        <div ref={legendRef} className="pointer-events-none absolute left-1 top-1 z-10 flex max-w-[calc(100%-4.5rem)] flex-col gap-0.5 rounded bg-[#131722]/80 px-1 py-0.5 text-[13px] leading-5">
           {bar && (
             <div className="flex flex-wrap items-baseline gap-x-2" style={{ color: TV.textStrong }}>
               <span className="font-medium">
@@ -606,7 +605,8 @@ export default function Chart({
               </span>
               <span className="flex flex-wrap gap-x-1.5 tabular-nums">
                 {(["O", "H", "L", "C"] as const).map((k) => (
-                  <span key={k}>
+                  // on a phone only the close: the legend must not cover the drawing
+                  <span key={k} className={k === "C" ? "" : "hidden sm:inline"}>
                     {k}
                     <span style={{ color: tone }}>{f(k === "O" ? bar.open : k === "H" ? bar.high : k === "L" ? bar.low : bar.close)}</span>
                   </span>
@@ -622,7 +622,7 @@ export default function Chart({
             </div>
           )}
           {bar && showVolume && (
-            <div className="text-xs tabular-nums" style={{ color: TV.text }}>
+            <div className="hidden text-xs tabular-nums sm:block" style={{ color: TV.text }}>
               Vol <span style={{ color: tone }}>{Number.isFinite(bar.volume) ? shortVolume(bar.volume) : "—"}</span>
             </div>
           )}

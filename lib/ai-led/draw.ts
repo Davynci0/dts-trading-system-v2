@@ -11,16 +11,12 @@
  * runner (lib/ai-led/runner.ts) asks and keeps the result.
  */
 import { wilderAtr } from "@/lib/analysis/trend";
-import { plainText, type ChartInput } from "@/lib/chart-image/scene";
-import { reviewModel } from "@/lib/vision/openrouter";
+import type { ChartInput } from "@/lib/chart-image/scene";
 import type { AiDrawingView, Market, TaCandles, TaSnapshot } from "@/lib/ta/types";
 import type { Candle } from "@/lib/types";
 import { MARKETS } from "./config";
-
-type Env = Record<string, string | undefined>;
-
-/** The model a drawing is asked of: AI_DRAW_MODEL, else OPENROUTER_VISION_MODEL, else the review model (Sonnet 5.5). */
-export const drawModel = (env: Env = process.env): string => env.AI_DRAW_MODEL || env.OPENROUTER_VISION_MODEL || reviewModel(env);
+import { cutWords } from "./format";
+import { aiWords, cleanWords } from "./words";
 
 /** Candles shown on each picture of a drawing question. */
 export const DRAW_PICTURE_BARS = 120;
@@ -40,10 +36,10 @@ export const DRAW_SCHEMA =
 /** The standing instructions (design §2.3), for one market. */
 export function drawSystem(pair: Market): string {
   return [
-    `You are the chart analyst of DTS for ${MARKETS[pair].name}. You are shown the 15-minute and the 1-hour chart with the system's drawings: HH/HL/LH/LL swings, BOS/CHoCH lines, amber support/resistance bands, teal demand and rose supply boxes, yellow/orange/magenta 20/50/200-EMA, grey dotted yesterday's high/low, cyan 1-hour (thin) and 4-hour (thick dashed) trendlines with touches numbered, the gold Fibonacci leg of the newest 1-hour break of structure with its 61.8-78.6 % zone; your previous drawing is purple dashed. Below are the same objects in numbers, and the closed 15-minute, 1-hour, 4-hour and daily candles.`,
+    `You are the chart analyst of DTS for ${MARKETS[pair].name}. You are shown the 15-minute and the 1-hour chart with the system's drawings: HH/HL/LH/LL swings, BOS/CHoCH lines, amber support/resistance bands, teal demand and rose supply boxes, yellow/orange/magenta 20/50/200-EMA, grey dotted yesterday's high/low, cyan 1-hour (thin) and 4-hour (thick dashed) trendlines with touches numbered, broken ones dotted, each step (touch, rejection, breakout, retest) named on its line, the gold Fibonacci leg of the newest 1-hour break of structure with its 61.8-78.6 % zone; your previous drawing is purple dashed. Below are the same objects in numbers, and the closed 15-minute, 1-hour, 4-hour and daily candles.`,
     "Draw YOUR read of the market for the next hours: the key levels a trader would mark (at most 6), at most one trendline, at most one zone, and the bias. Keep what is still valid from your previous drawing; move or remove only what the last candles changed. Read market structure (swing highs and lows) first.",
     "Use only the data given; it ends at the last closed candle. You have no news and no calendar: do not guess about them. Times are UTC. Prices are JSON numbers. A trendline goes through two moments inside the last 120 hours, the second no later than the last close. Labels are short plain words.",
-    "Your drawing is a read for the owner's own judgement, never an instruction: in labels and notes use plain market words (support, resistance, swing high, swing low, demand, supply, bias) and no words that tell anyone to place, size or manage a trade.",
+    "Your drawing is a read for the owner's own judgement, never an instruction: in labels and notes use plain market words (support, resistance, swing high, swing low, demand, supply, bias) and no words that tell anyone to buy, sell, place, size or manage anything. Never claim a chance or that a pattern works.",
     `Answer with one JSON object and nothing else: ${DRAW_SCHEMA}`,
   ].join("\n\n");
 }
@@ -99,6 +95,28 @@ export interface DrawQuestionInput {
   pictures: { m15: boolean; h1: boolean };
 }
 
+/** A trendline's step, for the line's entry in the question ("; broken at 2026-12-10 13:00 UTC (closed 0.31 ATR beyond), no retest yet"). */
+function lineStateWords(l: TaSnapshot["trendlines"][number]): string {
+  const b = l.broke;
+  const broken = b ? `; broken ${l.dir === -1 ? "upwards" : "downwards"} at ${utc(b.time)} (closed ${b.atr.toFixed(2)} ATR beyond${b.at == null ? ", not confirmed by a second close" : ""})` : "";
+  switch (l.step) {
+    case "touching":
+      return " (price is touching it)";
+    case "rejected":
+      return " (price has just been rejected at it)";
+    case "broken":
+      return `${broken}, no retest ${l.retest ? "that held " : ""}yet`;
+    case "retesting":
+      return `${broken}, being retested now`;
+    case "held":
+      return `${broken}, retest held at ${utc(l.retest?.heldAt ?? b!.time)}`;
+    case "failed":
+      return `${broken}, then closed back through at ${utc(l.failedAt ?? b!.time)}: the breakout failed`;
+    default:
+      return l.state === "touching" ? " (price is touching it)" : "";
+  }
+}
+
 /**
  * The system's drawings in numbers (the drawing question and the decision question share it): the 15-minute and
  * 1-hour swings and breaks, the zones, supply/demand, the EMAs, yesterday's levels, the trendlines and the legs.
@@ -118,7 +136,7 @@ export function readInNumbers(m15: TaSnapshot, h1: TaSnapshot, digits: number): 
   const emaNow = (s: TaSnapshot) => s.emas.map((e) => `EMA ${e.period} ${px(e.points[e.points.length - 1]?.value ?? NaN)}`).join(", ") || "n/a";
   const lines = m15.trendlines.map(
     (l) =>
-      `${l.tf === "H4" ? "4-hour" : "1-hour"} ${l.dir === 1 ? "rising" : "falling"} line: point 1 ${px(l.a.price)} (${utc(l.a.time)}), point 2 ${px(l.b.price)} (${utc(l.b.time)})${l.touches.length ? `, touches ${l.touches.map((t) => `${t.n} at ${px(t.price)} (${utc(t.time).slice(5)})`).join(", ")}` : ""}; at the last close ${px(l.valueNow)}${l.state === "touching" ? " (price is touching it)" : ""}`
+      `${l.tf === "H4" ? "4-hour" : "1-hour"} ${l.dir === 1 ? "rising" : "falling"} line: point 1 ${px(l.a.price)} (${utc(l.a.time)}), point 2 ${px(l.b.price)} (${utc(l.b.time)})${l.touches.length ? `, touches ${l.touches.map((t) => `${t.n} at ${px(t.price)} (${utc(t.time).slice(5)})`).join(", ")}` : ""}; at the last close ${px(l.valueNow)}${lineStateWords(l)}`
   );
   const fibs = m15.fibs.map(
     (f) =>
@@ -139,7 +157,7 @@ export function readInNumbers(m15: TaSnapshot, h1: TaSnapshot, digits: number): 
     `Fresh 1-hour supply/demand: ${sd}`,
     `EMAs now: 15-minute ${emaNow(m15)}; 1-hour ${emaNow(h1)}`,
     `Yesterday's high ${px(m15.dayLevels?.high ?? NaN)}, low ${px(m15.dayLevels?.low ?? NaN)}`,
-    `Trendlines: ${lines.length ? `\n- ${lines.join("\n- ")}` : "none live"}`,
+    `Trendlines: ${lines.length ? `\n- ${lines.join("\n- ")}` : "none"}`,
     `Fibonacci: ${fibs.length ? `\n- ${fibs.join("\n- ")}` : "no leg forming or in its zone"}`,
   ];
 }
@@ -222,43 +240,8 @@ export function parseDrawing(text: string): Record<string, unknown> | null {
   }
 }
 
-/** The AI's own words, safe to keep and to draw: plain characters, no links, no "@", one line, cut to `n`. */
-export function cleanWords(s: unknown, n: number): string {
-  if (typeof s !== "string") return "";
-  return plainText(s)
-    .replace(/\bhttps?:\/\/\S+/gi, "")
-    .replace(/\bwww\.\S+/gi, "")
-    .replace(/@/g, "")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, n);
-}
-
-/**
- * Order words the owner does not want in anything sent or drawn ("signal", "at market", "stop loss", "take profit",
- * "execute", "order", "close the trade", "move the stop", "size:"): each is replaced by a plain word. Used on every
- * piece of the AI's own text that is kept — its drawing's labels and notes (drawn on the dashboard and on the
- * Telegram picture) and its reasons for a trade.
- */
-export const ORDER_WORD_SWAPS: [RegExp, string][] = [
-  [/\bstop[- ]loss(es)?\b/gi, "stop"],
-  [/\btake[- ]profit(s)?\b/gi, "target"],
-  [/\bat market\b/gi, "now"],
-  [/\border blocks?\b/gi, "block"],
-  [/\borders?\b/gi, "flow"],
-  [/\bsignals?\b/gi, "sign"],
-  [/\bexecut(e|ed|es|ing|ion)\b/gi, "act"],
-  [/\bclose the trade\b/gi, "end it"],
-  [/\bmove the stop\b/gi, "shift the stop"],
-  [/\bsize:/gi, "amount:"],
-];
-/** The AI's own words, safe to keep, to draw and to send: clean (cleanWords) and without order words, cut to `n`. */
-export function aiWords(s: unknown, n: number): string {
-  let t = cleanWords(s, 400);
-  for (const [re, by] of ORDER_WORD_SWAPS) t = t.replace(re, by);
-  return t.replace(/\s+/g, " ").trim().slice(0, n);
-}
-
+/** a name or a one-line note written ON the old picture, where there is no room for more: cut at a full word */
+const onPicture = (x: unknown, n: number) => cutWords(aiWords(x, 600), n);
 /** a price as given: only a real JSON number counts */
 const num = (x: unknown) => (typeof x === "number" && Number.isFinite(x) ? x : NaN);
 const LEVEL_KINDS = ["support", "resistance", "pivot"] as const;
@@ -331,7 +314,7 @@ export function validateDrawing(raw: Record<string, unknown> | null, ctx: DrawCo
       dropped.push(`level ${px(price)}: more than ${L.maxLevels} levels`);
       continue;
     }
-    levels.push({ price, kind, label: aiWords(o.label, L.label) });
+    levels.push({ price, kind, label: onPicture(o.label, L.label) });
   }
 
   // the trendline
@@ -358,7 +341,7 @@ export function validateDrawing(raw: Record<string, unknown> | null, ctx: DrawCo
       return null;
     })();
     if (why) dropped.push(`trendline: ${why}`);
-    else trendline = { a, b, label: aiWords(t.label, L.label) };
+    else trendline = { a, b, label: onPicture(t.label, L.label) };
   }
 
   // the zone
@@ -380,12 +363,12 @@ export function validateDrawing(raw: Record<string, unknown> | null, ctx: DrawCo
               ? "kind is not demand, supply or range"
               : null;
     if (why) dropped.push(`zone: ${why}`);
-    else zone = { low, high, kind: kind!, label: aiWords(z.label, L.label) };
+    else zone = { low, high, kind: kind!, label: onPicture(z.label, L.label) };
   }
 
   return {
     ok: true,
-    drawing: { bias: bias as DrawnShape["bias"], biasNote: aiWords(raw.biasNote, L.biasNote), watch: aiWords(raw.watch, L.watch), levels, trendline, zone },
+    drawing: { bias: bias as DrawnShape["bias"], biasNote: onPicture(raw.biasNote, L.biasNote), watch: onPicture(raw.watch, L.watch), levels, trendline, zone },
     dropped,
   };
 }
