@@ -1,3 +1,4 @@
+import { fetchUnshared } from "@/lib/net";
 import type { Candle } from "@/lib/types";
 
 const ENV_HOSTS = {
@@ -46,6 +47,8 @@ async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 4): Promise<T> {
       const isRetryable = /OANDA 5\d\d/.test(msg) ||
         /OANDA 401/.test(msg) ||
         /fetch failed/i.test(msg) ||
+        // the reply was cut off half-way: a read, so asking again is safe
+        /^terminated$/.test(msg) ||
         /ECONNRESET|ETIMEDOUT|ENOTFOUND/i.test(msg) ||
         /socket/i.test(msg);
       if (!isRetryable || attempt === maxAttempts - 1) throw e;
@@ -79,7 +82,7 @@ export async function fetchCandles({
     `?granularity=${granularity}${range}&price=M`;
 
   const json = await withRetry(async () => {
-    const res = await fetch(url, {
+    const res = await fetchUnshared(url, {
       headers: { Authorization: `Bearer ${apiKey}` },
       cache: "no-store",
     });
@@ -106,7 +109,7 @@ export async function fetchLatestPrice(instrument: string): Promise<Candle | nul
   if (!apiKey) throw new Error("OANDA_API_KEY is not set");
   const url = `${oandaHost()}/v3/instruments/${instrument}/price`;
   const json = await withRetry(async () => {
-    const res = await fetch(url, {
+    const res = await fetchUnshared(url, {
       headers: { Authorization: `Bearer ${apiKey}` },
       cache: "no-store",
     });

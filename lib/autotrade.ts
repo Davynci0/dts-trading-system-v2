@@ -1,4 +1,5 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { fetchUnshared } from "@/lib/net";
 import { sendTelegramMessage } from "@/lib/telegram";
 import { isLiveSignal } from "@/lib/types";
 
@@ -118,7 +119,7 @@ interface Session {
 }
 
 async function call<T>(s: Pick<Session, "cfg"> & Partial<Session>, method: string, path: string, body?: unknown): Promise<T> {
-  const res = await fetch(`${s.cfg.base}${path}`, {
+  const res = await fetchUnshared(`${s.cfg.base}${path}`, {
     method,
     headers: { accept: "application/json", "content-type": "application/json", ...(s.token ? { Authorization: `Bearer ${s.token}` } : {}), ...(s.accNum ? { accNum: s.accNum } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),

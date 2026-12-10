@@ -1,4 +1,5 @@
 import { createClient as createSupabaseClient, type SupabaseClient } from "@supabase/supabase-js";
+import { fetchUnshared } from "@/lib/net";
 
 /**
  * Service-role client for server-side engine writes (scanner, backtester).
@@ -10,5 +11,6 @@ export function createAdminClient(): SupabaseClient | null {
   if (!url || !key) return null;
   return createSupabaseClient(url, key, {
     auth: { persistSession: false, autoRefreshToken: false },
+    global: { fetch: fetchUnshared },
   });
 }

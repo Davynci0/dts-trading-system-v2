@@ -180,6 +180,7 @@ export async function GET(req: NextRequest) {
     }
     return NextResponse.json({ candles, view, trend, trendline, fib, openDrawings, emas, structure, context, ta, build: process.env.APP_BUILD ?? null, asOf: to ?? null });
   } catch (e) {
+    console.error(`[analysis] 502: ${(e as Error).message.slice(0, 200)}`);
     return NextResponse.json({ error: (e as Error).message }, { status: 502 });
   }
 }
