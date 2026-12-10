@@ -3,7 +3,8 @@
  * but the last 75 one-minute prices. It answers one question, "is there something to tell now", and never says more than
  * that: a HEADS-UP is no setup, that one waits for a closed 1-hour or 4-hour candle (lib/ai-led/events.ts).
  *
- *  - near: price has come to a place from the side it is waited for, or is already in it;
+ *  - near: price has come to a place from the side it is waited for, or is already in it: it was outside on that side and
+ *    has moved at least 0.5 ATR towards it within the hour, wherever it was when the AI marked the place;
  *  - fast: price has run unusually far within minutes.
  *
  * What was told is kept on the market's state row and handed in: once per approach, with a pause and a daily limit. The
@@ -58,6 +59,8 @@ export interface Told {
   high: number;
   /** price has clearly left it since: it counts again */
   left: boolean;
+  /** it was a Fibonacci zone */
+  fib?: boolean;
 }
 export interface NearPlace {
   low: number;
@@ -66,6 +69,10 @@ export interface NearPlace {
   away: number;
   /** price came to it within the last minute and is already further off again: how far it came */
   came?: number;
+  /** price is about as near now as it has been since it was far off; else it has been nearer, and is only near */
+  coming?: boolean;
+  /** since it was last far off on the side it came from, price has been through it, out on the other side */
+  through?: boolean;
   way: 1 | -1;
   /** what is waited for there: one, or two when the place is marked both ways ("turns up" / "closes below") */
   places: LivePlace[];
@@ -103,8 +110,8 @@ export interface LiveInput {
 
 /** The way price comes to a place it is waited for at: +1 up to it (a turn down, a break up), −1 down to it. */
 export const comingWay = (p: Pick<LivePlace, "if" | "leans">): 1 | -1 => ((p.if === "break") === (p.leans === "up") ? 1 : -1);
-/** The entry of a place that was told and that price has not clearly left since. Compared by price, not by name (a new scan may draw it a little differently), and by the way price came: reached from the other side it is another approach, or another place (a line above price, a zone below it). */
-export const toldOf = (told: readonly Told[], way: 1 | -1, low: number, high: number, atr: number): Told | undefined => told.filter((y) => !y.left && y.kind === "near" && y.way === way && gap(y, low, high) <= HEADS.near * atr).at(-1);
+/** The entry of a place that was told and that price has not clearly left since. Compared by price, not by name (a new scan may draw it a little differently), and by the way price came: reached from the other side it is another approach, or another place (a line above price, a zone below it). A Fibonacci zone is compared with Fibonacci zones only: a line or a level told at its price does not silence it (the owner wants the zones above all). */
+export const toldOf = (told: readonly Told[], p: Pick<LivePlace, "if" | "leans" | "method">, low: number, high: number, atr: number): Told | undefined => told.filter((y) => !y.left && y.kind === "near" && y.way === comingWay(p) && (y.fib || p.method !== "fibonacci") && gap(y, low, high) <= HEADS.near * atr).at(-1);
 export const gap = (x: { low: number; high: number }, low: number, high: number) => Math.max(low - x.high, x.low - high, 0);
 const dayOf = (t: number) => Math.floor(t / 86_400);
 /** The minutes whose spread is not far over the usual one of the last hour. */
@@ -127,7 +134,7 @@ export const toldSince = (told: readonly Told[], c: TaCandles, atr: number): Tol
 export const toldToday = (told: readonly Told[], now: number): number => new Set(told.filter((y) => dayOf(y.at) === dayOf(now)).map((y) => y.at)).size;
 /** The entries a heads-up leaves behind; written before it is sent, taken back (by their `at`) when it was certainly refused. */
 export const toldBy = (h: HeadsUp, now: number): Told[] => [
-  ...h.near.map((n): Told => ({ at: now, kind: "near", way: n.way, low: n.low, high: n.high, left: false })),
+  ...h.near.map((n): Told => ({ at: now, kind: "near", way: n.way, low: n.low, high: n.high, left: false, ...(n.places[0].method === "fibonacci" ? { fib: true } : {}) })),
   ...(h.fast ? [{ at: now, kind: "fast" as const, way: h.fast.way, low: h.fast.to, high: h.fast.to, left: true }] : []),
 ];
 
@@ -201,15 +208,27 @@ export function headsUp(x: LiveInput): { tell: HeadsUp } | { tell: null; why: st
       };
       const [low, high] = areaThen(place, x.scanAt, last.t);
       const away = off(last);
+      const past = -(high - low) - 0.05 * x.atr;
+      /** the nearest (or furthest into it) the price of a minute was */
+      const tip = (m: Minute) => off({ ...m, p: (above === 1 ? m.lo : m.hi) ?? m.p });
       // a run looks once a minute: what price did since the last one counts too, also when it is back already
       const since = good.filter((m) => last.t - m.t <= 60);
       const came = above === 1 ? Math.min(price, ...since.map((m) => m.lo ?? m.p)) : Math.max(price, ...since.map((m) => m.hi ?? m.p));
-      if (Math.min(away, off({ ...last, p: came })) > HEADS.near * x.atr || away < -(high - low) - 0.05 * x.atr) continue;
-      if (!good.some((m) => last.t - m.t <= HEADS.backMin * 60 && off(m) >= (HEADS.near + HEADS.move) * x.atr)) continue;
-      if (toldOf(told, comingWay(place), low, high, x.atr)) continue;
+      const nearest = Math.min(away, off({ ...last, p: came }));
+      if (nearest > HEADS.near * x.atr || away < past) continue;
+      // it must have come there, not lie there. Counted from where price was and not from the "near" distance: a place the AI
+      // marks when price is already near it, or in it, is told too
+      const lately = good.filter((m) => last.t - m.t <= HEADS.backMin * 60);
+      const far = lately.findLastIndex((m) => off(m) > 0 && off(m) - nearest >= HEADS.move * x.atr);
+      if (far < 0) continue;
+      const half = lately.filter((m) => last.t - m.t <= HEADS.stillMin * 60);
+      if (nearest > 0 && Math.max(...half.map(off)) - Math.min(...half.map(tip)) < HEADS.still * x.atr) continue;
+      if (toldOf(told, place, low, high, x.atr)) continue;
+      const tips = Math.min(nearest, ...lately.slice(far + 1).map(tip));
+      const coming = away - tips <= HEADS.about * x.atr;
       const twin = near.find((n) => n.places[0].on === place.on);
       if (twin) twin.places.push(place);
-      else near.push({ low, high, away: Math.max(0, away), ...(away > HEADS.near * x.atr ? { came } : {}), way: -above as 1 | -1, places: [place] });
+      else near.push({ low, high, away: Math.max(0, away), ...(away > HEADS.near * x.atr && !coming ? { came } : {}), coming, through: tips < past, way: -above as 1 | -1, places: [place] });
     }
   near.sort((a, b) => a.away - b.away);
   return near.length || fast ? { tell: { price, t: last.t, near: near.slice(0, HEADS.places), fast } } : none();

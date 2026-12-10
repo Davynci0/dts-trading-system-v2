@@ -22,7 +22,10 @@ import { HEADS, MARKETS, MAX_COST_SHARE, STOP_ATR, STOP_MOST_ATR1H } from "../li
 import { allDoneAt, cannotCome, doneAt, doneClosing, fulfilledSince, readPlace, stepOf, tfsOf, type Done } from "../lib/ai-led/events";
 import { sessionOpen } from "../lib/ai-led/hours";
 import { clash, levelsAt, placeOf, readStops, samePlace, stopBounds, stopChoices, turnEnd, type Place } from "../lib/ai-led/levels";
-import { areaThen, closeIsRead, headsUp, livePlace, nextClose, toldBy, toldNow, toldToday, type HeadsUp, type LiveInput, type LivePlace, type Minute, type Told } from "../lib/ai-led/live";
+import { waitedOn } from "../lib/ai-led/scan";
+import { evening, headsUps } from "./ai-scan-mock";
+import { headsUpMessage } from "../lib/ai-led/tell";
+import { areaThen, closeIsRead, gap, headsUp, livePlace, nextClose, toldBy, toldNow, toldToday, type HeadsUp, type LiveInput, type LivePlace, type Minute, type Told } from "../lib/ai-led/live";
 import { anchor, areaAt, atrNow, barsOf, edgeAt, fibAt, FIB_LEVELS, fibPrice, firstFrom, lastBar, lineAt, methodOf, sameObject, stateOf, TF_SEC, timeOf } from "../lib/ai-led/objects";
 import { placeName } from "../lib/ai-led/shown";
 import { plainWords, points } from "../lib/ai-led/words";
@@ -462,6 +465,14 @@ console.log("\n6. the minute check");
   check("price comes near from above: told, with how far it still is", near?.near.length === 1 && Math.abs(near.near[0].away - 3.5) < 1e-9 && near.near[0].way === -1 && !near.fast);
   check("half an ATR away: nothing yet", not(path(slope(116, 107.2, 75))) === "nothing near");
   check("beside it for the whole hour: nothing", not(path(slope(106, 104, 75))) === "nothing near");
+  // the two heads-ups that were not sent on 10 December 2026: price was nearer than 0.9 ATR already when the AI marked the place
+  const close40 = tell(path([...slope(108, 108.5, 35), ...slope(108.5, 103.3, 40)]));
+  check("marked with price 0.65 ATR away, then half an ATR nearer: told as coming", close40?.near.length === 1 && Math.abs(close40.near[0].away - 1.3) < 1e-9);
+  check("marked with price falling into it from 0.4 ATR away: told as already in it", tell(path([...slope(104, 106, 50), ...slope(106, 100.9, 25)]), { scanAt: S + 2400 })?.near[0].away === 0);
+  const wander = Array.from({ length: 75 }, (_, k) => -Math.cos((74 - k) / 6));
+  check("price that only lies there is not told: in the zone, going up and down in it by more than half an ATR; or 0.3 ATR beside it", not(path(wander.map((x) => 98.5 + 3.2 * x)), { places: [{ ...buyZone, low: 92 }] }) === "nothing near" && not(path(wander.map((x) => 105 + 2 * x))) === "nothing near");
+  check("having been 0.4 ATR further away within the hour is not enough; nor is half an ATR more than an hour ago", not(path(slope(108, 104.1, 75))) === "nothing near" && not(path([...slope(110, 104, 10), ...Array(65).fill(104)])) === "nothing near");
+  check("marked again in the next scan, a little elsewhere, with price still there: not again", not(path(slope(106.5, 100.5, 75), S + 3600 + 600), { scanAt: S + 3600, places: [{ ...buyZone, low: 99, high: 101 }], told: [{ at: S + 2400, kind: "near", way: -1, low: 100, high: 102, left: false, fib: true }] }) === "nothing near");
   check("already in the zone: told, 0 away", tell(path([...slope(114, 112, 71), 110, 107, 104, 101.5]))?.near[0].away === 0);
   check("far through it: not told as near", !tell(path([...slope(114, 112, 71), 110, 107, 104, 98]))?.near.length);
   check("from the wrong side (a turn up, price from below): nothing", not(path(slope(86, 98.5, 75))) === "nothing near");
@@ -474,9 +485,36 @@ console.log("\n6. the minute check");
   check("a line is taken where it is this minute", areaThen(mover, S, S + 2400)[0] === 100 && !!tell(coming, { places: [mover] })?.near.length && !tell(coming, { places: [{ ...mover, perHour: 0 }] }));
   check("a method that is still followed: no heads-up for its place", not(coming, { busy: ["fibonacci"] }) === "nothing near");
 
+  // the sentence goes by what price has done, and by the prices it names
+  const trend = { h4: { way: "up" }, h1: { way: "up" }, m15: { way: "up" } } as const;
+  const named = { ...buyZone, low: 92, high: 100, name: "the 1-hour Fibonacci BUY zone" };
+  const line1 = { ...named, on: "t1", method: "trendline" as const, low: 97, high: 103, point: true, name: "the rising 1-hour line" };
+  const line2 = (ps: Minute[] | number[], place: LivePlace = named, pair: Market = "XAU_USD") => {
+    const h = tell(typeof ps[0] === "number" ? path(ps as number[]) : (ps as Minute[]), { places: [place] });
+    return h ? headsUpMessage(pair, h, S, trend, S + 2400).split("\n")[1].replace(" (61.8-78.6 % of the move)", "") : "nothing";
+  };
+  const says = (name: string, got: string, want: string) => check(name, got === `${want} (10:40 UTC)`, got);
+  const ZONE = "the 1-hour Fibonacci BUY zone 92.00-100.00";
+  says("price as near as it has been: it is coming to the zone, with the distance to the area that is printed", line2([...slope(107, 106, 45), ...slope(106, 101, 30)]), `Price is coming to ${ZONE}: 101.00 now, 10 pips away`);
+  says("it was nearer ten minutes ago and goes away again: near, not coming", line2([...slope(108, 107, 45), ...slope(107, 100.4, 20), ...slope(100.5, 102.5, 10)]), `Price is near ${ZONE}: 102.50 now, 25 pips away`);
+  says("in the zone", line2([...slope(107, 106, 45), ...slope(106, 99, 30)]), `Price is already in ${ZONE}: 99.00 now`);
+  says("just outside the area that is printed, past it: not in it", line2([...slope(107, 106, 70), 104, 102, 98, 94, 91.9]), `Price is just below ${ZONE}: 91.90 now, 1 pip away`);
+  const FELL = [...slope(106, 105.5, 20), ...slope(105, 70, 25)];
+  says("price fell through the zone and comes back from below, into it", line2([...FELL, ...slope(70, 94, 30)]), `Price went through ${ZONE} and is back in it: 94.00 now`);
+  says("…up to its lower edge", line2([...FELL, ...slope(70, 91.8, 30)]), `Price went through ${ZONE} and is just below it: 91.80 now, 2 pips away`);
+  says("…out of it again on the side it came from", line2([...slope(107, 106.5, 15), ...slope(106.5, 70, 20), ...slope(70, 101, 40)]), `Price went through ${ZONE} and is back above it: 101.00 now, 10 pips away`);
+  says("a line: in its band, which is not printed, price is still coming to the price that is", line2([...slope(107, 106.5, 45), ...slope(106.5, 101.2, 30)], line1), "Price is coming to the rising 1-hour line (at 100.00 now): 101.20 now, 12 pips away");
+  says("…at it", line2([...slope(107, 106.5, 45), ...slope(106.5, 100, 30)], line1), "Price is already at the rising 1-hour line (at 100.00 now): 100.00 now");
+  says("…and past it", line2([...slope(107, 106.5, 45), ...slope(106.5, 98.4, 30)], line1), "Price is just below the rising 1-hour line (at 100.00 now): 98.40 now, 16 pips away");
+  says("a wick to it and back: how far price came", line2(path(slope(112, 108.5, 75)).map((m, k) => ({ ...m, hi: m.p, lo: k === 73 ? 99.5 : m.p }))), `Price came to 99.50 a moment ago, in ${ZONE}: 108.50 now, 85 pips away again`);
+  check("price standing still beside it for half an hour and more: nothing; having moved on towards it since, or standing in the zone: told", line2([...slope(108, 106, 22), 105, 103, 101, ...Array(50).fill(100.5)]) === "nothing" && /coming to/.test(line2([...slope(108, 106, 22), 105, 103, 103, ...Array(40).fill(102.5), ...slope(102, 100.4, 10)])) && /already in/.test(line2([...slope(108, 106, 22), 105, 103, 101, ...Array(50).fill(99.5)])));
+
   // once per approach
-  const before = (o: Partial<Told> = {}): Told => ({ at: S - 7200, kind: "near", way: -1, low: 100, high: 102, left: false, ...o });
+  const before = (o: Partial<Told> = {}): Told => ({ at: S - 7200, kind: "near", way: -1, low: 100, high: 102, left: false, fib: true, ...o });
   check("told before and price never left: not again, also when the new scan drew it a little differently", [before(), before({ low: 97, high: 98.5 })].every((x) => not(path(slope(112.5, 105, 75)), { told: [x] }) === "nothing near") && !!tell(path(slope(112.5, 105, 75))));
+  const level: LivePlace = { ...buyZone, on: "l1", method: "sr", point: true, name: "support 101" };
+  const again = (place: LivePlace, fib: boolean) => not(path(slope(112.5, 105, 75)), { places: [place], told: [before({ fib })] });
+  check("a line or a level told at the price of a Fibonacci zone does not silence the zone; a zone told there does, and the level beside it; the pause holds for zones too", again(buyZone, false) === "told" && again(buyZone, true) === "nothing near" && again(level, true) === "nothing near" && again(level, false) === "nothing near" && /last 30 minutes/.test(not(path(slope(112.5, 105, 75)), { told: [before({ fib: false, at: S + 1500 })] })) && toldBy(tell(path(slope(112.5, 105, 75)))!, 1)[0].fib === true && toldBy(tell(path(slope(112.5, 105, 75)), { places: [level] })!, 1)[0].fib === undefined);
   check("told on the way up to it: coming down to it is another approach, and is told", !!tell(path(slope(112.5, 105, 75)), { told: [before({ way: 1 }), before({ way: 1, low: 96, high: 99 })] }));
   check("price has been 1.5 ATR away since: it counts again", !!tell(path(slope(117.5, 105, 75)), { told: [before()] }) && toldNow({ told: [before()], minutes: path(slope(117.5, 105, 75)), atr: 10, now: S + 2400 })[0].left);
   check("1.4 ATR is not enough; nor is a minute with a wide spread", toldNow({ told: [before()], minutes: path(slope(116, 105, 75)), atr: 10, now: S + 2400 })[0].left === false && toldNow({ told: [before()], minutes: coming.map((m, k) => (k === 10 ? { ...m, p: 130, spread: 3 } : m)), atr: 10, now: S + 2400 })[0].left === false);
@@ -744,17 +782,21 @@ for (const pair of ["XAU_USD", "BTC_USD"] as const) {
       if (!sessionOpen(pair, t).open) continue;
       const c = readAt(pair, t);
       if (!closedNow(c, "1h", t)) continue;
-      // in place of the AI's marks: the two nearest measured places each way, each waited at for a turn
+      // in place of the AI's marks, anew each hour: the two nearest measured places each way and up to two that price is in
+      // (a Fibonacci zone first), each waited at for a turn from the side price came from
       const price = lastBar(c).close;
       const marks = measure(pair, c).candidates.flatMap((o) => {
+        if (o.tf === "15m") return [];
         const [low, high] = areaAt(c, o, lastBar(c), "15m");
-        if (o.tf === "15m" || (low <= price && high >= price)) return [];
-        const leans = low > price ? "down" : "up";
+        const inside = low <= price && high >= price;
+        const before = inside ? c.m15.findLast((b) => b.close > areaAt(c, o, b, "15m")[1] || b.close < areaAt(c, o, b, "15m")[0]) : null;
+        const leans = (inside ? (o.type === "fib" ? o.dir === 1 : !!before && before.close > areaAt(c, o, before, "15m")[1]) : high < price) ? "up" : "down";
         if (o.type === "fib" && (o.dir === 1) !== (leans === "up")) return [];
-        return [{ ...livePlace(c, o, { on: o.id, leans, if: "turn", tf: "1h" }, t), dist: leans === "down" ? low - price : price - high }];
+        return [{ ...livePlace(c, o, { on: o.id, leans, if: "turn", tf: "1h" }, t), inside, dist: inside ? 0 : leans === "down" ? low - price : price - high }];
       });
-      const pick = (leans: string) => marks.filter((x) => x.leans === leans).sort((x, y) => x.dist - y.dist).slice(0, 2);
-      scans.push({ at: t, atr: atrNow(c, "1h"), places: [...pick("up"), ...pick("down")] });
+      const pick = (leans: string) => marks.filter((x) => !x.inside && x.leans === leans).sort((x, y) => x.dist - y.dist).slice(0, 2);
+      const within = marks.filter((x) => x.inside).sort((x, y) => Number(y.method === "fibonacci") - Number(x.method === "fibonacci")).slice(0, 2);
+      scans.push({ at: t, atr: atrNow(c, "1h"), places: [...within, ...pick("up"), ...pick("down")] });
     }
     const play = (every: number) => {
       let told: Told[] = [];
@@ -780,6 +822,14 @@ for (const pair of ["XAU_USD", "BTC_USD"] as const) {
     const perDay = a.out.length / a.days;
     const most = Math.max(...[...a.out.reduce((m, x) => m.set(Math.floor(x.t / 86_400), (m.get(Math.floor(x.t / 86_400)) ?? 0) + 1), new Map<number, number>()).values()]);
     check(`${pair}: a handful of heads-ups a day on recorded minutes, never more than ${HEADS.perDay}`, perDay > 2 && perDay < 6 && most <= HEADS.perDay, `${perDay.toFixed(1)} a day over ${a.days} days, busiest ${most}, ${a.out.filter((x) => x.h.fast).length} of ${a.out.length} a fast move`);
+    // marked anew each hour, told once: between two heads-ups for one place price had been 1.5 ATR away from it (the ATR of then or now)
+    const nears = a.out.flatMap((x) => x.h.near.map((n) => ({ ...n, t: x.t, atr: scans.findLast((y) => y.at <= x.t)!.atr })));
+    const twice = nears.filter((n, k) => nears.slice(0, k).some((y) => {
+      const least = Math.min(n.atr, y.atr);
+      const apart = (p: number) => Math.max(y.low - p, p - y.high);
+      return y.t < n.t && n.t - y.t < HEADS.keepH * 3600 && y.way === n.way && (n.places[0].method !== "fibonacci" || y.places[0].method === "fibonacci") && gap(y, n.low, n.high) <= HEADS.near * least && !all.some((m) => m.t >= y.t - 60 && m.t <= n.t && apart(m.p) >= 0.8 * HEADS.clear * least);
+    }));
+    check(`${pair}: no place told twice while price stayed there`, twice.length === 0 && nears.length > 40, `${twice.length} of ${nears.length}`);
     const gaps = a.out.slice(1).filter((x, n) => x.t - a.out[n].t < HEADS.pauseMin * 60);
     check(`${pair}: two within 30 minutes only for a fast move the other way`, gaps.every((x) => !!x.h.fast), `${gaps.length} times`);
     // runs that were lost: nearly the same is told, a little later (the pause and the limit may shift one)
@@ -787,6 +837,43 @@ for (const pair of ["XAU_USD", "BTC_USD"] as const) {
     const found = a.out.filter((x) => b.out.some((y) => Math.abs(y.t - x.t) <= 15 * 60)).length;
     check(`${pair}: with every second run missed nearly all of it is still told within 15 minutes`, found >= 0.85 * a.out.length, `${found} of ${a.out.length}`);
   }
+}
+
+// the evening of 10 December 2026: what the AI had marked live, read again as a scan reads it, and the real minutes from 18:00 on without a break
+{
+  const [gold, coin] = (["XAU_USD", "BTC_USD"] as const).map((pair) => {
+    const e = evening(pair);
+    return { ...e, told: headsUps(pair, e.scans, e.minutes).map((x) => ({ at: iso(x.at).slice(11), text: x.text })) };
+  });
+  const all = [...gold.scans, ...coin.scans];
+  check("10 December, six live scans: their marks read again give the very places of that evening, none is lost", all.length === 6 && all.every((x) => x.places.length === x.live.places.length && x.live.places.every((p) => x.places.some((y) => y.name === p.name && y.leans === p.leans && y.if === p.if && Math.abs(y.low - p.low) < 0.02 && Math.abs(y.high - p.high) < 0.02))), all.flatMap((x) => x.refused.filter((y) => y.startsWith("a place"))).join(" · "));
+  const low = (x: (typeof all)[number]) => x.places.find((p) => p.name === "the 4-hour low 3717.66");
+  check("gold, the 19:00 scan: the 4-hour low 3717.66, closed below on a 1-hour candle already, stays as the AI marked it, on 4-hour candles; the others are waited at on 1-hour ones", low(gold.scans[1])?.tf === "4h" && gold.scans[1].places.every((p) => p.name === low(gold.scans[1])!.name || p.tf === "1h") && gold.scans[2].places.every((p) => p.tf === "4h"), gold.scans[1].places.map((p) => `${p.name} ${p.tf}`).join(", "));
+  check("gold, from 18:00 on without a break: the falling 4-hour line at 18:01 AND the Fibonacci BUY zone at 19:01, nothing else", gold.told.map((x) => x.at).join() === "18:01,19:01" && gold.told[0].text.includes("\nPrice is near the falling 4-hour line (at 3716.29 now): 3720.89 now, 46 pips away (18:00 UTC)\n") && gold.told[1].text.includes("\nPrice is already in the 4-hour Fibonacci BUY zone 3678.58-3716.16 (61.8-78.6 % of the move): 3712.78 now (19:00 UTC)\nWhat has to happen there: a 1-hour candle touches it and turns up\nNot a setup yet: waiting for the 1-hour close at 20:00."), gold.told.map((x) => `${x.at} ${x.text.split("\n")[1]}`).join(" | "));
+  check("Bitcoin, from 18:00 on without a break: the rising 4-hour line is told, once", coin.told.length === 1 && coin.told[0].at === "18:06" && coin.told[0].text.includes("\nPrice is coming to the rising 4-hour line (at 46,883 now): 47,431 now, $548 away (18:05 UTC)\n"), coin.told.map((x) => `${x.at} ${x.text.split("\n")[1]}`).join(" | "));
+}
+// the hours before gold's unread 4-hour close: no place of the 4-hour chart is lost there, whatever 1-hour closes have done at it
+{
+  let held = 0;
+  let hourly = 0;
+  const lost: string[] = [];
+  for (let d = day("2026-11-09"); d < day("2026-12-05"); d += 86_400)
+    for (const h of [18, 19]) {
+      const t = d + h * 3600;
+      const c = readAt("XAU_USD", t);
+      if (!sessionOpen("XAU_USD", t).open || !closedNow(c, "1h", t)) continue;
+      for (const o of measure("XAU_USD", c).candidates)
+        for (const word of WORDS)
+          for (const leans of ["up", "down"] as const) {
+            const r = o.tf === "4h" ? readPlace({ on: o.id, leans, if: word, tf: "4h" }, new Map([[o.id, o]])) : { why: "" };
+            if ("why" in r || cannotCome(c, o, r.place)) continue;
+            const p = waitedOn("XAU_USD", t, c, o, r.place);
+            if (p.tf === "1h") hourly++;
+            else if (tfsOf(o, word).includes("1h")) held++;
+            if (cannotCome(c, o, p)) lost.push(`${iso(t)} ${o.type} ${word} ${leans}`);
+          }
+    }
+  check("gold at 18:00 and 19:00 over four weeks: a 4-hour place goes over to 1-hour candles, or stays on 4-hour ones where those would refuse it; none is lost", hourly > 100 && held > 20 && lost.length === 0, `${hourly} on 1-hour candles, ${held} as marked, ${lost.length} lost: ${lost.slice(0, 2).join(" · ")}`);
 }
 function firstMinute(xs: Minute[], t: number): number {
   const k = xs.findIndex((x) => x.t >= t);

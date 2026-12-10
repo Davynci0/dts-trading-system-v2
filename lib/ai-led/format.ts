@@ -14,7 +14,8 @@ export function priceWords(pair: Market, n: number): string {
 export function distanceWords(pair: Market, d: number): string {
   const m = MARKETS[pair];
   const a = Math.abs(d);
-  return m.unit === "pips" ? `${Math.round(a / m.pip)} pips` : `$${Math.round(a).toLocaleString("en-US")}`;
+  const pips = Math.round(a / m.pip);
+  return m.unit === "pips" ? `${pips} pip${pips === 1 ? "" : "s"}` : `$${Math.round(a).toLocaleString("en-US")}`;
 }
 /** A signed distance: "+225 pips", "−75 pips", "+$1,100". */
 export function signedDistance(pair: Market, d: number): string {

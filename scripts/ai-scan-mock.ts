@@ -8,10 +8,13 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { measure, type Measured } from "../lib/ai-led/candidates";
 import { cannotCome, fulfilledSince, readPlace } from "../lib/ai-led/events";
 import { sessionOpen } from "../lib/ai-led/hours";
-import type { JustFulfilled } from "../lib/ai-led/scan";
-import { areaAt, barsOf, lastBar } from "../lib/ai-led/objects";
+import { headsUp, livePlace, toldBy, toldNow, toldSince, type LivePlace, type Minute, type Told } from "../lib/ai-led/live";
+import { readScan, type JustFulfilled } from "../lib/ai-led/scan";
+import { areaAt, atrNow, barsOf, lastBar } from "../lib/ai-led/objects";
+import { placeName } from "../lib/ai-led/shown";
+import { headsUpMessage } from "../lib/ai-led/tell";
 import { closedTa } from "../lib/ta/candles";
-import type { AiObject, AiTf, Market, TaCandles } from "../lib/ta/types";
+import type { AiObject, AiReading, AiTf, Market, TaCandles } from "../lib/ta/types";
 import type { Candle } from "../lib/types";
 
 const DIR = ".cache/research-2026-12-10/ai-draws/proto3/data";
@@ -201,4 +204,53 @@ export function memoryDb(tables: Record<string, Rec[]> = { market_state: [], sig
     }),
   };
   return { db: db as unknown as SupabaseClient, tables, dead };
+}
+
+/** One live scan of the evening of 10 December 2026: its candles, what the AI had drawn and marked (its answer itself is not kept) and the places as they went on the live row then. */
+export interface EveningScan {
+  at: number;
+  c: TaCandles;
+  live: Pick<AiReading, "trend" | "read" | "objects" | "watch"> & { places: LivePlace[] };
+  /** the same marks read by the code of now, as a scan reads them: with every refusal */
+  reading: AiReading;
+  refused: string[];
+  places: LivePlace[];
+}
+type Kept = { candles: Record<"m15" | "h1" | "h4" | "daily", number[][]>; minutes: number[][]; scans: ({ at: number } & EveningScan["live"])[] };
+/** That evening, 18:00 to 20:00 UTC, with its minutes (kept in heads-fix/evening.json). */
+export function evening(pair: Market): { scans: EveningScan[]; minutes: Minute[] } {
+  const kept = (JSON.parse(readFileSync(".cache/research-2026-12-10/ai-draws/heads-fix/evening.json", "utf8")) as Record<Market, Kept>)[pair];
+  const bars = (xs: number[][]): Candle[] => xs.map(([time, open, high, low, close]) => ({ time, open, high, low, close, volume: 1000 }));
+  const raw = { m15: bars(kept.candles.m15), h1: bars(kept.candles.h1), h4: bars(kept.candles.h4), daily: bars(kept.candles.daily) };
+  const scans = kept.scans.map(({ at, ...live }): EveningScan => {
+    const c = closedTa(pair, raw, at);
+    const r = readScan({ pair, c, at, measured: measure(pair, c), fulfilled: [], last: null }, JSON.stringify({ trend: live.trend, read: live.read, draw: live.objects.map((o) => written(c, o)), watch: live.watch, setups: [] }));
+    if ("error" in r) throw new Error(r.error);
+    const places = r.reading.watch.map((w) => {
+      const o = r.reading.objects.find((y) => y.id === w.on)!;
+      return { ...livePlace(c, o, w, at), name: placeName(pair, c, o, w) };
+    });
+    return { at, c, live, reading: r.reading, refused: r.refused, places };
+  });
+  return { scans, minutes: kept.minutes.map(([t, p, hi, lo, spread]) => ({ t, p, hi, lo, spread })) };
+}
+/** Every heads-up from the first of `scans` to the end of the minutes without a break: what was told stays told from one scan to the next. A scan's places count from its second minute on. */
+export function headsUps(pair: Market, scans: readonly EveningScan[], minutes: readonly Minute[]): { at: number; text: string }[] {
+  let told: Told[] = [];
+  let k = -1;
+  const out: { at: number; text: string }[] = [];
+  for (let now = scans[0].at + 60; now <= minutes.at(-1)!.t + 60; now += 60) {
+    while (k + 1 < scans.length && scans[k + 1].at + 60 <= now) {
+      k++;
+      told = toldSince(told, scans[k].c, atrNow(scans[k].c, "1h"));
+    }
+    const { at, c, places, reading } = scans[k];
+    const look = { pair, now, scanAt: at, atr: atrNow(c, "1h"), places, minutes: minutes.filter((m) => m.t < now).slice(-75), told };
+    told = toldNow(look);
+    const h = headsUp(look).tell;
+    if (!h) continue;
+    told.push(...toldBy(h, now));
+    out.push({ at: now, text: headsUpMessage(pair, h, at, reading.trend, now) });
+  }
+  return out;
 }

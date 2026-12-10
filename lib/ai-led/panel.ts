@@ -7,7 +7,7 @@ import type { AiReading, AiSetupLine, AiWaiting, AiWaitingPlace, Market, TaCandl
 import type { MethodId } from "@/lib/types";
 import { HEADS, SETUP_SEND_S } from "./config";
 import { hhmm, whenUtc } from "./format";
-import { areaThen, closeIsRead, comingWay, gap, nextClose, resting, toldOf, toldToday, type LivePlace } from "./live";
+import { areaThen, closeIsRead, gap, nextClose, resting, toldOf, toldToday, type LivePlace } from "./live";
 import { METHOD_NAMES } from "./messages";
 import { stateOf } from "./objects";
 import { fateWords } from "./scan";
@@ -26,7 +26,7 @@ export function waitingView(pair: Market, scanAt: number, atr: number, places: r
     const quiet = busy.includes(p.method) ? `the ${METHOD_NAMES[p.method]} analysis is still followed` : need.read ? null : `no analysis is made at the ${hhmm(need.close)} UTC close it waits for`;
     const [low, high] = areaThen(p, scanAt, now);
     // the same place by its price and the way price came to it, as the heads-ups compare it
-    const told = toldOf(mine?.told ?? [], comingWay(p), low, high, atr);
+    const told = toldOf(mine?.told ?? [], p, low, high, atr);
     if (twin) {
       twin.needs.push(need);
       if (told && twin.told == null) Object.assign(twin, { told: told.at, beside: gap(told, low, high) > 0 });

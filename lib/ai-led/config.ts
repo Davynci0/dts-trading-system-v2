@@ -128,13 +128,18 @@ export const SETUP_SEND_S = 600;
 /** at most this many setups a market and UTC day, against a day on which the AI writes nonsense */
 export const SETUPS_PER_DAY = 6;
 
-/** The rules of a heads-up (lib/ai-led/live.ts): 1-hour ATR, minutes or a count. About 4 a day and market on recorded minutes. */
+/** The rules of a heads-up (lib/ai-led/live.ts): 1-hour ATR, minutes or a count. About 6 a weekday and market on recorded minutes. */
 export const HEADS = {
   /** price this near to the edge of a marked place … */
   near: 0.4,
-  /** … having been this much further away within the last `backMin` minutes */
+  /** … or already in it, having been outside and this much further away than now within the last `backMin` minutes */
   move: 0.5,
   backMin: 60,
+  /** it is "coming" only while price is within this of the nearest it has been since it was that far away */
+  about: 0.1,
+  /** beside a place for `stillMin` minutes, its prices less than this apart: it lies there, nothing is told */
+  still: 0.2,
+  stillMin: 30,
   /** a place that was told counts again once price has been this far away from it */
   clear: 1.5,
   /** a fast move: this far from the furthest price of the last `fastMin` minutes */

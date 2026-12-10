@@ -31,6 +31,7 @@ import { runAiLed, type AiLedOptions } from "../lib/ai-led/runner";
 import { fateWords, type JustFulfilled } from "../lib/ai-led/scan";
 import { scanLayer } from "../lib/ai-led/scanLayer";
 import { drawKey, LIVE_KEY, preparedCost, setupKey, type LivePayload, type ScanPayload, type SetupPayload } from "../lib/ai-led/store";
+import { questionWords } from "../lib/ai-led/words";
 import { holdBarsOf, lockOf } from "../lib/analysis/lock";
 import { endLine, ideaLabel, isSetupRow, levelsLine, waitingNow } from "../lib/display/analysis";
 import { runBtcNotices } from "../lib/engine/btcNotices";
@@ -535,7 +536,7 @@ async function main() {
     check(`${pair}: it is told the place, the live price, how price came, the last reading and the closed candles`, ["NOW: ", "HOW IT CAME", "THE PLACE:", "Leans ", "YOUR LAST SCAN (10:00)", "SWINGS: ", "CLOSED CANDLES"].every((x) => q.text.includes(x)) && /\n- .*\b[14]h (line|level|swing|Fibonacci|supply|demand).*; .*Leans (up|down): a [14]-hour candle/.test(q.text.split("THE PLACE:")[1]) && q.text.trim().split("\n").at(-1)!.startsWith("12-10 10:00"), q.text.split("\n").find((l) => l.startsWith("- "))?.slice(0, 160));
     check(`${pair}: what it got ready is kept with the place and its cost, in clean words, and nothing is sent for it`, p?.status === "ok" && p.good === true && p.on.includes(place.on) && p.costUsd === 0.021 && /^Still good: .* The close must show: .* It would be wrong past: .* Against: /.test(p.words) && !/sell|limit/i.test(p.words) && y.texts.length === 1 && y.pushes.length === 0 && t.signals.length === 0, p?.words);
     const next = await run({ now: CLOSE + 3640, pair, tables: t, answer: async () => reply(mockAnswer(recordedAt(pair, CLOSE + 3600), measure(pair, recordedAt(pair, CLOSE + 3600)))) });
-    check(`${pair}: the next hourly question holds it word for word, with its time and its place`, next.calls[0].text.includes(`YOUR PREPARATION at 10:27, about ${p!.name}: ${p!.words}`) && liveOf(t)!.scanAt === CLOSE + 3600 && liveOf(t)!.prepared?.length === 1 && liveOf(t)!.told.length >= 1);
+    check(`${pair}: the next hourly question holds it word for word, with its time and its place`, next.calls[0].text.includes(`YOUR PREPARATION at 10:27, about ${questionWords(p!.name)}: ${p!.words}`) && liveOf(t)!.scanAt === CLOSE + 3600 && liveOf(t)!.prepared?.length === 1 && liveOf(t)!.told.length >= 1);
     check(`${pair}: its cost counts for the day`, Math.abs(preparedCost(liveOf(t)!, now) - 0.021) < 1e-9 && preparedCost(liveOf(t)!, now + 86_400) === 0);
 
     const once = async (over: Partial<World>, tables = structuredClone(t0)) => {

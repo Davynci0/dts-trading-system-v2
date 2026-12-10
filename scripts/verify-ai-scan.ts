@@ -14,14 +14,14 @@
  */
 for (const k of ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "NEXT_PUBLIC_SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "NEXT_PUBLIC_SUPABASE_ANON_KEY", "OANDA_API_KEY", "OPENROUTER_API_KEY", "AI_LED", "AI_DRAW", "AI_WATCH", "AI_DAILY_USD"]) delete process.env[k];
 
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OverlayPrimitive } from "../components/chartOverlay";
 import { taOverlayParts } from "../components/taOverlay";
 import { edgeLabels, fitting, nameTexts, openingView } from "../components/chartLabels";
 import { LAYERS, type Layers } from "../components/chartLayers";
 import { measure } from "../lib/ai-led/candidates";
-import { notInZone, notItsPrice } from "../lib/ai-led/claims";
+import { notBeside, notInZone, notItsPrice } from "../lib/ai-led/claims";
 import { AI_WATCH_FROM, ASK_WINDOW_S, FOLLOW_HOURS, MARKETS, SCAN, sayMost, watchesAt } from "../lib/ai-led/config";
 import { allDoneAt, cannotCome, doneAt, stepOf } from "../lib/ai-led/events";
 import { badgeWords, labelWords, whenUtc } from "../lib/ai-led/format";
@@ -36,7 +36,7 @@ import { scansSince, silentWhy } from "../lib/ai-led/scanStep";
 import { candleOf, drawnFor, placeName, shownReading, slantWord } from "../lib/ai-led/shown";
 import { DRAW_PREFIX, LIVE_KEY, putPlaces, READ_PREFIX, type LivePayload, type ScanHead, type ScanPayload } from "../lib/ai-led/store";
 import { headsUpMessage, overWeekend, setupMessage } from "../lib/ai-led/tell";
-import { AI_WORDS_BAN } from "../lib/ai-led/words";
+import { AI_WORDS_BAN, plainWords, sentences } from "../lib/ai-led/words";
 import { buildAiScene } from "../lib/chart-image/aiScene";
 import { renderChartPng } from "../lib/chart-image/png";
 import { structureMarks } from "../lib/analysis/trend";
@@ -44,7 +44,7 @@ import { textWidth } from "../lib/chart-image/scene";
 import { computeTa } from "../lib/ta/snapshot";
 import { TA_VIEWS, VIEW_SECONDS, type AiObject, type AiReading, type Market, type TaCandles, type TaView } from "../lib/ta/types";
 import type { ImageAnswer, ImageQuestion } from "../lib/vision/openrouter";
-import { hourWith, memoryDb, mockAnswer, recordedAt, written, type MockAnswer } from "./ai-scan-mock";
+import { evening, hourWith, memoryDb, mockAnswer, recordedAt, written, type MockAnswer } from "./ai-scan-mock";
 
 let passed = 0;
 let failed = 0;
@@ -241,6 +241,30 @@ async function realAnswers() {
     const right = ["It now sits at 47888 inside the 4h and 1h Fibonacci zones of the up-move (about 47709-48421), just under the broken level 48044.", "Price sits in both up-move Fibonacci zones, 47709-48421 and 47208-48028", "Price is in both Fibonacci zones of the up-move", "Price is in the 1h Fibonacci zone"];
     const open = ["If price is in the 1h supply zone, wait", "Price is not in the supply zone 49000-49500", "A wick to 49200 in the supply zone 49000-49500", "Price is in the middle of the range, under the supply zone 49000-49500", "Price was in the demand zone 45000-45500 on 12-07", "Price is in a 4h range under 51043", "The level 46107 is in the demand zone", "Bitcoin is in the demand zone"];
     check("a sentence that puts price in a zone it is not in is found; a true one, a condition, the past and what can not be judged are left alone", wrong.every(no) && ![...right, ...open].some(no), [...wrong.filter((s) => !no(s)), ...[...right, ...open].filter(no)].join(" · ") || wrong.map((s) => notInZone(c, zones, s)).join(" · "));
+    // the same for under, above and below: a zone or a level, at the last close only
+    const side = (s: string) => !!notBeside(c, zones, s);
+    const untrue = ["The close is under the Fibonacci zone 47208-48028, so the next support is the level 46107", "Price is now above the 4h level 48044", "Gold fell and closed 47888 at 11:00, under the 1h swing low 47484.", "Price sits in the 4h zone 47208-48028, just above the broken level 48044.", "Bitcoin is above the 1h supply zone", "The last 1h close at 47888 is below the 47484 low", "The trend is up, but price is back below 47700", "Price (47888) is under the Fibonacci zones of the up-move"];
+    const fine = ["The close is under the supply zone 49000-49500", "Price is just under the broken level 48044", "Price is above the 47484 low and under the level 48044", "It now sits at 47888 inside the zone 47709-48421, just under the broken level 48044.", "Bitcoin is under the 1h supply zone", "Price closed 47888 at 11:00, above the old low 47484, with no pullback yet", "Price is under the 1h Fibonacci zone of the down-move"];
+    const notJudged = ["Price is in the zone 47208-48028, and above 48100 the picture changes", "Price is in the zone 47208-48028 and under 47300 the move is over", "If the close is under the zone 47208-48028, the move is over", "A close under 48000 ends it", "The 4h candle closed under the level 48468", "The 1h candle closed 48229 at 09:00, above the level 48044", "The 4h close is above the level 48044", "Price was above the level 48044 at 09:00", "Price is not under the zone 47208-48028", "Price is under the rising 1h line near 47600", "Price is above the 20 average", "The level 49154 is above price", "Price fell back below the level 48044 and then above 48200", "Price is near the zone 49000-49500, above the level 48852", "It broke above 48500", "Price is above the low of the zone 47208-48028", "The up-trend holds as long as price is above 48044", "The bounce lives while price is above the level 48044", "It is above the level 48044", "Price is over 47500 dollars"];
+    check("a sentence that puts the last close under or above a zone or a level it is not under or above is found; a true one, a condition, the past, another candle and a line are left alone", untrue.every(side) && ![...fine, ...notJudged].some(side), [...untrue.filter((s) => !side(s)), ...[...fine, ...notJudged].filter(side)].join(" · ") || untrue.map((s) => notBeside(c, zones, s)).join(" · "));
+    {
+      // every real answer that is kept, all that it says: nothing untrue of this kind is in them, so nothing may be taken out
+      const R = ".cache/research-2026-12-10/ai-draws/readings";
+      const answers = readdirSync(R).filter((d) => /^round\d$/.test(d)).flatMap((d) => readdirSync(`${R}/${d}`).filter((x) => /^(XAU|BTC)_USD-/.test(x) && x.slice(8) <= "2026-12-10T11").map((x) => ({ x, text: readFileSync(`${R}/${d}/${x}/answer.txt`, "utf8") })));
+      const strings = (v: unknown): string[] => (typeof v === "string" ? [v] : v && typeof v === "object" ? Object.values(v).flatMap(strings) : []);
+      const taken: string[] = [];
+      let n = 0;
+      for (const { x, text } of answers) {
+        const w = world(x.slice(0, 7) as Market, at(`${x.slice(8)}:00:00Z`));
+        for (const part of strings(JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1)))) for (const said of sentences(plainWords(part, 4000))) if (++n && notBeside(w.c, w.m.candidates, said)) taken.push(`${x}: ${said}`);
+      }
+      check("no sentence of the kept real answers is taken for untrue", answers.length >= 15 && n > 400 && taken.length === 0, `${answers.length} answers, ${n} sentences${taken.length ? `: ${taken.join(" · ")}` : ""}`);
+    }
+    {
+      const six = PAIRS.flatMap((pair) => evening(pair).scans.map((x) => ({ pair, x, untrue: x.refused.filter((y) => y.startsWith('"read"')) })));
+      const bad = six.filter((y) => y.untrue.length);
+      check("gold, 10 December 20:00: \"The close is under the Fibonacci zone 3678.58-3716.16\" with a close of 3699.15 is left out and the next scan is told; every other sentence of that evening's six reads stays", bad.length === 1 && bad[0].pair === "XAU_USD" && bad[0].untrue.length === 1 && /^"read" said "The close is under the Fibonacci zone 3678\.58-3716\.16, .*: price 3699\.15 is not under 3678\.58-3716\.16$/.test(bad[0].untrue[0]) && bad[0].x.reading.read === "Gold fell from 3795.79 (14:30) to 3695.69 (19:30) and closed 3699.15 at 20:00, under the 4h swing low 3717.66. The 15m is down with no turning candle. The break is already extended." && six.every((y) => y === bad[0] || y.x.reading.read === y.x.live.read), bad.flatMap((y) => y.untrue).join(" · "));
+    }
     const a = good("BTC_USD", at("2026-12-10T11:00:00Z"));
     const { close: hour, f } = hourWith("BTC_USD", CLOSE);
     const price = lastBar(world("BTC_USD", hour).c).close;
@@ -338,6 +362,22 @@ async function main() {
     };
     const night = ask("XAU_USD", "2026-12-09T18:00:00Z");
     check("the question names the next close at which no analysis is made, and only then", /the next 4h close, 12-09 22:00 \(the daily break/.test(night) && /on 1h candles\.$/.test(night) && !/next 1h close/.test(night) && /next 1h close, 12-09 21:00; the next 4h close, 12-09 22:00/.test(ask("XAU_USD", "2026-12-09T20:00:00Z")) && ask("XAU_USD", "2026-12-09T13:00:00Z") === "" && /next 4h close, 12-11 20:00/.test(ask("BTC_USD", "2026-12-11T16:00:00Z")), night.trim());
+    // …and when the AI waits on 4-hour candles there all the same (gold, 10 December 19:00: no heads-up came from its Fibonacci zone)
+    const marked = (pair: Market, hour: string) => {
+      const { c, m } = world(pair, at(hour));
+      const four = m.candidates.filter((o) => o.tf === "4h");
+      const draw = four.map((o, n) => written(c, o, `x${n}`));
+      const side = (o: AiObject) => (o.type === "fib" ? (o.dir === 1 ? "up" : "down") : edgeAt(c, o, lastBar(c), "15m", 1) < lastBar(c).close ? "up" : "down");
+      const turns = four.map((o, n) => ({ on: `x${n}`, leans: side(o), if: "turn", tf: "4h", grade: "B", words: "if a 4h candle turns there, then it may go on" }));
+      const breaks = four.flatMap((o, n) => (o.type === "line" ? [{ on: `x${n}`, leans: side(o) === "up" ? "down" : "up", if: "break", tf: "4h", grade: "B", words: "" }] : []));
+      const ask = (watch: object[]) => ok(read(pair, at(hour), { ...good(pair, at(hour)), draw, watch, setups: [] })).reading;
+      return { turns: [ask(turns), ask(turns.slice(3))].flatMap((r) => r.watch.filter((w) => w.if === "turn" && r.objects.find((o) => o.id === w.on)?.tf === "4h")), breaks: ask(breaks).watch.filter((w) => w.if === "break"), bare: ask([]).watch };
+    };
+    const shut = [marked("XAU_USD", "2026-12-08T18:00:00Z"), marked("XAU_USD", "2026-12-09T19:00:00Z"), marked("BTC_USD", "2026-12-04T17:00:00Z")];
+    const open = [marked("XAU_USD", "2026-12-08T13:00:00Z"), marked("XAU_USD", "2026-12-08T17:00:00Z"), marked("BTC_USD", "2026-12-04T13:00:00Z")];
+    const tfs = (xs: { tf: string }[]) => xs.map((x) => x.tf).join(" ");
+    check("a 4-hour place is waited at on 1-hour candles when no analysis is made at the next 4-hour close, its words too, and a drawn Fibonacci zone nobody marked; else on those the AI named", shut.every((x) => x.turns.length > 1 && /^1h( 1h)*$/.test(tfs(x.turns)) && x.turns.every((w) => !w.words.includes("4h candle")) && !/4h/.test(tfs(x.bare))) && shut.some((x) => x.bare.length) && open.every((x) => x.turns.length > 1 && /^4h( 4h)*$/.test(tfs(x.turns))), [...shut, ...open].map((x) => `${tfs(x.turns)} / ${tfs(x.bare) || "-"}`).join(" · "));
+    check("…but a 4-hour line breaks on a 4-hour close only", [...shut, ...open].every((x) => x.breaks.every((w) => w.tf === "4h")) && shut.some((x) => x.breaks.length), shut.map((x) => x.breaks.length).join());
     check("the AI is told that the place where it is wrong lies behind the turn, and what really ends a Fibonacci move", /must lie behind the turn and the place/.test(scanSystem("XAU_USD")) && GUIDE.includes("Its own pullback does not end it") && GUIDE.includes("price going past the start of the move ends it, with a wick too"));
     // how many scans ago, and why nothing was looked at
     const T0 = (s: string) => Date.parse(`${s}:00Z`) / 1000;
@@ -639,7 +679,7 @@ Analysis only, no track record. You decide.`);
     const support: LivePlace = { on: "l2", leans: "up", if: "turn", tf: "1h", method: "sr", low: 3737.96, high: 3746.2, perHour: 0, point: true, name: "support 3742.08" };
     const t = Date.parse("2026-12-09T07:50:00Z") / 1000;
     const scan = Date.parse("2026-12-09T07:00:00Z") / 1000;
-    same("a HEADS-UP, price is coming to a zone", headsUpMessage("XAU_USD", { price: 3770.42, t, near: [{ low: 3776.64, high: 3787.5, away: 6.22, way: 1, places: [zone] }], fast: null }, scan, trend, t + 5), `👀 HEADS-UP · Gold
+    same("a HEADS-UP, price is coming to a zone", headsUpMessage("XAU_USD", { price: 3770.42, t, near: [{ low: 3776.64, high: 3787.5, away: 6.22, coming: true, way: 1, places: [zone] }], fast: null }, scan, trend, t + 5), `👀 HEADS-UP · Gold
 Price is coming to the 4-hour Fibonacci SELL zone 3776.64-3787.50 (61.8-78.6 % of the move): 3770.42 now, 62 pips away (07:50 UTC)
 What has to happen there: a 1-hour candle touches it and turns down
 Not a setup yet: waiting for the 1-hour close at 08:00. No stop loss or take profit before that.
@@ -649,8 +689,8 @@ Price fell 294 pips in 3 minutes: from 3786.22 to 3756.86 (07:50 UTC)
 Next marked place: support 3742.08, 148 pips below. What has to happen there: a 1-hour candle touches it and turns up
 Not a setup yet: waiting for the 1-hour close at 08:00. A move before the close is often only a wick.
 Trend (07:00): 4-hour down, 1-hour no clear trend, 15-minute up`);
-    const both = headsUpMessage("XAU_USD", { price: 3745, t, near: [{ low: 3737.96, high: 3746.2, away: 0, way: -1, places: [support, { ...support, leans: "down", if: "break" }] }, { low: 3730, high: 3735, away: 10, way: -1, places: [{ ...zone, leans: "up", low: 3730, high: 3735, name: "the 1-hour Fibonacci BUY zone" }] }], fast: null }, scan, trend, t + 5);
-    check("a level is named with the distance to its own price; a place marked both ways and a second place", both.includes("Price is coming to support 3742.08: 3745.00 now, 29 pips away") && both.includes("a 1-hour candle touches it and turns up, or one closes below it") && both.includes("Price is also coming to the 1-hour Fibonacci BUY zone 3730.00-3735.00 (61.8-78.6 % of the move): 100 pips away"), both.split("\n").slice(1, 5).join(" / "));
+    const both = headsUpMessage("XAU_USD", { price: 3745, t, near: [{ low: 3737.96, high: 3746.2, away: 0, coming: true, way: -1, places: [support, { ...support, leans: "down", if: "break" }] }, { low: 3730, high: 3735, away: 10, way: -1, places: [{ ...zone, leans: "up", low: 3730, high: 3735, name: "the 1-hour Fibonacci BUY zone" }] }], fast: null }, scan, trend, t + 5);
+    check("a level is named with the distance to its own price; a place marked both ways and a second place", both.includes("Price is coming to support 3742.08: 3745.00 now, 29 pips away") && both.includes("a 1-hour candle touches it and turns up, or one closes below it") && both.includes("Price is also near the 1-hour Fibonacci BUY zone 3730.00-3735.00 (61.8-78.6 % of the move): 100 pips away"), both.split("\n").slice(1, 5).join(" / "));
     const inIt = headsUpMessage("XAU_USD", { price: 3780, t, near: [{ low: 3776.64, high: 3787.5, away: 0, way: 1, places: [zone] }], fast: null }, scan, trend, t + 5);
     check("price already in the zone is told so", inIt.includes("Price is already in the 4-hour Fibonacci SELL zone"));
     check("no message tells anyone to act", [both, inIt, long].every((x) => !/\b(buy|sell) (now|here|at)\b|\border\b|\btrade\b/i.test(x)) && lastBar(c).time > 0);

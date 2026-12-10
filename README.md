@@ -17,7 +17,7 @@ moment it replaces everything under "AI chart analysis" below. `AI_WATCH=off` go
 | | When | What it says |
 | --- | --- | --- |
 | 🎯 **SETUP** | right after a 1-hour close (a 4-hour close is one too), at most one an hour, 6 a day and market | an **A** the AI found: what the closed candle did at which place, **Entry** (the price now), **Stop loss**, **Take profit** at exactly 1:2, for, against, the main risk |
-| 👀 **HEADS-UP** | at once, from the every-minute price check | price is coming to a place the AI marked, or runs fast. It says which close is waited for, that it is **not a setup yet**, and gives no levels |
+| 👀 **HEADS-UP** | at once, from the every-minute price check | price is coming to a place the AI marked, is at it already, or runs fast. It says which close is waited for, that it is **not a setup yet**, and gives no levels |
 
 Results, a broken line and everything the AI found less than an A are on the dashboard only.
 
@@ -32,8 +32,8 @@ any high or low newer than the last swing, and the newest spike of 24 hours: a 1
 height. The AI may read the trend differently, but has to say why; the dashboard shows both. A trendline no candle has
 closed through is offered before a broken one.
 
-**What the AI says is checked where the candles can answer it** (`lib/ai-led/claims.ts`): "price is in the zone", the price a
-watch sentence names for its place, and "no trendline fits". An untrue sentence is left out and the next question says so; a
+**What the AI says is checked where the candles can answer it** (`lib/ai-led/claims.ts`): "price is in the zone",
+"the close is under (above) the zone" or a level, the price a watch sentence names for its place, and "no trendline fits". An untrue sentence is left out and the next question says so; a
 line that does fit is drawn, or told as far away. Texts are never cut inside a sentence.
 
 **Four methods**, each with at most one open analysis a market: pullback to a broken level, trendline,
@@ -45,11 +45,16 @@ further than 2.5 ATR of that candle (and 3 one-hour ATR for gold, 5 for Bitcoin)
 went out at the same place in the last 4 hours. Otherwise it is shown with the reason. An answer that comes later
 than ten minutes after the close is not sent.
 
-**Heads-ups** go out when price is within 0.4 one-hour ATR of a place, having been clearly further away in the
-last hour, or when it moves 1.5 ATR within 15 minutes. Once per approach, 30 minutes apart, at most 8 a day
-and market, none for the rest of an hour in which a setup went out, and none for a place that waits for a 4-hour
-close at which no scan is made (gold: the candle that ends in the daily break, and the last ones before the weekend). On recorded minutes that gave about 4 a
-day and market, counted at measured places, not at the AI's own.
+**Heads-ups** go out when price is within 0.4 one-hour ATR of a place, or already in it, and has come at least 0.5 ATR
+nearer from outside within the last hour; or when it moves 1.5 ATR within 15 minutes. A place that price is already near
+when the AI marks it is told too. Once per approach, 30 minutes apart, at most 8 a day and market, none for the rest of
+an hour in which a setup went out, none for a place price has only stood beside for half an hour, and none for a place that
+waits for a 4-hour close at which no scan is made (gold: the candle that ends in the daily break, and the last ones before
+the weekend). In those hours 4-hour places are waited at on 1-hour candles; a 4-hour line's break, and a place 1-hour closes
+have already gone past, stay as the AI marked them, without a heads-up. A Fibonacci zone is told also when a line or a
+level at its price was told before. The message says "is coming to" only while price is about as near as it has been; else
+"is near", "is already in", "is just below", or "went through … and is back in it". On recorded minutes that gave about 6 a
+weekday and market (the limit of 8 is reached on about 4 weekdays in 10), counted at measured places, not at the AI's own.
 
 **After a heads-up the AI gets ready**: one short call (is the place still good, what must the close show). It is
 on the dashboard and in the next hourly question. It never sends anything.

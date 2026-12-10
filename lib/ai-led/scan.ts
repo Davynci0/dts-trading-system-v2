@@ -11,14 +11,14 @@
 import type { AiCharts, AiGrade, AiLine, AiObject, AiPlace, AiReading, AiTf, AiTrend, AiWatch, AiWay, Market, TaCandles } from "@/lib/ta/types";
 import type { Candle, MethodId } from "@/lib/types";
 import type { Measured, MeasuredSwing } from "./candidates";
-import { notInZone, notItsPrice } from "./claims";
+import { notBeside, notInZone, notItsPrice } from "./claims";
 import { FOLLOW_HOURS, MARKETS, SCAN, sayMost, TARGET_RR } from "./config";
-import { allDoneAt, cannotCome, doneClosing, readPlace, type Done, type Fulfilled } from "./events";
+import { allDoneAt, cannotCome, doneClosing, readPlace, tfsOf, type Done, type Fulfilled } from "./events";
 import { hhmm, priceWords } from "./format";
 import { GUIDE } from "./guide";
 import { sessionOpen } from "./hours";
 import { readStops, stopBounds, stopChoices, turnEnd, type StopAt } from "./levels";
-import { nextClose } from "./live";
+import { closeIsRead, nextClose } from "./live";
 import { anchor, areaAt, atrNow, atrOf, barsOf, fibAt, lastBar, lineAt, methodOf, rawList, rawOf, sameObject, stateOf, TF_SEC, TF_WORDS, type Raw } from "./objects";
 import { happenedName, placeName, slantWord } from "./shown";
 import { fibZoneName, plainWords, points, questionWords, sentences } from "./words";
@@ -209,6 +209,18 @@ export const doneWords = (x: Done): string =>
 function unread(pair: Market, at: number): string[] {
   const shut = (["1h", "4h"] as const).filter((tf) => !sessionOpen(pair, nextClose(pair, tf, at)).open);
   return shut.length ? [`NOT READ: ${shut.map((tf) => `the next ${tf} close, ${T(nextClose(pair, tf, at))}`).join("; ")} (${sessionOpen(pair, nextClose(pair, shut[0], at)).why}): no analysis is made then${shut.length === 1 && shut[0] === "4h" ? ", so wait at a 4h level, swing or zone on 1h candles" : ""}.`] : [];
+}
+
+/**
+ * The place on the candles it can really be waited at. When no analysis is made at the next 4-hour close but one is at the
+ * next 1-hour close (gold from 18:00 UTC), a 4-hour place is read on 1-hour candles, as the question asks for: left on
+ * 4-hour ones nothing could come from it, and no heads-up would be sent. It stays as the AI marked it, without a heads-up,
+ * where 1-hour candles do not fit: a line's break is a 4-hour close, and what 1-hour closes have done already (closed
+ * below it, broken it more than a day ago) is no reason against a place of the 4-hour chart.
+ */
+export function waitedOn(pair: Market, at: number, c: TaCandles, o: AiObject, p: AiPlace): AiPlace {
+  const hourly: AiPlace = { ...p, tf: "1h" };
+  return p.tf === "4h" && !closeIsRead(pair, "4h", at) && closeIsRead(pair, "1h", at) && tfsOf(o, p.if).includes("1h") && !cannotCome(c, o, hourly) ? hourly : p;
 }
 
 export function scanQuestion(q: ScanQuestion): string {
@@ -413,25 +425,25 @@ export function readScan(x: { pair: Market; c: TaCandles; at: number; measured: 
   };
   for (const raw of rawList(j.watch)) {
     const read = readPlace(raw, named);
-    const why = "why" in read ? read.why : cannotCome(c, read.object, read.place);
+    const why = "why" in read ? read.why : cannotCome(c, read.object, waitedOn(pair, at, c, read.object, read.place));
     if ("why" in read || why) {
       refused.push(`a place to watch (${named.has(String(raw.on)) ? placeName(pair, c, named.get(String(raw.on))!) : "unknown"}, ${plainWords(raw.if, 10) || "?"}): ${why}`);
       continue;
     }
-    const p = read.place;
+    const p = waitedOn(pair, at, c, read.object, read.place);
     if (watch.length < SCAN.watch && !watch.some((w) => w.on === p.on && w.leans === p.leans && w.if === p.if && w.tf === p.tf)) watch.push({ ...p, grade: gradeOf(raw.grade) ?? "C", words: itsWords(read.object, p, plainWords(raw.words, sayMost("watch")).replace(/\b[14](h|-hour) candle/g, `${p.tf} candle`)) });
   }
 
   // a Fibonacci zone that is drawn is watched, also when the AI forgot to mark it (the owner asked for those above all)
   for (const o of objects) {
-    const p: AiPlace | null = o.type === "fib" ? { on: o.id, leans: o.dir === 1 ? "up" : "down", if: "turn", tf: o.tf } : null;
+    const p = o.type === "fib" ? waitedOn(pair, at, c, o, { on: o.id, leans: o.dir === 1 ? "up" : "down", if: "turn", tf: o.tf }) : null;
     if (p && watch.length < SCAN.watch && !watch.some((w) => w.on === o.id) && !cannotCome(c, o, p)) watch.push({ ...p, grade: "C", words: `if a ${p.tf} candle turns ${p.leans} in the Fibonacci zone, then the last move can go on` });
   }
 
-  /** whether a sentence that puts price in a zone is right at this close; a wrong one is told to the next scan */
+  /** whether a sentence that puts price in, under or above a place is right at this close; a wrong one is told to the next scan */
   const zones = [...objects, ...measured.candidates];
   const holds = (where: string) => (said: string) => {
-    const why = notInZone(c, zones, said);
+    const why = notInZone(c, zones, said) ?? notBeside(c, zones, said);
     if (why) untrue.push(`"${where}" said "${said}": ${why}`);
     return !why;
   };

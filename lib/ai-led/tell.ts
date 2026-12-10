@@ -8,7 +8,7 @@
  * sending is the caller's.
  */
 import type { AiCharts, AiTrend, Market } from "@/lib/ta/types";
-import { FOLLOW_HOURS, TARGET_RR } from "./config";
+import { FOLLOW_HOURS, MARKETS, TARGET_RR } from "./config";
 import type { Done } from "./events";
 import { distanceWords, hhmm, LEVEL, priceWords } from "./format";
 import type { Levels } from "./levels";
@@ -111,8 +111,14 @@ function whereWords(pair: Market, p: LivePlace, low: number, high: number): stri
   if (p.method === "fibonacci") return `${name} ${priceWords(pair, low)}-${priceWords(pair, high)} (61.8-78.6 % of the move)`;
   return p.method === "trendline" ? `${name} (at ${priceWords(pair, (low + high) / 2)} now)` : name;
 }
-/** How far the price still is from a place: from the one price of a line, a level or a swing, else from the near edge of the area (0 = in it). */
-const awayFrom = (p: LivePlace, price: number, low: number, high: number) => (p.point ? Math.abs((low + high) / 2 - price) : Math.max(low - price, price - high, 0));
+/** Where the price is at a place, by the prices as they are printed: how far from the one price of a line, a level or a swing, else from the area (0 = in it), and whether above (1) or below (-1) it. */
+function beside(pair: Market, p: LivePlace, price: number, low: number, high: number): { away: string; side: 1 | -1 | 0 } {
+  const r = (n: number) => Number(n.toFixed(MARKETS[pair].digits));
+  const mid = (low + high) / 2;
+  const d = p.point ? r(price) - r(mid) : Math.max(r(price) - r(high), 0) - Math.max(r(low) - r(price), 0);
+  const away = distanceWords(pair, d);
+  return { away, side: /[1-9]/.test(away) ? (d > 0 ? 1 : -1) : 0 };
+}
 /** What has to happen at a place for a setup: "a 1-hour candle touches it and turns down". */
 export function needWords(p: LivePlace, short = false): string {
   const candle = short ? "one" : `a ${TF_WORDS[p.tf]} candle`;
@@ -131,19 +137,20 @@ export function headsUpMessage(pair: Market, h: HeadsUp, scanAt: number, trend: 
     const p = n.places[0];
     const where = whereWords(pair, p, n.low, n.high);
     const also = first ? "" : "also ";
-    const away = `${distanceWords(pair, awayFrom(p, h.price, n.low, n.high))} away`;
-    const now = first ? `: ${px(h.price)} now` : "";
-    // a line, a level or a swing has a band around it: in the band price is still on its way to the price that is named
-    const there = p.point ? n.way * (h.price - (n.low + n.high) / 2) >= 0 : n.away === 0;
-    const how =
-      n.came != null
-        ? `${also}came to ${px(n.came)} a moment ago, close to ${where}: ${first ? `${px(h.price)} now, ` : ""}${away} again`
-        : there
-          ? `is ${also}already ${p.point ? "at" : "in"} ${where}${now}`
-          : `is ${also}coming to ${where}: ${first ? `${px(h.price)} now, ` : ""}${away}`;
-    return [`Price ${how}${first ? ` (${t} UTC)` : ""}`, `What has to happen there: ${needs(n.places)}`];
+    // a line, a level or a swing has a band around it, which is told nowhere: the words go by the prices that are printed
+    const { away, side } = beside(pair, p, h.price, n.low, n.high);
+    const there = p.point ? "at" : "in";
+    const over = side === 1 ? "above" : "below";
+    let how: string;
+    if (n.came != null) {
+      const then = beside(pair, p, n.came, n.low, n.high).side;
+      how = `${also}came to ${px(n.came)} a moment ago, ${then === 0 ? there : then === -n.way ? "close to" : then === 1 ? "above" : "below"} ${where}`;
+    } else if (n.through) how = `${also}went through ${where} and is ${side === 0 ? `back ${there}` : `${side === n.way ? "just" : "back"} ${over}`} it`;
+    else how = `is ${also}${side === 0 ? `already ${there}` : side === n.way ? `just ${over}` : n.coming ? "coming to" : "near"} ${where}`;
+    const now = [first && `${px(h.price)} now`, side && `${away} away${n.came != null ? " again" : ""}`].filter(Boolean).join(", ");
+    return [`Price ${how}${now && `: ${now}`}${first ? ` (${t} UTC)` : ""}`, `What has to happen there: ${needs(n.places)}`];
   };
-  const next = (n: NonNullable<FastMove["next"]>) => `Next marked place: ${whereWords(pair, n.place, n.low, n.high)}, ${distanceWords(pair, awayFrom(n.place, h.price, n.low, n.high))} ${fast!.way === 1 ? "above" : "below"}. What has to happen there: ${needWords(n.place)}`;
+  const next = (n: NonNullable<FastMove["next"]>) => `Next marked place: ${whereWords(pair, n.place, n.low, n.high)}, ${beside(pair, n.place, h.price, n.low, n.high).away} ${fast!.way === 1 ? "above" : "below"}. What has to happen there: ${needWords(n.place)}`;
   const places = [...h.near.flatMap((n) => n.places), ...(fast?.next && !h.near.length ? [fast.next.place] : [])];
   // the first close at which one of them can come true
   const tf = places.length && places.every((p) => p.tf === "4h") ? "4h" : "1h";
