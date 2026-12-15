@@ -6,7 +6,7 @@ const MARKETS = [
 ] as const;
 
 /**
- * The two systems, one button each: the one shown is pressed, the other goes to its page.
+ * The two markets, one button each: the one shown is pressed, the other goes to its page.
  * `toolbar` draws them as the symbol buttons of a TradingView chart toolbar.
  */
 export default function MarketSwitch({ active, variant = "pills" }: { active: (typeof MARKETS)[number]["id"]; variant?: "pills" | "toolbar" }) {

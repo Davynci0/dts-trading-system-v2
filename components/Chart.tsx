@@ -18,7 +18,6 @@ import {
 } from "lightweight-charts";
 import type { Candle } from "@/lib/types";
 import { openingView } from "@/components/chartLabels";
-import { OverlayPrimitive, EMPTY_OVERLAY, CHART_COLORS, type OverlayData } from "@/components/chartOverlay";
 import { DrawingsPrimitive, TimeMap, DRAW_COLOR, type Drawing, type DrawTool } from "@/components/chartDrawings";
 
 /** TradingView's dark theme. */
@@ -65,8 +64,8 @@ function localTick(epochSeconds: number, tickType: number): string {
 }
 
 /** The candle chart's own names for its timeframes, as TradingView writes them. */
-const TF_LABEL: Record<string, string> = { M15: "15m", H1: "1h", H4: "4h" };
-const TF_SECONDS: Record<string, number> = { M15: 900, H1: 3600, H4: 14400 };
+const TF_LABEL: Record<string, string> = { M5: "5m", M15: "15m", H1: "1h", H4: "4h" };
+const TF_SECONDS: Record<string, number> = { M5: 300, M15: 900, H1: 3600, H4: 14400 };
 
 /** A tick volume the way TradingView shortens it: 1.25K, 3.4M. */
 function shortVolume(v: number): string {
@@ -166,13 +165,13 @@ function ToolIcon({ name }: { name: keyof typeof ICONS }) {
 
 /**
  * Interactive candle chart in TradingView's look (dark theme, crosshair with
- * axis labels, OHLC legend, volume, drawing tools) plus the system's overlay
- * (the breakout level, the open trade, past results) drawn from the same
- * coordinates the engine used (Section 9).
+ * axis labels, OHLC legend, volume, drawing tools). Candles only: nothing is drawn on it but the viewer's own lines.
  */
+/** the colour of a legend square without one of its own */
+const INK = "229,231,235";
+
 export default function Chart({
   candles,
-  overlay = EMPTY_OVERLAY,
   timeframe,
   liveCandle,
   viewKey,
@@ -183,7 +182,6 @@ export default function Chart({
   layers = [],
 }: {
   candles: Candle[];
-  overlay?: OverlayData;
   timeframe: string;
   liveCandle?: Candle | null;
   /** changes when the visible market dataset switches (pair) — the only
@@ -201,18 +199,16 @@ export default function Chart({
   layers?: LegendLayer[];
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
-  /** the symbol and the prices at the top left: the overlay writes nothing under it */
+  /** the symbol and the prices at the top left */
   const legendRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const seriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const volumeRef = useRef<ISeriesApi<"Histogram"> | null>(null);
   const watermarkRef = useRef<ITextWatermarkPluginApi<Time> | null>(null);
-  const overlayRef = useRef<OverlayPrimitive | null>(null);
   const drawingsRef = useRef<DrawingsPrimitive | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const candlesRef = useRef<Candle[]>([]);
   const rangeAppliedForRef = useRef<string | null>(null);
-  const overlaySigRef = useRef<string>("");
 
   /** the candle under the crosshair (its open time), or null for the last one */
   const [hoverTime, setHoverTime] = useState<number | null>(null);
@@ -225,11 +221,6 @@ export default function Chart({
   const drawingsRaw = useSyncExternalStore(subscribeDrawings, () => readDrawings(drawingsKey), () => "[]");
   const drawings = useMemo(() => parseDrawings(drawingsRaw), [drawingsRaw]);
   const timeMap = useMemo(() => new TimeMap(candles.map((c) => c.time), TF_SECONDS[timeframe] ?? 900), [candles, timeframe]);
-  /** the latest map, read by the overlay at each draw (its AI trendline sits at any moment, not only a candle's open) */
-  const timeMapRef = useRef(timeMap);
-  useEffect(() => {
-    timeMapRef.current = timeMap;
-  }, [timeMap]);
 
   // the latest values, for the chart's own event handlers (set up once). The tool and the
   // first point change in the same place as their state, never from an effect: an effect
@@ -388,26 +379,7 @@ export default function Chart({
       watermarkRef.current = null;
       drawingsRef.current = null;
       priceLinesRef.current = [];
-      // The next chart starts empty: forget what was attached to this one, or
-      // the overlay effect sees "nothing changed" and never draws on it (which
-      // is what happens when React re-runs effects on mount in development).
-      overlayRef.current = null;
-      overlaySigRef.current = "";
       rangeAppliedForRef.current = null;
-    };
-  }, []);
-
-  // expose a screenshot of exactly what's on screen for Ask AI (Section 6, use #2)
-  useEffect(() => {
-    window.__dtsChartCapture = () => {
-      try {
-        return chartRef.current?.takeScreenshot().toDataURL("image/png") ?? null;
-      } catch {
-        return null;
-      }
-    };
-    return () => {
-      delete window.__dtsChartCapture;
     };
   }, []);
 
@@ -456,7 +428,7 @@ export default function Chart({
   }, [candles, liveCandle]);
 
   // fast live tick: update ONLY the last (forming) bar — no setData, no re-render,
-  // so overlays and the user's zoom/pan position are untouched between refreshes
+  // so the user's zoom/pan position is untouched between refreshes
   const appliedLiveRef = useRef<Candle | null | undefined>(null);
   useEffect(() => {
     const series = seriesRef.current;
@@ -470,42 +442,6 @@ export default function Chart({
     series.update({ time: live.time as UTCTimestamp, open: live.open, high: live.high, low: live.low, close: live.close } as never);
     volumeRef.current?.update(volumeBar(live) as never);
   }, [live, liveCandle, candles]);
-
-  // attach/detach the overlay primitive when engine data CONTENT changes.
-  // The primitive reads coordinates live at render time (timeToX/priceToY),
-  // so candle updates re-render it without a detach/attach round-trip — this
-  // also stops the 30-s poll from churning the primitive identity.
-  useEffect(() => {
-    const series = seriesRef.current;
-    if (!series) return;
-    const sig = JSON.stringify(overlay);
-    if (sig === overlaySigRef.current) return;
-    overlaySigRef.current = sig;
-    if (overlayRef.current) {
-      series.detachPrimitive(overlayRef.current);
-      overlayRef.current = null;
-    }
-    const has =
-      (overlay.ideas?.length ?? 0) > 0 ||
-      (overlay.history?.length ?? 0) > 0 ||
-      overlay.structure != null ||
-      (overlay.zones?.length ?? 0) > 0 ||
-      (overlay.sdZones?.length ?? 0) > 0 ||
-      (overlay.emas?.length ?? 0) > 0 ||
-      (overlay.trendlines?.length ?? 0) > 0 ||
-      (overlay.fibs?.length ?? 0) > 0 ||
-      overlay.aiDraw != null ||
-      overlay.aiScan != null ||
-      overlay.dayLevels != null;
-    if (has) {
-      const p = new OverlayPrimitive(overlay, () => timeMapRef.current, () => ({ right: (legendRef.current?.offsetLeft ?? 0) + (legendRef.current?.offsetWidth ?? 0), bottom: (legendRef.current?.offsetTop ?? 0) + (legendRef.current?.offsetHeight ?? 0) }));
-      series.attachPrimitive(p);
-      overlayRef.current = p;
-    }
-    // coordinates may have changed — recompute views
-    series.priceScale().applyOptions({});
-    chartRef.current?.timeScale().applyOptions({});
-  }, [overlay, candles]);
 
   // the viewer's lines: trend lines on the drawing layer, horizontal lines as price lines with an axis label
   useEffect(() => {
@@ -540,20 +476,6 @@ export default function Chart({
   const f = (n: number) => n.toFixed(digits);
   const tone = bar && bar.close >= bar.open ? TV.up : TV.down;
   const change = bar && prev ? bar.close - prev.close : null;
-  /** an average's value at the candle shown — for a candle still forming, its value at the last closed one */
-  const emaAt = (points: { time: number; value: number }[]) => (bar ? points.findLast((p) => p.time <= bar.time)?.value : undefined);
-  /** the EMA values at the candle shown, in each line's colour */
-  const emaValues = () =>
-    (overlay.emas ?? []).map((e) => {
-      const v = emaAt(e.points);
-      const rgb = e.period === 20 ? CHART_COLORS.ema20 : e.period === 50 ? CHART_COLORS.ema50 : CHART_COLORS.ema200;
-      return v == null || !Number.isFinite(v) ? null : (
-        <span key={e.period} className="tabular-nums" style={{ color: `rgb(${rgb})` }}>
-          {e.period} {f(v)}
-        </span>
-      );
-    });
-
   const pickTool = (t: DrawTool) => {
     const next = tool === t ? "cursor" : t;
     pendingRef.current = null;
@@ -638,18 +560,15 @@ export default function Chart({
                 <svg viewBox="0 0 10 10" width="9" height="9" fill="currentColor" aria-hidden className={legendOpen ? "rotate-90" : ""}>
                   <path d="M3 1.5l4 3.5-4 3.5z" />
                 </svg>
-                {!legendOpen && layers.map((l) => <span key={l.id} className="inline-block h-2 w-2 rounded-sm" style={{ backgroundColor: `rgb(${l.color ?? CHART_COLORS.ink})` }} />)}
+                {!legendOpen && layers.map((l) => <span key={l.id} className="inline-block h-2 w-2 rounded-sm" style={{ backgroundColor: `rgb(${l.color ?? INK})` }} />)}
                 <span>{layers.length} layers</span>
               </button>
-              {/* folded, the EMA values stay in view: the confirmations read them */}
-              {!legendOpen && layers.some((l) => l.id === "emas") && emaValues()}
             </div>
           )}
           {legendOpen && layers.map((l) => (
             <div key={l.id} className="group pointer-events-auto hidden w-fit items-center gap-1.5 rounded px-1 -mx-1 text-xs hover:bg-[#2a2e39]/70 sm:flex" style={{ color: TV.text }}>
-              <span className="inline-block h-2 w-2 rounded-sm" style={{ backgroundColor: `rgb(${l.color ?? CHART_COLORS.ink})` }} />
+              <span className="inline-block h-2 w-2 rounded-sm" style={{ backgroundColor: `rgb(${l.color ?? INK})` }} />
               <span>{l.label}</span>
-              {l.id === "emas" && emaValues()}
               <button type="button" onClick={l.onHide} title={`Hide ${l.label.toLowerCase()}`} aria-label={`Hide ${l.label.toLowerCase()}`} className="ml-0.5 opacity-40 hover:text-white group-hover:opacity-100">
                 <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.2" aria-hidden>
                   <path d="M1.5 9S4.5 3.5 9 3.5 16.5 9 16.5 9 13.5 14.5 9 14.5 1.5 9 1.5 9z" />

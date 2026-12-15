@@ -1,27 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
 import { fetchCandles } from "@/lib/oanda";
-import { EXECUTION_TIMEFRAME } from "@/lib/analysis/execution";
+import { PAIRS, TIMEFRAMES, type Pair, type Timeframe } from "@/lib/types";
 
 /**
- * GET /api/live?instrument=EUR_USD&granularity=H4
- * Returns ONLY the current (possibly still-forming) candle so the chart can
- * tick its last bar cheaply. Poll this at a fast interval; the full analysis
- * (overlays, TA) refreshes separately on a slower cadence.
+ * GET /api/live?instrument=XAU_USD&granularity=M15
+ * Only the candle still forming, so the chart can move its last bar cheaply.
  */
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
-  const instrument = sp.get("instrument");
-  const granularity = sp.get("granularity") ?? EXECUTION_TIMEFRAME;
-  if (!instrument) {
-    return NextResponse.json({ error: "instrument is required" }, { status: 400 });
-  }
+  const instrument = sp.get("instrument") as Pair | null;
+  const granularity = (sp.get("granularity") ?? "M15") as Timeframe;
+  if (!instrument || !PAIRS.includes(instrument)) return NextResponse.json({ error: `instrument must be one of ${PAIRS.join(", ")}` }, { status: 400 });
+  if (!TIMEFRAMES.includes(granularity)) return NextResponse.json({ error: `granularity must be one of ${TIMEFRAMES.join(", ")}` }, { status: 400 });
   try {
-    const [candle] = await fetchCandles({
-      instrument,
-      granularity,
-      count: 1,
-      includeIncomplete: true,
-    });
+    const [candle] = await fetchCandles({ instrument, granularity, count: 1, includeIncomplete: true });
     return NextResponse.json({ candle: candle ?? null });
   } catch (e) {
     return NextResponse.json({ error: (e as Error).message }, { status: 502 });

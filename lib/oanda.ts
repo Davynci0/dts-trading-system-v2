@@ -102,37 +102,3 @@ export async function fetchCandles({
       volume: c.volume,
     }));
 }
-
-/** One minute as the heads-ups read it: its open time, the mid price at its end (of the one still forming: now), the mid prices it ranged over, and the spread then. */
-export interface LiveMinute {
-  t: number;
-  p: number;
-  hi: number;
-  lo: number;
-  spread: number;
-}
-/** The last `count` one-minute prices, the one still forming included, the oldest first: one call gives the price now, the way it came, and the spread. */
-export async function fetchLiveMinutes(instrument: string, count = 75): Promise<LiveMinute[]> {
-  const apiKey = process.env.OANDA_API_KEY;
-  if (!apiKey) throw new Error("OANDA_API_KEY is not set");
-  type Side = { c: string };
-  const json = await withRetry(async () => {
-    const res = await fetchUnshared(`${oandaHost()}/v3/instruments/${instrument}/candles?granularity=M1&price=MBA&count=${count}`, { headers: { Authorization: `Bearer ${apiKey}` }, cache: "no-store" });
-    if (!res.ok) throw new Error(`OANDA ${res.status}: ${await res.text()}`);
-    return res.json() as Promise<{ candles: (OandaCandle & { bid: Side; ask: Side })[] }>;
-  });
-  return json.candles
-    .map((c) => ({ t: Math.floor(Date.parse(c.time) / 1000), p: Number(c.mid.c), hi: Number(c.mid.h), lo: Number(c.mid.l), spread: Number(c.ask.c) - Number(c.bid.c) }))
-    .filter((m) => m.p > 0 && Number.isFinite(m.spread));
-}
-
-/**
- * The latest live price of an instrument (mid): the close of its newest 5-second candle, the one still forming included.
- * `time` is when that candle began, so the price was quoted within the 5 seconds after it; a halted market gives its last
- * candle with its old time. (OANDA has no address for the price of one instrument alone: /v3/instruments/<x>/price, asked
- * until 10 December 2026, answers 404.)
- */
-export async function fetchLatestPrice(instrument: string): Promise<Candle | null> {
-  const last = (await fetchCandles({ instrument, granularity: "S5", count: 1, includeIncomplete: true })).at(-1);
-  return last && last.close > 0 ? last : null;
-}

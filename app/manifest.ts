@@ -3,9 +3,9 @@ import type { MetadataRoute } from "next";
 /** The web app manifest: what makes the site installable on a phone's home screen, where it opens without the browser's bars. */
 export default function manifest(): MetadataRoute.Manifest {
   return {
-    name: "DTS: chart analysis",
+    name: "DTS: charts",
     short_name: "DTS",
-    description: "AI chart analysis for gold and Bitcoin. You decide.",
+    description: "Gold and Bitcoin candles.",
     start_url: "/",
     scope: "/",
     display: "standalone",

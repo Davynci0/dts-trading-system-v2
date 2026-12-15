@@ -2,9 +2,7 @@ import type { Metadata, Viewport } from "next";
 import Link from "next/link";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
-import AlarmCenter from "@/components/AlarmCenter";
 import Clock from "@/components/Clock";
-import { EXECUTION_BAR_SECONDS, EXECUTION_TIMEFRAME } from "@/lib/analysis/execution";
 
 const geistSans = Geist({
   variable: "--font-geist-sans",
@@ -17,8 +15,8 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "DTS: chart analysis",
-  description: "AI chart analysis for gold and Bitcoin. You decide.",
+  title: "DTS: charts",
+  description: "Gold and Bitcoin candles.",
   // installed on a phone's home screen it opens as an app (app/manifest.ts)
   appleWebApp: { capable: true, title: "DTS", statusBarStyle: "black-translucent" },
   icons: { apple: "/apple-touch-icon.png", icon: "/icon-192.png" },
@@ -35,16 +33,13 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       <body className="flex min-h-full flex-col">
         <header className="flex flex-wrap items-center gap-x-6 gap-y-1 border-b border-neutral-800 bg-neutral-950 px-4 py-2.5">
           <span className="text-sm font-bold tracking-wide text-neutral-100">
-            DTS <span className="font-normal text-neutral-500">· gold and Bitcoin analysis</span>
+            DTS <span className="font-normal text-neutral-500">· charts</span>
           </span>
           <nav className="flex gap-4 text-sm text-neutral-400">
             <Link href="/" className="hover:text-neutral-100">Gold</Link>
             <Link href="/btc" className="hover:text-neutral-100">Bitcoin</Link>
-            <Link href="/backtests" className="hover:text-neutral-100">Backtests</Link>
-            <Link href="/login" className="hover:text-neutral-100">Login</Link>
           </nav>
-          <Clock barSeconds={EXECUTION_BAR_SECONDS} timeframe={EXECUTION_TIMEFRAME} />
-          <AlarmCenter />
+          <Clock barSeconds={900} timeframe="M15" />
         </header>
         <main className="flex min-h-0 flex-1 flex-col">{children}</main>
       </body>
